@@ -131,6 +131,17 @@ echo "$target" >> "$RELEASE_LOG"`);
 		assert.deepEqual([...new Set(iosBuilds)], [String(mobile.build_mobile)]);
 	});
 
+	it('shrinks Android releases and keeps the Rust JNI entry point', () => {
+		const gradle = source('apps/mobile/android/app/build.gradle');
+		const rules = source('apps/mobile/android/app/proguard-rules.pro');
+		const kotlin = source('apps/mobile/android/app/src/main/java/com/typerelay/mobile/NativeCore.kt');
+		const rust = source('crates/mobile/src/lib.rs');
+		assert.match(gradle, /release \{[^{}]*minifyEnabled true\s+shrinkResources true\s+proguardFiles getDefaultProguardFile\('proguard-android-optimize\.txt'\)/);
+		assert.match(rules, /-keep,allowoptimization class com\.typerelay\.mobile\.NativeCore \{\s+public static native java\.lang\.String call\(java\.lang\.String, java\.lang\.String, java\.lang\.String\);/);
+		assert.match(kotlin, /@JvmStatic external fun call\(directory: String, shared: String, request: String\): String/);
+		assert.match(rust, /Java_com_typerelay_mobile_NativeCore_call/);
+	});
+
 	it('keeps both native keyboards aligned to platform-sized keycaps', () => {
 		const android = source('apps/mobile/android/app/src/main/java/com/typerelay/mobile/SnippetKeyboard.kt');
 		const ios = source('apps/mobile/ios/App/Keyboard/KeyboardViewController.swift');

@@ -49,7 +49,11 @@ Android packages include ARM64 devices and x86_64 emulators; 32-bit Android is n
 
 Android debug APK: `apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk`.
 
+Android uses edge-to-edge layout. Capacitor System Bars supplies safe-area insets to the web layout on recent WebViews and pads the native view on older WebViews. Test in portrait and landscape with a display cutout, gesture and three-button navigation, and the on-screen keyboard open. Check that sign-in, navigation, and editor controls stay clear of system UI.
+
 Create a signed Android App Bundle from the repository root with `pnpm run android:release`. On macOS it loads the existing `HELPMONKS_ANDROID_*` signing values from the sibling `helpmonks-install-script/macos_config.fish`; `TYPERELAY_ANDROID_*` values override them. The command requires NDK `28.2.13676358`, rebuilds the Rust bridge and web assets, synchronizes Capacitor, signs the release, verifies its signature, and writes `apps/mobile/android/app/build/outputs/bundle/release/app-release.aab`. Install the exact side-by-side NDK with Android Studio's SDK Manager; set `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT` only when it is outside the selected Android SDK.
+
+Release builds use R8 and remove unused Android resources. Keep the mapping at `apps/mobile/android/app/build/outputs/mapping/release/mapping.txt` with the matching bundle for crash deobfuscation. Smoke-test startup, snippet storage, and the native keyboard on the optimized release build.
 
 For iOS device installation, open `apps/mobile/ios/App/App.xcodeproj`, select your development team for **App** and **TypeRelayKeyboard**, and provision `group.com.typerelay.mobile` for both. Bundle identifiers are `com.typerelay.mobile` and `com.typerelay.mobile.keyboard`. App Group provisioning and physical-device acceptance remain necessary before TestFlight.
 
