@@ -32,6 +32,9 @@
 * { box-sizing: border-box; }
 html, body, #app { min-height: 100%; margin: 0; }
 body { min-width: 20rem; background: var(--bg); color: var(--ink); overscroll-behavior-y: none; }
+.swal2-container {
+	--swal2-container-padding: calc(0.625em + var(--app-inset-top)) calc(0.625em + var(--app-inset-right)) calc(0.625em + var(--app-inset-bottom)) calc(0.625em + var(--app-inset-left));
+}
 button, input, select, textarea { font: inherit; }
 button, select, label, [role="button"] { cursor: pointer; }
 button { color: inherit; }
