@@ -5,7 +5,7 @@ description: "Connect TypeRelay Desktop to an account, enroll local libraries, s
 
 # Desktop sync
 
-Open **Settings → Sync**, enter the server origin and choose **Authenticate**. The browser asks you to sign in, select an account and approve the device. The desktop stores credentials outside the webview in its private sync directory.
+Open **Settings → Sync**, select [your US, EU, or Custom server](/guide/accounts#choose-your-server) and choose **Authenticate**. The browser asks you to sign in, select an account and approve the device. The desktop stores credentials outside the webview in its private sync directory.
 
 After connecting, choose **Sync now** below **Libraries on this device**. Select local-only libraries first to upload them during the same sync. Enrollment is explicit and creates private server libraries. Accessible server libraries, including assigned shared libraries, download automatically. The library list scrolls while the connection controls and sync button stay in place. **Disconnect** appears beside **Sync server URL** while connected.
 
