@@ -17,7 +17,7 @@ test('store package excludes stale files and always uses the production origin',
 	const source = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url)));
 	const { version_extension: version } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url)));
 	const files = unzipSync(readFileSync(new URL(`../releases/typerelay-extension-${version}.zip`, import.meta.url)));
-	assert.deepEqual(Object.keys(files).sort(), ['ai.css', 'ai.js', 'content.js', 'icon.png', 'manifest.json', 'merge.js', 'messages.js', 'notice.css', 'options.css', 'options.html', 'options.js', 'popup.css', 'popup.html', 'popup.js', 'prompt.css', 'prompt.js', 'prompt.html', 'runtime.js', 'sweetalert2.all.min.js', 'sweetalert2.min.css', 'template.wasm', 'usage.js', 'worker.js'].sort());
+	assert.deepEqual(Object.keys(files).sort(), ['ai.css', 'ai.js', 'content.js', 'icon.png', 'manifest.json', 'merge.js', 'messages.js', 'notice.css', 'options.css', 'options.html', 'options.js', 'popup.css', 'popup.html', 'popup.js', 'prompt.css', 'prompt.js', 'prompt.html', 'runtime.js', 'server-region.js', 'sweetalert2.all.min.js', 'sweetalert2.min.css', 'template.wasm', 'usage.js', 'worker.js'].sort());
 	const manifest = JSON.parse(strFromU8(files['manifest.json']));
 	assert.equal(manifest.version, version);
 	assert.deepEqual(manifest.content_security_policy, { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';" });
@@ -29,6 +29,8 @@ test('store package excludes stale files and always uses the production origin',
 	assert.deepEqual(manifest.optional_host_permissions, ['https://*/*']);
 	assert.match(strFromU8(files['worker.js']), /https:\/\/app.typerelay.com/);
 	assert.doesNotMatch(strFromU8(files['worker.js']), /dev.example.test/);
+	assert.match(strFromU8(files['options.html']), /data-region="eu"/);
+	assert.match(strFromU8(files['server-region.js']), /https:\/\/app-eu\.typerelay\.com/);
 	assert.equal(WebAssembly.validate(files['template.wasm']), true);
 	execFileSync(process.execPath, ['build.mjs'], { cwd, stdio: 'pipe' });
 	const unpacked = JSON.parse(readFileSync(new URL('../dist/manifest.json', import.meta.url)));
@@ -44,7 +46,7 @@ test('root-only extension changes reach fresh output and invalid versions fail b
 		const extension = path.join(root, 'apps/extension');
 		cpSync(path.join(original, 'apps/extension'), extension, { recursive: true, filter: file => !['node_modules', 'dist', 'releases'].includes(path.basename(file)) });
 		symlinkSync(path.join(original, 'apps/extension/node_modules'), path.join(extension, 'node_modules'), 'dir');
-		for (const name of ['apps/server/views', 'apps/server/public', 'apps/server/node_modules', 'apps/desktop/src-tauri/icons']) {
+		for (const name of ['apps/server/views', 'apps/server/public', 'apps/server/node_modules', 'apps/desktop/src-tauri/icons', 'scripts']) {
 			mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
 			symlinkSync(path.join(original, name), path.join(root, name), 'dir');
 		}
@@ -54,7 +56,9 @@ test('root-only extension changes reach fresh output and invalid versions fail b
 		const bin = path.join(root, 'bin');
 		mkdirSync(bin);
 		// The real WASM build is covered above; this fixture isolates version input and packaging.
-		writeFileSync(path.join(bin, 'cargo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+		writeFileSync(path.join(bin, 'cargo'), `#!/bin/sh
+if [ "$1" = metadata ]; then printf '{"target_directory":"%s/target"}\n' "$PWD"; fi
+`, { mode: 0o755 });
 		const build = () => execFileSync(process.execPath, ['build.mjs', '--package'], { cwd: extension, env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdio: 'pipe' });
 		for (const version of ['9.8.7', '9.8.8']) {
 			writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version_extension: version }));

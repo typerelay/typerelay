@@ -5,7 +5,7 @@ block content
 	h1.h2.mb-3 Owner SSO recovery
 	p.mb-5 Sign in as the account owner using password, Magic Link or passkey, then enter your recovery code. This disables SSO enforcement and consumes the code.
 	if !signedIn
-		a.btn.btn-primary.btn-sm(href="/login") Sign in to recover
+		a.btn.btn-primary.btn-sm(href=`/auth/sso/${account}/recovery?sign_in=true`) Sign in to recover
 	else
 		form#sso-recover-form(data-account=account)
 			.mb-3

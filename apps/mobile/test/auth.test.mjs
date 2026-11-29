@@ -175,3 +175,15 @@ test('iOS completion dismisses the authentication session', async () => {
  const f = fixture(); f.Capacitor.getPlatform = () => 'ios'; const pending = f.Auth.complete(callback); await tick(); f.requests[0]({ status: 200, data: tokens }); await pending;
  assert.deepEqual(f.events, ['cancel', 'bind']);
 });
+
+
+test('EU sign-in pins the authorization origin and remembers it after sign-out', async () => {
+ const f = fixture(); Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
+ const eu = 'https://app-eu.typerelay.com';
+ await f.Auth.begin(eu);
+ assert.equal(f.storage.get('pending').server, eu);
+ assert.equal(new URL(f.opened[0].url).origin, eu);
+ await f.Auth.clear();
+ assert.equal(f.storage.get('lastServer'), eu);
+ assert.equal(f.storage.has('server'), false);
+});

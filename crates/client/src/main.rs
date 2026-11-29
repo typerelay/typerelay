@@ -7,7 +7,8 @@ use typerelay_client::clipboard;
 use typerelay_client::installation;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use typerelay_client::settings::{EU_SERVER, SettingsStore, US_SERVER};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -29,6 +30,9 @@ impl ConfigSource {
     }
 }
 
+#[derive(Clone, ValueEnum)]
+enum Region { Us, Eu }
+
 #[derive(Subcommand)]
 enum Commands {
     /// Validate snippet files or the local library database.
@@ -39,10 +43,19 @@ enum Commands {
     #[command(long_about = "Upgrade legacy YAML triggers (for example, ,hello becomes hello) and add the local trigger_prefix setting if missing. Existing settings are preserved. Changed files are backed up before writing. This does not import libraries into the database. Use --check to preview without writing.")]
     Migrate { #[command(flatten)] source: ConfigSource, #[arg(long)] check: bool, #[arg(long)] settings: Option<PathBuf>, #[arg(long)] json: bool },
     #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    PruneStorageBackups,
+    #[cfg(target_os = "linux")]
     /// Check the Omarchy session and required tools.
     Doctor,
     /// Connect this device to a TypeRelay server.
-    Connect { #[arg(long)] server: Option<String>, #[arg(long)] no_browser: bool },
+    Connect {
+        /// Select the US or EU hosted server.
+        #[arg(long, conflicts_with = "server")] region: Option<Region>,
+        /// Use a custom server origin. Without a server or region, use the saved server or the US.
+        #[arg(long)] server: Option<String>,
+        #[arg(long)] no_browser: bool,
+    },
     /// Queue a local library for synchronization.
     Enroll { filename: String },
     /// Synchronize now and print the resulting status.
@@ -106,7 +119,19 @@ impl Cli {
         if let Commands::InputAccess { device_name } = &self.command { return installation::Installer::grant_input_access(device_name); }
         let root = typerelay_client::editor::Paths::config_dir()?;
         match self.command {
-            Commands::Connect { server, no_browser } => { let server = server.unwrap_or(typerelay_client::settings::SettingsStore::open(root.join("settings.yml"))?.settings.sync_url); typerelay_client::sync::Sync::new(root.clone(), root.join("snippets"))?.connect(&server, !no_browser, false)?; println!("Connected to {server}."); },
+            Commands::Connect { server, region, no_browser } => {
+                let server = match (server, region) {
+                    (Some(server), _) => server,
+                    (_, Some(Region::Us)) => US_SERVER.into(),
+                    (_, Some(Region::Eu)) => EU_SERVER.into(),
+                    _ => {
+                        let saved = SettingsStore::open(root.join("settings.yml"))?.settings.sync_url;
+                        if saved.is_empty() { US_SERVER.into() } else { saved }
+                    },
+                };
+                typerelay_client::sync::Sync::new(root.clone(), root.join("snippets"))?.connect(&server, !no_browser, false)?;
+                println!("Connected to {server}.");
+            },
             Commands::Enroll { filename } => { typerelay_client::sync::Sync::new(root.clone(), root.join("snippets"))?.enroll(&filename)?; println!("Library enrolled; changes queued for sync."); },
             Commands::Sync => { println!("Synchronizing…"); typerelay_client::sync::Sync::new(root.clone(), root.join("snippets"))?.cycle()?; println!("{}", std::fs::read_to_string(root.join("sync/status"))?); },
             Commands::Import { format } => match format {
@@ -152,6 +177,8 @@ impl Cli {
             Commands::ClipboardServe => clipboard::PasteJob::serve_clipboard()?,
             #[cfg(target_os = "linux")]
             Commands::InputAccess { .. } => unreachable!("Input access is handled before user data is opened"),
+            #[cfg(target_os = "linux")]
+            Commands::PruneStorageBackups => typerelay_client::storage_backups::prune()?,
             #[cfg(target_os = "linux")]
             Commands::Doctor => omarchy::Session::doctor()?,
             #[cfg(target_os = "linux")]

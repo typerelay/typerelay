@@ -20,7 +20,7 @@ Downloaded libraries receive an available local name when their server name is a
 
 ## Connect a machine
 
-In the desktop panel, open **Settings → Sync**, enter the server origin and choose **Authenticate**. Sign in in the browser, select an account and approve the device. The connection uses short-lived access tokens and a rotating refresh token stored in the private local sync directory.
+In the desktop panel, open **Settings → Sync**, select [your US, EU, or Custom server](/guide/accounts#choose-your-server) and choose **Authenticate**. Sign in in the browser, select an account and approve the device. The connection uses short-lived access tokens and a rotating refresh token stored in the private local sync directory.
 
 The CLI equivalent is:
 

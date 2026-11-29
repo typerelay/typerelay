@@ -9,6 +9,7 @@ export class Auth {
  static callback = Preview.enabled ? `${location.origin}${import.meta.env.BASE_URL}oauth/callback` : 'com.typerelay.mobile://oauth/callback';
  static client = 'typerelay-mobile';
  static server = '';
+ static lastServer = '';
  static tokens: Tokens | null = null;
  static refresh: Promise<Tokens> | null = null;
  static completing: Promise<void> | null = null;
@@ -22,6 +23,7 @@ export class Auth {
  static async initialize(onLogin: () => Promise<void>) {
   await SecureStorage.setKeyPrefix('typerelay_mobile_');
   Auth.server = await SecureStorage.get('server') as string || '';
+  Auth.lastServer = await SecureStorage.get('lastServer') as string || Auth.server;
   Auth.tokens = await SecureStorage.get('tokens') as Tokens | null;
   const handle = Auth.handle = async (url: string) => { if (!Auth.isCallback(url) || Auth.completed.has(url)) return; if (!Auth.completing) { const completion = Auth.complete(url).then(async version => { Auth.assert(version); Auth.completed.add(url); await onLogin(); }).finally(() => { if (Auth.completing === completion) Auth.completing = null; }); Auth.completing = completion; } return Auth.completing; };
   if (Preview.enabled) { if (Auth.tokens) await Auth.access().catch(async error => { Auth.onError(error); await Auth.clear(); }); if (Auth.isCallback(location.href)) { await handle(location.href).catch(Auth.onError); history.replaceState(null, '', import.meta.env.BASE_URL); } return; }
@@ -37,7 +39,7 @@ export class Auth {
  static async begin(value: string, signup = false) {
   const version = Auth.version; const server = Auth.normalize(value); if (Preview.enabled && server !== Preview.origin) throw new Error('Use the configured development server.'); const verifier = Auth.random(); const state = Auth.random();
   const challenge = Auth.base64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
-  await Auth.write(version, () => SecureStorage.set('pending', { server, verifier, state, created: Date.now() }));
+  await Auth.write(version, async () => { await SecureStorage.set('pending', { server, verifier, state, created: Date.now() }); Auth.assert(version); if (!Auth.tokens) { await SecureStorage.set('lastServer', server); Auth.assert(version); Auth.lastServer = server; } });
   const params = new URLSearchParams({ client_id: Auth.client, redirect_uri: Auth.callback, response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge, state, client_type: 'mobile', os: Capacitor.getPlatform(), device_name: `TypeRelay ${Capacitor.getPlatform()}` });
   const url = signup ? `${server}/signup?${new URLSearchParams({ return_to: `/oauth/authorize?${params}` })}` : `${server}/oauth/authorize?${params}`;
   if (Preview.enabled) location.assign(url); else if (Capacitor.getPlatform() === 'ios') { const result = await Native.plugin.authenticate({ url, scheme: 'com.typerelay.mobile' }); if (result.url) await Auth.handle(result.url); } else await Browser.open({ url });
@@ -87,5 +89,5 @@ export class Auth {
   let response = await send(false); Auth.assert(version); if (response.status === 401) response = await send(true); Auth.assert(version);
   if (response.status < 200 || response.status >= 300) throw new Error(response.data?.error || 'Request failed'); return response.data;
  }
- static async clear() { const version = ++Auth.version; Auth.tokens = null; Auth.server = ''; Auth.refresh = null; Auth.completing = null; await Auth.write(version, async () => { await SecureStorage.remove('tokens'); await SecureStorage.remove('pending'); await SecureStorage.remove('server'); }); }
+ static async clear() { const version = ++Auth.version; Auth.tokens = null; Auth.server = ''; Auth.refresh = null; Auth.completing = null; await Auth.write(version, async () => { await SecureStorage.remove('tokens'); await SecureStorage.remove('pending'); if (Auth.lastServer) await SecureStorage.set('lastServer', Auth.lastServer); await SecureStorage.remove('server'); }); }
 }

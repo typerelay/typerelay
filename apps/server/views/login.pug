@@ -5,16 +5,6 @@ block head
 block content
 	if returnTo
 		.alert.alert-secondary.small.mb-3 Sign in to continue connecting your device.
-	if ssoLogin
-		a.btn.btn-primary.btn-sm.w-100.mb-3(href=ssoLogin) Sign in with SSO
-	details.mb-5
-		summary.cursor-pointer Sign in with your organization's SSO
-		form#sso-start-form.mt-3
-			label.form-label(for="sso-account") SSO sign-in link or account ID
-			input#sso-account.form-control.form-control-sm.mb-3(name="account" required autocomplete="off")
-			.text-muted.small.mb-3 Ask your administrator for your account's SSO sign-in link.
-			.d-flex.justify-content-end
-				button.btn.btn-primary.btn-sm(type="submit") Continue with SSO
 	#login-options
 		.text-secondary.small.mb-2 Sign in with
 		.auth-methods
@@ -23,6 +13,8 @@ block content
 					path(d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z")
 					path(d="m22 6-10 7L2 6")
 				span.ms-2 Magic Link
+			if ssoLogin
+				a#sso-login-link.btn.btn-primary.btn-sm.auth-method-btn(href=ssoLogin) Sign in with SSO
 			if passkeysAvailable
 				button#passkey-btn.btn.btn-primary.btn-sm.auth-method-btn(type="button")
 					svg.auth-method-icon(viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true")
@@ -63,6 +55,12 @@ block content
 		h1.h2.mb-2 Magic link sent
 		p.text-muted.mb-3 Check your email for a sign-in link.
 		p.mb-0 You can close this window.
+
+block authFooter
+	if regionLinks
+		nav.auth-region-footer.container.auth-container.px-4.px-lg-5.mt-auto(aria-label="Hosting region")
+			each region in regionLinks
+				a.btn.btn-outline-secondary.btn-sm(href=region.href)= region.name
 
 block scripts
 	script(src="/vendor/webauthn/index.umd.min.js" defer)

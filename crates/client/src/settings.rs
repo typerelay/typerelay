@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use typerelay_core::Engine;
 use std::{fs, path::PathBuf};
 
+pub const US_SERVER: &str = "https://app.typerelay.com";
+pub const EU_SERVER: &str = "https://app-eu.typerelay.com";
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings { pub sync_url: String, pub trigger_prefix: String }

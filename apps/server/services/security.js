@@ -146,7 +146,7 @@ export class Security {
 		return { password: result.password };
 	}
 	static async passkeyOptions(req, register) {
-		Support.assert(!req.boundAccount, 'Use app.typerelay.com for passkeys', 403);
+		Support.assert(!req.boundAccount, 'Use ' + new URL(Auth.origin).hostname + ' for passkeys', 403);
 		const rpID = new URL(Auth.origin).hostname;
 		let options;
 		if (register) {
@@ -162,7 +162,7 @@ export class Security {
 	}
 	static passkeyFailure() { throw new Fault(400, 'Passkey response could not be verified. Try again.'); }
 	static async passkeyVerify(req, register) {
-		Support.assert(!req.boundAccount, 'Use app.typerelay.com for passkeys', 403);
+		Support.assert(!req.boundAccount, 'Use ' + new URL(Auth.origin).hostname + ' for passkeys', 403);
 		if (register) Security.browserSession(req);
 		Support.assert(req.session.passkey, 'Passkey challenge expired; try again');
 		const ticket = await Ticket.findOneAndDelete({ hash: Support.hash(req.session.passkey), kind: register ? 'passkey-register' : 'passkey-login', expires: { $gt: new Date() } }).lean();
@@ -185,6 +185,22 @@ export class Security {
 		const updated = await Passkey.updateOne({ _id: key._id, counter: key.counter }, { $set: { counter: verification.authenticationInfo.newCounter } });
 		Support.assert(updated.matchedCount === 1, 'Passkey changed; try again', 409);
 		return Security.establish(req, key.user, true);
+	}
+	static async login(req, res, { accountId, returnTo, showRegions = false } = {}) {
+		if (req.boundAccount && accountId) Support.assert(req.boundAccount === String(accountId), 'Account access denied', 403);
+		if (returnTo) req.session.return_to = returnTo;
+		const trusted = req.boundAccount || accountId;
+		const continuation = req.session.return_to;
+		let ssoLogin;
+		if (trusted && (!continuation || ['/','/news','/oauth/authorize','/integrations/authorize'].includes(continuation.split('?')[0]))) {
+			const account = await Security.ssoAccount(trusted, true);
+			if (Security.ssoActive(account)) {
+				const destination = Security.ssoDestination(continuation, account._id);
+				ssoLogin = Security.ssoUrls(account).login + '?return_to=' + encodeURIComponent(destination);
+				if (account.sso.enforce && !req.session.user) return res.redirect(ssoLogin);
+			}
+		}
+		return res.render('login', { ssoLogin, returnTo, regionLinks: showRegions && Auth.regionLinks(req, '/login') });
 	}
 	static ssoUrls(account) {
 		const branded = WhiteLabel.enabled() && Billing.entitlements(account).capabilities.white_label && account.white_label?.state === 'active' && account.white_label?.hostname;
@@ -265,7 +281,7 @@ export class Security {
 		if (!value) return `/?account=${account}`;
 		Support.assert(typeof value === 'string' && value.length <= 8192 && value.startsWith('/') && !value.startsWith('//') && !/[\\\r\n]/.test(value), 'Invalid SSO return address');
 		const url = new URL(value, Auth.origin);
-		Support.assert(url.origin === new URL(Auth.origin).origin && ['/', '/oauth/authorize', '/integrations/authorize'].includes(url.pathname), 'Invalid SSO return address');
+		Support.assert(url.origin === new URL(Auth.origin).origin && ['/', '/news', '/oauth/authorize', '/integrations/authorize'].includes(url.pathname), 'Invalid SSO return address');
 		if (url.pathname === '/') url.searchParams.set('account', String(account));
 		return url.pathname + url.search + url.hash;
 	}
@@ -281,13 +297,16 @@ export class Security {
 	}
 	static async ssoBegin(req, res) {
 		const account = await Security.ssoAccount(req.params.account, true);
-		Billing.assertCapability({ entitlements: Billing.entitlements(account) }, 'sso', 'SSO requires Pro or Team');
-		const urls = Security.ssoUrls(account);
-		const destination = Security.ssoDestination(req.query.return_to || req.session.return_to, account._id);
-		if (req.hostname !== new URL(urls.origin).hostname) return res.redirect(urls.login + '?return_to=' + encodeURIComponent(destination) + (req.query.test === 'true' ? '&test=true' : ''));
-		if (req.boundAccount) Support.assert(req.boundAccount === String(account._id), 'Account access denied', 403);
 		const test = req.query.test === 'true';
-		if (test && !req.session.user) { req.session.return_to = req.originalUrl; await new Promise((resolve, reject) => req.session.save(error => error ? reject(error) : resolve())); return res.redirect('/login'); }
+		const destination = Security.ssoDestination(req.query.return_to || (test ? null : req.session.return_to), account._id);
+		Billing.assertCapability({ entitlements: Billing.entitlements(account) }, 'sso', 'SSO requires Pro or Team');
+		if (req.boundAccount) Support.assert(req.boundAccount === String(account._id), 'Account access denied', 403);
+		const urls = Security.ssoUrls(account);
+		if (req.hostname !== new URL(urls.origin).hostname) return res.redirect(urls.login + '?return_to=' + encodeURIComponent(destination) + (test ? '&test=true' : ''));
+		if (test && !req.session.user) {
+			req.session.return_to = req.originalUrl;
+			return res.render('login');
+		}
 		if (test) { req.ctx = await Security.context(req, String(account._id)); await Security.ssoAdmin(req); }
 		Support.assert((account.sso?.enabled || test) && account.sso?.certificate && account.sso?.login_url, 'SSO is not configured for this account', 403);
 		const state = Support.token();
@@ -333,6 +352,7 @@ export class Security {
 		const ticket = await Ticket.findOneAndDelete({ hash: Support.hash(Support.text(req.query.ticket, 256)), kind: 'saml-finish', 'data.browser': Support.hash(req.sessionID), expires: { $gt: new Date() } }).lean();
 		Support.assert(ticket, 'SSO sign-in expired or was opened in another browser. Start again.', 401);
 		const account = await Security.ssoAccount(ticket.account, true);
+		Support.assert(req.hostname === new URL(Security.ssoUrls(account).origin).hostname && (!req.boundAccount || req.boundAccount === String(account._id)), 'SSO completion host mismatch', 401);
 		const data = ticket.data;
 		Billing.assertCapability({ entitlements: Billing.entitlements(account) }, 'sso', 'SSO requires Pro or Team');
 		Support.assert((account.sso.enabled || data.test) && data.revision === account.sso.revision && data.fingerprint === Security.ssoFingerprint(account), 'SSO configuration changed; start again', 401);
@@ -369,6 +389,7 @@ export class Security {
 	}
 	static async ssoRecover(req) {
 		Security.browserSession(req);
+		Support.assert(!req.boundAccount || req.boundAccount === req.params.account, 'Account access denied', 403);
 		const account = await Security.ssoAccount(req.params.account, true);
 		Support.assert(await Member.exists({ account: account._id, user: req.session.user, role: 'owner' }), 'Only the account owner can recover SSO', 403);
 		const hash = Support.hash(Support.text(req.body.code, 256));
@@ -380,6 +401,7 @@ export class Security {
 	static async authorizeWithSso(req, res, integration = false) {
 		Support.assert(req.session.user, 'Sign in required', 401);
 		if (integration && req.body.decision === 'deny') return res.redirect(await Auth.approveIntegration(req.session.user, req.body));
+		Support.assert(!req.boundAccount || req.boundAccount === req.body.account, 'Account access denied', 403);
 		try {
 			const ctx = await Security.context(req, req.body.account);
 			res.redirect(integration ? await Auth.approveIntegration(req.session.user, req.body, ctx) : await Auth.authorize(req.session.user, req.body, ctx));
@@ -394,20 +416,22 @@ export class Security {
 	}
 	static mount(app, limit, ssoLimit = limit) {
 		app.use('/auth', (req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
-		app.post('/auth/sso/start', ssoLimit, async (req, res) => {
-			let id = Support.text(req.body.account, 2048);
-			if (!/^[a-f0-9]{24}$/.test(id)) { let url; try { url = new URL(id); } catch { throw new Fault(400, 'Enter the SSO sign-in link from your administrator'); } id = url.pathname.match(/^\/auth\/sso\/([a-f0-9]{24})\/login$/)?.[1]; }
-			const account = await Security.ssoAccount(Support.id(id));
-			Support.assert(Security.ssoActive(account), 'SSO is not available for this account', 403);
-			res.json({ redirect: Security.ssoUrls(account).login + '?return_to=' + encodeURIComponent(Security.ssoDestination(req.session.return_to, account._id)) });
-		});
 		app.get('/auth/sso/finish', ssoLimit, Security.ssoFinish);
 		app.get('/auth/sso/:account/login', ssoLimit, Security.ssoBegin);
 		app.post('/auth/sso/:account/callback', ssoLimit, Security.ssoCallback);
 		app.get('/auth/sso/:account/metadata', ssoLimit, async (req, res) => { const account = await Security.ssoAccount(req.params.account, true); Billing.assertCapability({ entitlements: Billing.entitlements(account) }, 'sso', 'SSO requires Pro or Team'); Support.assert(account.sso?.certificate, 'Save the identity provider configuration first'); res.type('application/xml').send(Security.saml(account).generateServiceProviderMetadata(null, null)); });
-		app.get('/auth/sso/:account/recovery', limit, (req, res) => res.render('sso-recovery', { account: Support.id(req.params.account), signedIn: Boolean(req.session.user && !req.session.sso) }));
+		app.get('/auth/sso/:account/recovery', limit, (req, res) => {
+			const account = Support.id(req.params.account);
+			Support.assert(!req.boundAccount || req.boundAccount === account, 'Account access denied', 403);
+			const signedIn = Boolean(req.session.user && !req.session.sso);
+			if (!signedIn && req.query.sign_in === 'true') {
+				req.session.return_to = `/auth/sso/${account}/recovery`;
+				return res.render('login');
+			}
+			return res.render('sso-recovery', { account, signedIn });
+		});
 		app.post('/auth/sso/:account/recovery', limit, async (req, res) => res.json(await Security.ssoRecover(req)));
-		app.get('/login', (req, res) => res.render('login'));
+		app.get('/login', (req, res) => Security.login(req, res, { showRegions: true }));
 		app.get('/signup', (req, res) => {
 			if (req.boundAccount) return res.redirect(new URL('/signup', Auth.origin).toString());
 			if (typeof req.query.return_to === 'string' && req.query.return_to.startsWith('/oauth/authorize?')) { try { req.session.return_to = Auth.continuation(req.query.return_to); } catch { delete req.session.return_to; } }
@@ -415,10 +439,10 @@ export class Security {
 				const attribution = Auth.attribution(req.query);
 				if (Object.keys(attribution).length) req.session.signupAttribution = { ...attribution, captured_at: Date.now() };
 			}
-			res.render('auth', { kind: 'signup' });
+			res.render('auth', { kind: 'signup', regionLinks: Auth.regionLinks(req, '/signup') });
 		});
 		app.post('/auth/signup', limit, async (req, res) => {
-			Support.assert(Security.signupEnabled(), 'Signup is disabled', 403); Support.assert(!req.boundAccount, 'Create accounts at app.typerelay.com', 403);
+			Support.assert(Security.signupEnabled(), 'Signup is disabled', 403); Support.assert(!req.boundAccount, 'Create accounts at ' + new URL(Auth.origin).hostname, 403);
 			const acquisition = Auth.adsEnabled(req) && req.session.signupAttribution?.captured_at > Date.now() - 30 * 86400000 ? Auth.attribution(req.session.signupAttribution) : undefined;
 			const email = Security.email(req.body.email);
 			const user = await Auth.signup(email, req.body.name, acquisition);

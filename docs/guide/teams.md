@@ -67,6 +67,6 @@ An existing personal abbreviation remains usable if your access becomes read-onl
 
 ## Plan changes
 
-Pro costs $4 per user per month for 1–5 users. Team costs $8 per user per month from the first seat. The owner and pending invitations count toward purchased capacity; buy enough seats before adding more people. Seat reductions and Team-to-Pro changes take effect at renewal only after active members and pending invitations fit the requested capacity.
+Pro costs $4 USD or €4 EUR per user per month for 1–5 users. Team costs $8 USD or €8 EUR per user per month from the first seat. Billing currency follows your app region. Prices exclude applicable taxes. The owner and pending invitations count toward purchased capacity; buy enough seats before adding more people. Seat reductions and Team-to-Pro changes take effect at renewal only after active members and pending invitations fit the requested capacity.
 
 After a downgrade from Team, non-owner memberships cannot use that account and sharing controls are disabled. Existing content is retained. Upgrade again or remove extra members and sharing grants as appropriate.

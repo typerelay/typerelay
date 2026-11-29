@@ -1,0 +1,122 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import pug from 'pug';
+import { Account } from '../model/index.js';
+import { AccountAccess } from '../services/account_access.js';
+import { Billing } from '../services/billing.js';
+import { StripeProvisioner } from '../scripts/provision-stripe.js';
+import { hostedServers } from '../public/server-region.js';
+
+class Fixture {
+	static env(t, region) {
+		t.mock.property(process, 'env', { ...process.env, APP_URL: hostedServers[region], BILLING_ENABLED: 'true', WHITE_LABEL_ENABLED: String(region === 'us'), STRIPE_SECRET_KEY: 'sk_test_fixture', STRIPE_FREE_PRICE_ID: 'price_free', STRIPE_PRO_PRICE_ID: 'price_pro', STRIPE_TEAM_PRICE_ID: 'price_team' });
+	}
+	static price(plan, currency) {
+		return { id: 'price_' + plan, active: true, ...StripeProvisioner.priceParams({ id: 'prod_' + plan }, Billing.plans[plan], currency), recurring: { interval: 'month', interval_count: 1, usage_type: 'licensed' } };
+	}
+	static account(t, billing = {}) {
+		const account = { _id: 'account', billing: { stripe_customer_id: 'cus_regional', ...billing } };
+		t.mock.method(Billing, 'account', async () => account);
+		t.mock.method(Billing, 'validateChangeUsage', async () => undefined);
+		t.mock.method(AccountAccess, 'acquire', async () => undefined);
+		t.mock.method(AccountAccess, 'write', async (_, action) => action({}));
+		t.mock.method(Account, 'updateOne', async () => ({ matchedCount: 1 }));
+		return account;
+	}
+}
+
+for (const [region, currency, symbol] of [['us', 'usd', '$'], ['eu', 'eur', '€']]) test(region + ' checkout and subscription prices use their configured currency', async t => {
+	Fixture.env(t, region);
+	const account = Fixture.account(t);
+	const payment = [];
+	const stripe = { prices: { retrieve: async () => Fixture.price('team', currency) }, checkout: { sessions: { create: async params => { payment.push(params); return { id: 'cs', url: 'https://checkout.example/region' }; } } } };
+	await Billing.checkout(account._id, null, { plan: 'team', seats: 2, currency: 'other' }, { stripe });
+	assert.deepEqual(payment[0].line_items, [{ price: 'price_team', quantity: 2 }]);
+	assert.equal(payment[0].currency, currency);
+	assert.deepEqual(payment[0].adaptive_pricing, { enabled: false });
+	assert.deepEqual(payment[0].automatic_tax, { enabled: true });
+	const usage = { libraries: 0, snippets: 0, machines: 0, people: 1, invitations: 0 };
+	const locals = Billing.locals(account, { role: 'owner' }, usage);
+	const page = pug.renderFile('views/ajax/subscription.pug', locals);
+	assert.ok(page.includes(symbol + '4/user/month') && page.includes(symbol + '8/user/month') && page.includes(symbol + '0'));
+	assert.ok(page.includes('Prices in ' + currency.toUpperCase()));
+	stripe.prices.retrieve = async () => Fixture.price('team', currency === 'usd' ? 'eur' : 'usd');
+	await assert.rejects(Billing.checkout(account._id, null, { plan: 'team', seats: 2 }, { stripe }), error => error.code === 'billing_mismatch');
+	assert.equal(payment.length, 1);
+});
+
+for (const region of ['us', 'eu']) test(region + ' Team offers reflect white-label availability', t => {
+	Fixture.env(t, region);
+	const account = { plan: 'pro', billing: { status: 'active', seat_quantity: 1 } };
+	const usage = { libraries: 0, snippets: 0, machines: 0, people: 1, invitations: 0 };
+	const locals = Billing.locals(account, { role: 'owner' }, usage);
+	const page = pug.renderFile('views/ajax/subscription.pug', locals);
+	assert.equal((page.match(/white-label branding, and custom domains/g) || []).length, region === 'us' ? 2 : 0);
+	assert.match(page, /No plan user cap/);
+	assert.match(page, /Change to Team/);
+});
+
+for (const [region, currency] of [['us', 'usd'], ['eu', 'eur']]) test(region + ' plan changes confirm the regional Price in Stripe Portal', async t => {
+	Fixture.env(t, region);
+	const account = Fixture.account(t, { stripe_subscription_id: 'sub_pro', status: 'active' });
+	const subscription = { id: 'sub_pro', customer: 'cus_regional', metadata: Billing.metadata(account, 'pro'), items: { data: [{ id: 'si', price: Fixture.price('pro', currency), quantity: 1 }] } };
+	const configurations = [];
+	const sessions = [];
+	const stripe = {
+		prices: { retrieve: async id => Fixture.price(id.replace('price_', ''), currency) },
+		subscriptions: { retrieve: async () => subscription },
+		billingPortal: {
+			configurations: { list: async () => ({ data: configurations }), create: async params => { const configuration = { id: 'portal_change', ...params }; configurations.push(configuration); return configuration; } },
+			sessions: { create: async params => { sessions.push(params); return { url: 'https://billing.example/region' }; } },
+		},
+	};
+	const params = { plan: 'team', seats: 2 };
+	assert.equal((await Billing.change(account._id, params, { stripe })).url, 'https://billing.example/region');
+	assert.equal(configurations[0].features.subscription_update.products[0].prices[0], 'price_team');
+	assert.deepEqual(sessions[0].flow_data.subscription_update_confirm.items, [{ id: 'si', price: 'price_team', quantity: 2 }]);
+	await Billing.change(account._id, params, { stripe });
+	assert.equal(configurations.length, 1);
+	stripe.prices.retrieve = async () => ({ ...Fixture.price('team', currency), tax_behavior: 'inclusive' });
+	await assert.rejects(Billing.change(account._id, params, { stripe }), error => error.code === 'billing_mismatch');
+	assert.equal(sessions.length, 2);
+});
+
+test('EU validates Free tracking, renewal reductions, and legacy USD subscription events', async t => {
+	Fixture.env(t, 'eu');
+	const account = Fixture.account(t, { stripe_subscription_id: 'sub_team', status: 'active', seat_quantity: 3 });
+	const subscription = { id: 'sub_team', customer: 'cus_regional', metadata: Billing.metadata(account, 'team'), items: { data: [{ price: Fixture.price('team', 'eur'), quantity: 3, current_period_start: 100, current_period_end: 200 }] } };
+	const phases = [];
+	const stripe = {
+		prices: { retrieve: async id => Fixture.price(id.replace('price_', ''), 'eur') },
+		subscriptions: { retrieve: async () => subscription, list: async () => ({ data: [] }), create: async params => { assert.deepEqual(params.items, [{ price: 'price_free', quantity: 1 }]); return { id: 'sub_free_eu' }; } },
+		subscriptionSchedules: { create: async () => ({ id: 'sched', current_phase: { start_date: 100 } }), update: async (_, params) => phases.push(...params.phases) },
+	};
+	await Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe });
+	assert.deepEqual(phases[1].items, [{ price: 'price_pro', quantity: 2 }]);
+	account.billing.status = 'canceled';
+	assert.equal(await Billing.ensureFreeSubscription(account, {}, { stripe }), 'sub_free_eu');
+	const historical = { ...Fixture.price('team', 'usd'), id: 'price_original_us_team' };
+	subscription.items.data[0].price = historical;
+	assert.equal(Billing.planFromSubscription(subscription), 'team');
+	account.billing.status = 'active';
+	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe }), error => error.code === 'billing_currency_mismatch');
+	assert.equal(phases.length, 2);
+});
+
+test('the EU provisioner adds only missing EUR Prices to the existing products', async t => {
+	Fixture.env(t, 'eu');
+	const createdPrices = [];
+	const products = Object.values(Billing.plans).map(plan => ({ id: 'prod_' + plan.key, default_price: 'usd_' + plan.key, metadata: StripeProvisioner.metadata(plan.key) }));
+	const eurPro = { ...Fixture.price('pro', 'eur'), id: 'existing_eur_pro' };
+	const stripe = {
+		tax: { settings: { retrieve: async () => ({ status: 'active' }) }, registrations: { list: async () => ({ data: [{}] }) } },
+		products: { list: async () => ({ data: products }), update: () => assert.fail('EU changed a shared product'), create: () => assert.fail('EU created a shared product') },
+		prices: { list: async ({ product }) => ({ data: [Fixture.price(product.slice(5), 'usd'), ...(product === 'prod_pro' ? [eurPro] : [])] }), create: async params => { createdPrices.push(params); return { id: 'new_' + params.metadata.plan_key, ...params }; } },
+		billingPortal: { configurations: { list: async () => ({ data: [] }), create: async () => ({ id: 'portal' }) } },
+		webhookEndpoints: { list: async () => ({ data: [] }), create: async params => params },
+	};
+	const result = await StripeProvisioner.run(stripe);
+	assert.deepEqual(result.products.map(entry => entry.price.id), ['new_free', 'existing_eur_pro', 'new_team']);
+	assert.deepEqual(createdPrices.map(price => [price.currency, price.unit_amount, price.tax_behavior]), [['eur', 0, 'exclusive'], ['eur', 800, 'exclusive']]);
+	assert.equal(result.webhook.url, hostedServers.eu + '/billing/webhook');
+});

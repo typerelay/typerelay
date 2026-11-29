@@ -41,4 +41,4 @@ if passkeysAvailable
 				input#passkey-name.form-control.form-control-sm(name="name" value="My passkey" required maxlength="100")
 				button.btn.btn-outline-secondary.btn-sm(type="submit") Add passkey
 else
-	.alert.alert-secondary Passkeys are managed at app.typerelay.com because they are bound to that domain.
+	.alert.alert-secondary Passkeys are managed at #{canonicalHostname}.

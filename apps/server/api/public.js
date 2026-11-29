@@ -50,7 +50,7 @@ export class PublicApi {
 		app.post('/integrations/token', tokenLimit, async (req, res) => { res.set('Cache-Control', 'no-store'); res.json(await Auth.exchangeIntegration(req.body)); });
 		app.get('/integrations/authorize', async (req, res) => {
 			const { client, scopes } = await Auth.integrationRequest(req.query);
-			if (!req.session.user) { req.session.return_to = req.originalUrl; return res.render('login', { returnTo: req.originalUrl }); }
+			if (!req.session.user) return Security.login(req, res, { accountId: client.account, returnTo: req.originalUrl });
 			res.setHeader('Content-Security-Policy', String(res.getHeader('Content-Security-Policy') || '').replace("form-action 'self'", "form-action 'self' " + new URL(req.query.redirect_uri).origin));
 			const members = await Member.find({ user: req.session.user }).lean();
 			const accounts = (await Account.find({ _id: { $in: members.map(member => member.account) } }).lean()).filter(account => (!req.boundAccount || String(account._id) === req.boundAccount) && (!req.session.sso || String(account._id) === req.session.sso.account) && (!client.account || Support.equal(client.account, account._id)) && Billing.entitlements(account).capabilities.api);

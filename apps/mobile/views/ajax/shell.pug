@@ -7,16 +7,23 @@ main.mobile-app#workspace
 			p Search, edit, and sync your TypeRelay libraries. Then use the TypeRelay keyboard in any app.
 		.auth-card
 			form#login-form
-				button.primary-button.wide(type="submit")
-					span Sign in
-				details.login-advanced#login-advanced
+				fieldset.mobile-regions
+					legend Choose your TypeRelay server
+					each label, key in { us: 'United States', eu: 'Europe' }
+						label.region-choice
+							input(type="radio" name="region" value=key checked=key === 'us')
+							span= label
+				details#advanced-server
 					summary Advanced
 					label.mobile-field(for="server")
-						span Server URL
-						input#server(type="url" required value="https://app.typerelay.com" autocomplete="url" autocapitalize="none" spellcheck="false")
-			button.secondary-button.wide#create-account(type="button")
-				span Create account
+						span Custom server URL
+						input#server(type="url" autocomplete="url" autocapitalize="none" spellcheck="false" disabled)
+				button.primary-button.wide(type="submit")
+					span Sign in
 			p#preview-notice.preview-notice(hidden) Browser preview uses your development account. Native keyboard behavior requires the installed app.
+		div.mobile-regions.signup-regions(role="group" aria-label="Create account")
+			each label, region in { us: "Create account in US", eu: "Create account in EU" }
+				button.secondary-button(type="button" id="signup-" + region)= label
 	section#signed-in(hidden)
 		section.mobile-screen#snippets-screen(data-screen="snippets")
 			header.mobile-topbar

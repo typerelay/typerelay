@@ -5,6 +5,7 @@ import Swal from 'sweetalert2';
 import { App } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import { Network } from '@capacitor/network';
+import { hostedServers } from '@server/public/server-region.js';
 import { RichEditor } from '@server/browser/rich-editor.js';
 import { TemplateRuntime } from '@server/public/template-runtime.js';
 import { TemplateEditor } from '@server/public/template-editor.js';
@@ -318,9 +319,18 @@ export class MobileApp {
   (globalThis as any).Swal = Swal;
   MobileApp.$('app').replaceChildren(...new DOMParser().parseFromString(shell(), 'text/html').body.childNodes);
   MobileApp.$('form-modal').addEventListener('hidden.bs.modal', () => { MobileApp.editorCloseJob = MobileApp.editorCloseJob.catch(() => undefined).then(MobileApp.finishEditorClose).catch(MobileApp.error); });
-  MobileApp.input('server').oninvalid = () => { (MobileApp.$('login-advanced') as HTMLDetailsElement).open = true; };
-  MobileApp.$('login-form').onsubmit = event => { event.preventDefault(); void MobileApp.busy((event.target as HTMLFormElement).querySelector('button')!, () => Auth.begin(MobileApp.input('server').value)); };
-  MobileApp.$('create-account').onclick = () => { void MobileApp.busy(MobileApp.$('create-account') as HTMLButtonElement, () => Auth.begin(MobileApp.input('server').value, true)); };
+  const form = MobileApp.$('login-form') as HTMLFormElement;
+  const advanced = MobileApp.$('advanced-server') as HTMLDetailsElement;
+  const custom = MobileApp.input('server');
+  const regions = form.elements.namedItem('region') as RadioNodeList;
+  const selectedServer = () => advanced.open ? custom.value.trim() : Preview.enabled ? Preview.origin : hostedServers[regions.value as 'us' | 'eu'];
+  advanced.ontoggle = () => { custom.disabled = !advanced.open; custom.required = advanced.open; };
+  for (const radio of form.querySelectorAll<HTMLInputElement>('[name="region"]')) radio.onclick = () => { advanced.open = false; };
+  form.onsubmit = event => { event.preventDefault(); void MobileApp.busy(form.querySelector<HTMLButtonElement>('[type=submit]')!, () => Auth.begin(selectedServer())); };
+  for (const region of ['us', 'eu'] as const) {
+   const button = MobileApp.$('signup-' + region) as HTMLButtonElement;
+   button.onclick = () => { void MobileApp.busy(button, () => Auth.begin(Preview.enabled ? Preview.origin : hostedServers[region], true)); };
+  }
   MobileApp.$('settings-sync').onclick = () => { void MobileApp.busy(MobileApp.$('settings-sync') as HTMLButtonElement, MobileApp.sync); };
   MobileApp.$('profile').onclick = MobileApp.showSettings;
   MobileApp.$('settings-back').onclick = () => MobileApp.switchScreen('snippets');
@@ -339,8 +349,10 @@ export class MobileApp {
   createRoot(MobileApp.$('controller')).render(createElement(Controller));
   Auth.onError = MobileApp.error;
   await Auth.initialize(async () => { await MobileApp.load(); void MobileApp.refreshEmailConfirmation().catch(() => undefined); await MobileApp.sync(); });
-  if (Auth.server || Preview.enabled) MobileApp.input('server').value = Auth.server || Preview.origin;
-  if (Preview.enabled) { MobileApp.input('server').readOnly = true; MobileApp.$('preview-notice').hidden = false; }
+  const savedServer = Auth.server || Auth.lastServer;
+  if (Preview.enabled) { custom.value = Preview.origin; custom.readOnly = true; MobileApp.$('preview-notice').hidden = false; }
+  else if (savedServer === hostedServers.eu) regions.value = 'eu';
+  else if (savedServer && savedServer !== hostedServers.us) { custom.value = savedServer; advanced.open = true; }
   await MobileApp.load();
   await Network.addListener('networkStatusChange', status => { if (status.connected) void MobileApp.sync().catch(MobileApp.error); });
   if (!Preview.enabled) await App.addListener('appStateChange', event => { MobileApp.active = event.isActive; if (event.isActive) { void MobileApp.sync().catch(MobileApp.error); void MobileApp.refreshEmailConfirmation().catch(() => undefined); } else void MobileApp.persistDraft().catch(MobileApp.error); });

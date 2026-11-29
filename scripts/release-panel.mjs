@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Maintainer release entry point. Reuses the Helpmonks hardware signer; never publishes.
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import net from 'node:net';
@@ -84,7 +85,7 @@ export class PanelRelease {
 		if (!dry && platform !== expectedPlatform) throw new Error(mode === 'windows' ? 'Run Windows signing on Omarchy' : mode === 'linux' ? 'Run Linux packaging in the configured Linux release machine' : 'Run macOS signing on the Mac');
 		if (report && !path.isAbsolute(report)) throw new Error('--report must be an absolute path');
 		if (resume && (mode !== 'macos' || !path.isAbsolute(resume))) throw new Error('--resume requires macos and an absolute run directory');
-		return { mode, target, dry, report, appimageOnly, resume, targetExplicit };
+		return { mode, target, dry, report: report && path.normalize(report), appimageOnly, resume, targetExplicit };
 	}
 	static buildEnvironment(environment) {
 		const result = { ...environment };
@@ -121,11 +122,91 @@ export class PanelRelease {
 		const recovery = file + '.recovery';
 		try { await fs.mkdir(recovery); } catch (error) { if (error.code === 'EEXIST') throw new Error('Another release is recovering this run lock: ' + file); throw error; }
 		try {
-			const owner = Number(await fs.readFile(file, 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error; }));
-			if (owner) { try { process.kill(owner, 0); throw new Error('Release run is active in process ' + owner); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
-			else { try { await fs.access(file); throw new Error('Release lock has no valid owner; inspect ' + file); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
-			await fs.rm(file, { force: true }); const handle = await fs.open(file, 'wx', 0o600); await handle.writeFile(String(process.pid)); await handle.close(); return file;
+			const stat = await fs.lstat(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+			if (stat) {
+				if (!stat.isFile()) throw new Error('Unexpected release lock file: ' + file);
+				const owner = Number(await fs.readFile(file, 'utf8').catch(error => { if (error.code !== 'ENOENT') throw error; return NaN; }));
+				if (!Number.isSafeInteger(owner) || owner <= 0) throw new Error('Release lock has no valid owner; inspect ' + file);
+				try { process.kill(owner, 0); throw new Error('Release run is active in process ' + owner); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+				await fs.unlink(file);
+			}
+			const handle = await fs.open(file, 'wx', 0o600); await handle.writeFile(String(process.pid)); await handle.close(); return file;
 		} finally { await fs.rmdir(recovery); }
+	}
+	static async validateReportPath(report) {
+		// The report may be in a new directory below an existing symlink.
+		let parent = path.dirname(report);
+		while (true) {
+			try {
+				const resolved = await fs.realpath(parent);
+				const root = await fs.realpath(PanelRelease.root);
+				const destination = path.join(resolved, path.relative(parent, report));
+				for (const candidate of [path.relative(path.resolve(PanelRelease.root), report), path.relative(root, destination)]) {
+					if (/^(?:apps\/desktop\/src-tauri\/)?target\/(?:.*\/)?(?:deps|build|incremental|\.fingerprint|examples)(?:\/|$)/i.test(candidate)) throw new Error('Choose a --report path outside Cargo compiler caches');
+				}
+				return;
+			} catch (error) {
+				if (error.code !== 'ENOENT' || parent === path.dirname(parent)) throw error;
+				parent = path.dirname(parent);
+			}
+		}
+	}
+	static async pruneCompletedRuns(root) {
+		const directories = async directory => (await fs.readdir(directory, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => path.join(directory, entry.name));
+		const releaseRoot = path.join(await fs.realpath(root), 'target/desktop-releases');
+		if (await fs.realpath(releaseRoot) !== releaseRoot) return;
+		const candidates = [];
+		for (const platform of ['linux', 'macos', 'windows']) {
+			const directory = path.join(releaseRoot, platform);
+			if (!await fs.lstat(directory).then(stat => stat.isDirectory(), error => { if (error.code === 'ENOENT') return false; throw error; })) continue;
+			for (const run of await directories(directory)) {
+				if (/^[0-9a-f]{12}-[a-zA-Z0-9]{6}$/.test(path.basename(run))) candidates.push([run, platform]);
+			}
+		}
+		for (const [run, platform] of candidates) {
+			let lock;
+			try {
+				const receipt = path.join(run, 'release-verification.json');
+				if (!(await fs.lstat(receipt)).isFile() || await fs.realpath(receipt) !== receipt) continue;
+				lock = await PanelRelease.lockRun(run);
+				const report = JSON.parse(await fs.readFile(receipt, 'utf8'));
+				if (report.product !== 'TypeRelay' || report.platform !== platform || report.verified !== true || !report.commit?.startsWith(path.basename(run).slice(0, 12))) continue;
+				if (!path.isAbsolute(report.directory) || await fs.realpath(report.directory) !== run) continue;
+				if (platform === 'macos') {
+					const notarization = path.join(run, 'notarization.json');
+					if (!(await fs.lstat(notarization)).isFile() || await fs.realpath(notarization) !== notarization) continue;
+					const state = JSON.parse(await fs.readFile(notarization, 'utf8'));
+					if (state.completed !== true || state.status !== 'Accepted' || !['commit', 'version', 'target'].every(key => state[key] === report[key])) continue;
+				}
+				const parents = [run, ...(await directories(run)).filter(directory => /^[\w]+(?:-[\w]+){2,}$/.test(path.basename(directory)))];
+				const caches = [];
+				for (const parent of parents) {
+					const release = path.join(parent, 'release');
+					for (const name of ['.fingerprint', 'build', 'deps', 'examples', 'incremental']) {
+						const cache = path.join(release, name);
+						const stat = await fs.lstat(cache).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+						if (stat?.isDirectory() && await fs.realpath(cache) === cache) caches.push(cache);
+					}
+				}
+				if (!caches.length || !Array.isArray(report.artifacts) || !report.artifacts.length) continue;
+				const bundle = path.join(run, report.target, 'release/bundle') + path.sep;
+				for (const artifact of report.artifacts) {
+					const file = path.resolve(run, artifact.file);
+					if (!bundle.startsWith(run + path.sep) || !file.startsWith(bundle) || await fs.realpath(file) !== file) throw new Error('Release artifact is outside the expected bundle');
+					const stat = await fs.lstat(file);
+					if (!stat.isFile() || stat.size !== artifact.size) throw new Error('Release artifact is missing or changed');
+					const hash = createHash('sha256');
+					for await (const chunk of createReadStream(file)) hash.update(chunk);
+					if (hash.digest('hex') !== artifact.sha256) throw new Error('Release artifact hash changed');
+				}
+				for (const cache of caches) await fs.rm(cache, { recursive: true, force: true });
+				console.log('Removed compiler intermediates from ' + run);
+			} catch (error) {
+				if (!['ENOENT', 'EEXIST'].includes(error.code)) console.warn('Kept release intermediates in ' + run + ': ' + error.message);
+			} finally {
+				if (lock) await fs.rm(lock, { force: true });
+			}
+		}
 	}
 	static async saveNotarization(directory, state) {
 		const file = path.join(directory, 'notarization.json'); await fs.writeFile(file + '.tmp', JSON.stringify(state, null, 2) + '\n', { mode: 0o600 }); await fs.rename(file + '.tmp', file);
@@ -218,6 +299,7 @@ export class PanelRelease {
 	static async main(args = process.argv.slice(2)) {
 		if (args[0] === 'sign-file') { if (args.length !== 4) throw new Error('Invalid signing hook request'); return SigningBridge.requestTauri(args[1],args[2],args[3]); }
 		const options = PanelRelease.options([...args]);
+		if (options.report) await PanelRelease.validateReportPath(options.report);
 		const linuxCommit = options.mode === 'linux' ? process.env.TYPERELAY_BOOKWORM_COMMIT : undefined;
 		if (options.mode === 'linux' && !options.dry) {
 			if (!linuxCommit) {
@@ -260,7 +342,7 @@ export class PanelRelease {
 		const environment = options.mode === 'windows' ? NativeTools.environment(baseEnvironment) : baseEnvironment;
 		let nativeTools=[]; let signer; let signingEnvironment; let bridge; let lock; let ownsSigningEnvironment = false;
 		try {
-			if (options.mode === 'macos') lock = await PanelRelease.lockRun(target);
+			lock = await PanelRelease.lockRun(target);
 			await fs.rm(path.join(target, 'release-verification.json'), { force: true }); if (options.report) await fs.rm(options.report, { force: true });
 			if (resume) { const saved = JSON.parse(await fs.readFile(path.join(target, 'notarization.json'), 'utf8')); saved.completed = false; await PanelRelease.saveNotarization(target, saved); }
 			if (!resume) {
@@ -355,6 +437,7 @@ export class PanelRelease {
 			if (lock) { await fs.rm(path.join(target, 'release-verification.json'), { force: true }); if (options.report) await fs.rm(options.report, { force: true }); const saved = await fs.access(path.join(target, 'notarization.json')).then(() => true, () => false); if (saved) throw new Error(error.message + '\nResume: node scripts/release-panel.mjs macos --target ' + options.target + ' --resume ' + JSON.stringify(target)); }
 			throw error;
 		} finally { if (lock) await fs.rm(lock, { force: true }); if (bridge) await bridge.close(); if (ownsSigningEnvironment) await signer.cleanupWindowsSigningEnvironment(signingEnvironment); await fs.rm(temporary, { recursive: true, force: true }); }
+		await PanelRelease.pruneCompletedRuns(PanelRelease.root).catch(error => console.warn('Release cleanup skipped: ' + error.message));
 	}
 }
 if (process.argv[1]) { const entry = await fs.realpath(path.resolve(process.argv[1])).catch(() => path.resolve(process.argv[1])); if (import.meta.url === pathToFileURL(entry).href) PanelRelease.main().catch(error => { console.error(error.message); process.exitCode = 1; }); }

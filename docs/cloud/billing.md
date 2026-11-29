@@ -1,6 +1,6 @@
 ---
 title: "TypeRelay Cloud billing"
-description: "Understand TypeRelay Cloud plans, trials, billing, seat limits, cancellation, Stripe Tax, and custom-domain CNAME and ownership TXT verification."
+description: "Understand TypeRelay Cloud plans, USD and EUR pricing, trials, seat limits, cancellation, Stripe Tax, and custom-domain CNAME and ownership TXT verification."
 ---
 
 # Billing
@@ -9,7 +9,7 @@ Hosted TypeRelay accounts start on Free. Account owners and admins can open **Se
 
 If a billing action reports that billing changed, refresh Subscription and retry. An older confirmation cannot overwrite a newer subscription update or cancellation.
 
-Free includes one person, 250 active snippets, one active library, and one connected machine. API and MCP access require Pro or Team. Pro costs $4 per user per month for 1–5 users, including the owner. Team costs $8 per user per month with no plan user cap. Both paid plans include sharing, team management, team statistics and private web AI; local AI is available on all plans. Brand assets and custom domains require Team. Trashed content does not count until restored; existing data is retained after a downgrade.
+Free includes one person, 250 active snippets, one active library, and one connected machine. API and MCP access require Pro or Team. Pro costs $4 USD or €4 EUR per user per month for 1–5 users, including the owner. Team costs $8 USD or €8 EUR per user per month with no plan user cap. The US app bills in USD and the EU app bills in EUR. Both paid plans include sharing, team management, team statistics and private web AI; local AI is available on all plans. Team accounts in the US can add brand assets and custom domains. Trashed content does not count until restored; existing data is retained after a downgrade.
 
 Both paid plans start at one purchased seat. Pending invitations reserve seats. Purchase enough seats in Subscription before inviting or adding people. An active Pro trial allows up to five users. Seat reductions and Team-to-Pro changes take effect at renewal after current members and invitations fit the target.
 
@@ -27,7 +27,7 @@ Stripe Tax is enabled for Checkout. Keep the live account's registrations active
 
 ## White-label domains
 
-Team owners and admins can upload a navigation logo, login logo, and favicon in **Settings → White-label**. For a custom hostname, save the hostname first. Add both DNS records shown in these settings:
+On the US app, Team owners and admins can upload a navigation logo, login logo, and favicon in **Settings → White-label**. For a custom hostname, save the hostname first. Add both DNS records shown in these settings:
 
 | Type | Name | Value |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ Domain changes run one at a time per account. A conflicting request returns 409;
 
 Older Cloudflare records without account and claim metadata require operator reconciliation before domain changes or cleanup. TypeRelay preserves their existing routing and reservation and does not automatically adopt or delete them. A disabled domain stays disabled until its pending cleanup is resolved, even if the Team entitlement returns.
 
-Passkeys remain bound to `app.typerelay.com`; branded domains support password, magic-link, and authenticator-code sign-in.
+Passkeys are bound to the regional application hostname (`app.typerelay.com` for US or `app-eu.typerelay.com` for EU); branded domains support password, magic-link, and authenticator-code sign-in.
 
 ## Single sign-on
 

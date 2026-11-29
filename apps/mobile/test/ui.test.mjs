@@ -42,6 +42,18 @@ test('updating a focused row preserves its initiating control', () => {
  assert.equal(fixture.dom.window.document.activeElement.dataset.use, 'one'); fixture.dom.window.close();
 });
 
+test('body-mounted SweetAlert toasts and dialogs use all four safe-area insets', async () => {
+ const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
+ const dom = new JSDOM('<body><div class="swal2-container swal2-top-end"></div><div class="swal2-container swal2-center"></div></body>');
+ const style = dom.window.document.createElement('style');
+ style.textContent = css.match(/\.swal2-container\s*\{[^}]+}/)?.[0] ?? '';
+ dom.window.document.head.append(style);
+ try {
+  const padding = ['top', 'right', 'bottom', 'left'].map(side => `calc(0.625em + var(--app-inset-${side}))`).join(' ');
+  for (const overlay of dom.window.document.body.children) assert.equal(dom.window.getComputedStyle(overlay).getPropertyValue('--swal2-container-padding'), padding);
+ } finally { dom.window.close(); }
+});
+
 
 test('template answers refresh only the current drawer preview and ignore stale renders', async () => {
  const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div>', { runScripts: 'outside-only' });

@@ -31,7 +31,26 @@ pub fn input_monitoring(prompt:bool)->bool { #[cfg(target_os="macos")] {native::
 pub fn open_accessibility_settings()->Result<()> { #[cfg(target_os="macos")] {native::open_accessibility_settings()} #[cfg(not(target_os="macos"))] {anyhow::bail!("Accessibility settings are available on macOS")} }
 pub fn open_input_monitoring_settings()->Result<()> { #[cfg(target_os="macos")] {native::open_input_monitoring_settings()} #[cfg(not(target_os="macos"))] {anyhow::bail!("Input Monitoring settings are available on macOS")} }
 pub fn open_tui()->Result<()> {native::open_tui()}
-pub fn open_web_app(url:Option<&str>)->Result<()> {if url==Some("#statistics"){let root=typerelay_client::editor::Paths::config_dir()?;let identity=typerelay_client::database::Database::open(&root.join("snippets"))?.meta("statistics_identity")?.unwrap_or_default();let server=identity["server"].as_str().unwrap_or("https://app.typerelay.com");let mut url=tauri::Url::parse(server)?;anyhow::ensure!(["http","https"].contains(&url.scheme()),"Invalid server URL");url.set_path("/");if let Some(account)=identity["account"].as_str(){url.query_pairs_mut().append_pair("account",account);}url.set_fragment(Some("statistics"));return native::open_url(url.as_str());}let url=url.unwrap_or("https://app.typerelay.com");anyhow::ensure!(["https://app.typerelay.com","https://feedback.typerelay.com","https://docs.typerelay.com","https://typerelay.com","mailto:hi@typerelay.com","https://razuna.com","https://streamient.com","https://managani.com","https://helpmonks.com","https://mailtwine.com"].contains(&url),"Unsupported TypeRelay link");native::open_url(url)}
+pub fn open_web_app(url:Option<&str>)->Result<()> {
+    use typerelay_client::settings::{SettingsStore, US_SERVER};
+    if let Some(url)=url.filter(|url|*url!="#statistics") {
+        anyhow::ensure!(["https://feedback.typerelay.com","https://docs.typerelay.com","https://typerelay.com","mailto:hi@typerelay.com","https://razuna.com","https://streamient.com","https://managani.com","https://helpmonks.com","https://mailtwine.com"].contains(&url),"Unsupported TypeRelay link");
+        return native::open_url(url);
+    }
+    let root=typerelay_client::editor::Paths::config_dir()?;
+    let saved=SettingsStore::open(root.join("settings.yml"))?.settings.sync_url;
+    let identity=typerelay_client::database::Database::open(&root.join("snippets"))?.meta("statistics_identity")?.unwrap_or_default();
+    let server=identity["server"].as_str().or((!saved.is_empty()).then_some(saved.as_str())).unwrap_or(US_SERVER);
+    let mut destination=tauri::Url::parse(server)?;
+    anyhow::ensure!(destination.scheme()=="https" || (destination.scheme()=="http" && matches!(destination.host_str(),Some("localhost"|"127.0.0.1"))),"Invalid server URL");
+    anyhow::ensure!(destination.username().is_empty() && destination.password().is_none(),"Invalid server URL");
+    destination.set_path("/");
+    destination.set_query(None);
+    destination.set_fragment(None);
+    if let Some(account)=identity["account"].as_str(){destination.query_pairs_mut().append_pair("account",account);}
+    if url==Some("#statistics"){destination.set_fragment(Some("statistics"));}
+    native::open_url(destination.as_str())
+}
 #[cfg(target_os="macos")]
 pub fn release_modifiers()->Result<()> {native::release_modifiers()}
 

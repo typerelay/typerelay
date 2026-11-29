@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
-use typerelay_client::{database::Database, editor::Paths, sync::Sync};
+use typerelay_client::{database::Database, editor::Paths, settings::{EU_SERVER, US_SERVER}, sync::Sync};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action { Connect, Disconnect, Enroll, ImportYaml, ImportBundle, ImportEspanso, Export, Drafts, Recovery, Conflicts, Personal, Language, Indent, Validate, MigrateCheck, Migrate, Help, SaveAsNew, Review, DraftExport, DraftDestination, MergeConflict }
@@ -154,7 +154,13 @@ impl App {
             Action::Validate=>self.workflow=Some(Workflow::message("Validation",format!("Valid: {} snippets",db.snapshot()?.len()))),
             Action::Connect|Action::Disconnect=>{
                 anyhow::ensure!(self.draft_record.is_none()&&db.drafts(&self.identity)?.is_empty(),"Resolve drafts before changing connection");
-                if action==Action::Connect { self.workflow=Some(Workflow::form(action,&[("Server origin",self.settings.settings.sync_url.clone())],Value::Null)); }
+                if action==Action::Connect {
+                    self.settings.reload()?;
+                    let mut view=Workflow::new(Mode::Choose(action),"Connect to TypeRelay · choose a server");
+                    view.rows=vec![json!({"label":"United States","value":US_SERVER}),json!({"label":"Europe","value":EU_SERVER}),json!({"label":"Custom server","value":""})];
+                    view.state.select(Some(match self.settings.settings.sync_url.trim_end_matches('/') { ""|US_SERVER=>0, EU_SERVER=>1, _=>2 }));
+                    self.workflow=Some(view);
+                }
                 else { let mut view=Workflow::new(Mode::Confirm,"Disconnect this device? Local libraries are retained.");view.context=json!({"disconnect":true});self.workflow=Some(view); }
             },
             Action::Enroll=>{let name=self.current_name()?;self.start_operation(action,json!({"name":name}))?;},
@@ -252,6 +258,14 @@ impl App {
                 let row=self.workflow.as_ref().unwrap().selected()?;
                 match mode {
                     Mode::Commands if code==Some(KeyCode::Enter)=>{let actions=[Action::Connect,Action::Disconnect,Action::Enroll,Action::ImportYaml,Action::ImportBundle,Action::ImportEspanso,Action::Export,Action::Drafts,Action::Recovery,Action::Conflicts,Action::Personal,Action::Language,Action::Indent,Action::Validate,Action::MigrateCheck,Action::Migrate,Action::Help,Action::SaveAsNew,Action::Review,Action::DraftExport,Action::DraftDestination];self.command(actions[row["action"].as_u64().unwrap_or(0)as usize])?;},
+                    Mode::Choose(Action::Connect) if code==Some(KeyCode::Enter)=>{
+                        let server=row["value"].as_str().context("Choose a server")?;
+                        if server.is_empty() {
+                            let saved=&self.settings.settings.sync_url;
+                            let custom=if [US_SERVER,EU_SERVER].contains(&saved.trim_end_matches('/')) { String::new() } else { saved.clone() };
+                            self.workflow=Some(Workflow::form(Action::Connect,&[("Custom server origin",custom)],Value::Null));
+                        } else { self.start_operation(Action::Connect,json!({"server":server}))?; }
+                    },
                     Mode::Choose(action) if code==Some(KeyCode::Enter)=>{if action==Action::Language{self.language=row["value"].as_str().unwrap().into();}else{self.indent=row["value"].as_str().unwrap().into();}self.workflow=None;self.persist_draft(false)?;},
                     Mode::Drafts=>{
                         let draft:Draft=serde_json::from_value(row["draft"].clone())?;self.verify_draft(&draft)?;

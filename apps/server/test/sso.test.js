@@ -16,9 +16,9 @@ import { Billing } from '../services/billing.js';
 class Browser {
 	static nextIp = 0;
 	ip = '10.0.0.' + (++Browser.nextIp);
-	cookie = ''; csrf = ''; account = '';
+	cookie = ''; csrf = ''; account = ''; host = '';
 	async call(path, method = 'GET', body, form = false) {
-		const response = await fetch(new URL(path, Fixture.origin), { method, redirect: 'manual', headers: { Cookie: this.cookie, 'X-Forwarded-For': this.ip, 'X-CSRF-Token': this.csrf, 'X-Account-Id': this.account, 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json' }, body: body ? form ? new URLSearchParams(body).toString() : JSON.stringify(body) : undefined });
+		const response = await fetch(new URL(path, Fixture.origin), { method, redirect: 'manual', headers: { ...(this.host ? { 'X-Forwarded-Host': this.host } : {}), Cookie: this.cookie, 'X-Forwarded-For': this.ip, 'X-CSRF-Token': this.csrf, 'X-Account-Id': this.account, 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json' }, body: body ? form ? new URLSearchParams(body).toString() : JSON.stringify(body) : undefined });
 		const cookie = response.headers.getSetCookie().find(value => value.startsWith('typerelay.sid='));
 		if (cookie) this.cookie = cookie.split(';')[0];
 		return response;
@@ -316,4 +316,55 @@ test('white-label navigation and pane follow the feature flag independently of b
 			if (role === 'member') await fixture.browser.json('/api/v2/white-label', 'GET', null, 403);
 		}
 	} finally { Object.assign(process.env, { BILLING_ENABLED: 'true', WHITE_LABEL_ENABLED: 'false' }); }
+});
+
+
+test('enforced branded sign-in resumes a device request and preserves explicit owner recovery', async () => {
+	const fixture = await Fixture.account();
+	await Fixture.configure(fixture);
+	await Fixture.complete(fixture.browser, fixture.account, fixture.user.email, '?test=true');
+	const recovery = await fixture.browser.json('/api/v2/sso/recovery-code');
+	const match = recovery.secret_html.match(/value="([^"]+)"/);
+	assert.ok(match);
+	await fixture.browser.json('/api/v2/sso', 'PUT', Fixture.config(1, { enforce: true }));
+	const hostname = 'sso-sign-in.example.test';
+	process.env.WHITE_LABEL_ENABLED = 'true';
+	try {
+		await Account.updateOne({ _id: fixture.account._id }, { $set: { 'white_label.state': 'active', 'white_label.hostname': hostname, 'white_label.dns_verified_at': new Date() } });
+		const account = await Account.findById(fixture.account._id).lean();
+		const browser = new Browser(); browser.host = hostname;
+		const state = Support.token();
+		const authorize = '/oauth/authorize?' + new URLSearchParams({ client_id: 'typerelay-desktop', redirect_uri: 'http://127.0.0.1:12345/callback', state });
+		const redirect = await browser.call(authorize);
+		assert.equal(redirect.status, 302);
+		const start = new URL(redirect.headers.get('location'));
+		assert.equal(start.hostname, hostname);
+		assert.equal(start.searchParams.get('return_to'), authorize);
+		const idp = await browser.call(start.pathname + start.search);
+		assert.equal(idp.status, 302);
+		const destination = new URL(idp.headers.get('location'));
+		assert.equal(destination.origin, Fixture.issuer);
+		const request = inflateRawSync(Buffer.from(destination.searchParams.get('SAMLRequest'), 'base64')).toString();
+		const response = Fixture.response({ account, id: request.match(/ID="([^"]+)"/)[1], state: destination.searchParams.get('RelayState') }, fixture.user.email);
+		const callbackBrowser = new Browser(); callbackBrowser.host = hostname;
+		const callback = await callbackBrowser.call(`/auth/sso/${account._id}/callback`, 'POST', response, true);
+		assert.equal(callback.status, 303, await callback.clone().text());
+		const finish = new URL(callback.headers.get('location'));
+		assert.equal(finish.hostname, hostname);
+		const completed = await browser.call(finish.pathname + finish.search);
+		assert.equal(completed.headers.get('location'), authorize);
+
+		const owner = new Browser(); owner.host = hostname;
+		const recoveryPath = `/auth/sso/${account._id}/recovery`;
+		const panel = await owner.page(recoveryPath);
+		assert.match(panel.html, /Sign in to recover/);
+		const local = await owner.page(recoveryPath + '?sign_in=true');
+		assert.equal(local.response.status, 200);
+		assert.match(local.html, /password-login-form/);
+		assert.doesNotMatch(local.html, /sso-login-link/);
+		const signIn = await owner.json('/auth/password', 'POST', { email: fixture.user.email, password: Fixture.password });
+		assert.equal(signIn.redirect, recoveryPath);
+		await owner.json(recoveryPath, 'POST', { code: match[1] });
+		assert.equal((await Account.findById(account._id).lean()).sso.enforce, false);
+	} finally { process.env.WHITE_LABEL_ENABLED = 'false'; }
 });

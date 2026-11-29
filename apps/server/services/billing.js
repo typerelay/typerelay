@@ -1,9 +1,11 @@
 import Stripe from 'stripe';
+import { hostedServers } from '../public/server-region.js';
 import { AccountAccess } from './account_access.js';
 import { randomBytes } from 'node:crypto';
 import { mongoose, Account, Device, Library, Member, Snippet, Ticket, User } from '../model/index.js';
 import { Helpmonks } from './helpmonks.js';
 import { Support } from './support.js';
+import { WhiteLabel } from './white_label.js';
 
 export class Billing {
 	static catalogName = 'typerelay_2026';
@@ -17,11 +19,26 @@ export class Billing {
 
 	static hosted() {
 		if (process.env.TYPERELAY_HOSTED_EDITION === 'true') return true;
-		try { return new URL(process.env.APP_URL || '').hostname === 'app.typerelay.com'; } catch { return false; }
+		try { return Object.values(hostedServers).includes(new URL(process.env.APP_URL || '').origin); } catch { return false; }
 	}
 
 	static enabled() { return Billing.hosted() && process.env.BILLING_ENABLED === 'true'; }
 	static trialDays() { return 7; }
+	static currency(origin = process.env.APP_URL) {
+		try { return new URL(origin).origin === hostedServers.eu ? 'eur' : 'usd'; } catch { return 'usd'; }
+	}
+	static async configuredPrice(stripe, plan) {
+		const id = Billing.priceId(plan);
+		if (!id) throw Billing.error(503, `${Billing.plans[plan].name} Stripe Price is not configured`, 'billing_unavailable');
+		const price = await stripe.prices.retrieve(id);
+		const version = price.metadata?.catalog_version;
+		const validVersion = version === Billing.catalogVersion || (plan === 'free' && price.currency === 'usd' && version === '2026-09');
+		if (!price.active || !validVersion || price.metadata?.catalog !== Billing.catalogName || price.metadata?.plan_key !== plan || !Billing.regionalPrice(price, plan, Billing.currency())) throw Billing.error(503, 'Stripe Price does not match the current Typerelay plan', 'billing_mismatch');
+		return price;
+	}
+	static regionalPrice(price, plan, currency) {
+		return price.currency === currency && price.unit_amount === Billing.plans[plan].price * 100 && price.billing_scheme === 'per_unit' && price.tax_behavior === 'exclusive' && price.recurring?.interval === 'month' && price.recurring?.interval_count === 1 && price.recurring?.usage_type === 'licensed';
+	}
 	static priceId(plan) { return process.env[`STRIPE_${String(plan).toUpperCase()}_PRICE_ID`] || ''; }
 	static portalConfig() { return process.env.STRIPE_PORTAL_CONFIG_ID || ''; }
 
@@ -187,7 +204,8 @@ export class Billing {
 	}
 
 	static isFreeSubscription(subscription) {
-		return Boolean(Billing.priceId('free') && subscription?.items?.data?.[0]?.price?.id === Billing.priceId('free'));
+		const price = subscription?.items?.data?.[0]?.price;
+		return Boolean(price?.id && (price.id === Billing.priceId('free') || (price.metadata?.catalog === Billing.catalogName && price.metadata.plan_key === 'free' && ['usd', 'eur'].includes(price.currency) && Billing.regionalPrice(price, 'free', price.currency))));
 	}
 
 	static async ensureFreeSubscription(account, user = null, options = {}) {
@@ -199,8 +217,9 @@ export class Billing {
 		user ||= await Billing.owner(account._id);
 		const stripe = options.stripe || Billing.stripe();
 		const customer = await Billing.ensureCustomer(account, user, { stripe });
-		const existing = await stripe.subscriptions.list({ customer, price: Billing.priceId('free'), status: 'active', limit: 1 });
-		const subscription = existing.data?.[0] || await stripe.subscriptions.create({ customer, items: [{ price: Billing.priceId('free'), quantity: 1 }], metadata: Billing.metadata(account, 'free') });
+		const price = await Billing.configuredPrice(stripe, 'free');
+		const existing = await stripe.subscriptions.list({ customer, price: price.id, status: 'active', limit: 1 });
+		const subscription = existing.data?.[0] || await stripe.subscriptions.create({ customer, items: [{ price: price.id, quantity: 1 }], metadata: Billing.metadata(account, 'free') });
 		await Account.updateOne({ _id: account._id }, { $set: { 'billing.stripe_free_subscription_id': subscription.id } });
 		return subscription.id;
 	}
@@ -235,8 +254,6 @@ export class Billing {
 	static async checkout(accountId, user, input = {}, options = {}) {
 		if (!Billing.enabled()) throw Billing.error(404, 'Billing is not available', 'not_found');
 		const plan = ['pro', 'team'].includes(input.plan) ? input.plan : 'pro';
-		const price = Billing.priceId(plan);
-		if (!price) throw Billing.error(503, `${Billing.plans[plan].name} Stripe Price is not configured`, 'billing_unavailable');
 		const seats = Billing.checkoutSeats(plan, input.seats);
 		const account = await Billing.account(accountId, null, true);
 		if (account) await AccountAccess.acquire(account._id);
@@ -245,10 +262,11 @@ export class Billing {
 		const stripe = options.stripe || Billing.stripe();
 		if (account.billing?.checkout?.session_id) {
 			const existing = await stripe.checkout.sessions.retrieve(account.billing.checkout.session_id);
-			if (existing.status === 'open' && account.billing.checkout.plan === plan && account.billing.checkout.seat_quantity === seats) return existing.url;
+			if (existing.status === 'open' && existing.currency === Billing.currency() && account.billing.checkout.plan === plan && account.billing.checkout.seat_quantity === seats) return existing.url;
 			if (existing.status !== 'expired') throw Billing.error(409, 'Finish or cancel the existing checkout before choosing another subscription', 'checkout_pending');
 			await Account.updateOne({ _id: account._id, 'billing.checkout.session_id': existing.id }, { $set: { 'billing.checkout': null } });
 		}
+		const price = await Billing.configuredPrice(stripe, plan);
 		const customer = await Billing.ensureCustomer(account, user, { stripe });
 		const metadata = Billing.metadata(account, plan);
 		const suffix = randomBytes(6).toString('base64url').replace(/[^a-z]/gi, '').slice(0, 8).padEnd(8, 'x');
@@ -256,7 +274,9 @@ export class Billing {
 			customer,
 			mode: 'subscription',
 			payment_method_collection: 'always',
-			line_items: [{ price, quantity: seats }],
+			line_items: [{ price: price.id, quantity: seats }],
+			currency: price.currency,
+			adaptive_pricing: { enabled: false },
 			client_reference_id: String(account._id),
 			metadata,
 			subscription_data: { metadata },
@@ -302,10 +322,9 @@ export class Billing {
 		return (await stripe.billingPortal.sessions.create({ customer, configuration, return_url: returnUrl })).url;
 	}
 
-	static async changePortalConfiguration(stripe, plan, seats) {
+	static async changePortalConfiguration(stripe, plan, seats, price = null) {
 		Billing.checkoutSeats(plan, seats);
-		const price = await stripe.prices.retrieve(Billing.priceId(plan));
-		if (!price.active || price.currency !== 'usd' || price.unit_amount !== Billing.plans[plan].price * 100 || price.billing_scheme !== 'per_unit' || price.recurring?.interval !== 'month' || price.recurring?.interval_count !== 1 || price.recurring?.usage_type !== 'licensed' || price.metadata?.catalog !== Billing.catalogName || price.metadata?.catalog_version !== Billing.catalogVersion || price.metadata?.plan_key !== plan) throw Billing.error(503, 'Stripe Price does not match the current Typerelay plan', 'billing_mismatch');
+		price ||= await Billing.configuredPrice(stripe, plan);
 		// The general portal has no subscription editor. Deep links confirm server-selected changes with the target plan's seat bounds.
 		let starting_after;
 		do {
@@ -365,6 +384,8 @@ export class Billing {
 		const stripe = options.stripe || Billing.stripe();
 		let subscription = await stripe.subscriptions.retrieve(account.billing.stripe_subscription_id);
 		let item = Billing.validateSubscription(account, subscription);
+		const currency = subscription.currency || item.price.currency;
+		if (currency && currency !== Billing.currency()) throw Billing.error(409, 'This subscription uses a different currency. Manage it in the billing portal.', 'billing_currency_mismatch');
 		if (subscription.schedule && !account.billing?.scheduled_change?.plan) {
 			const schedule = await stripe.subscriptionSchedules.retrieve(subscription.schedule.id || subscription.schedule);
 			const phase = schedule.phases?.at(-1);
@@ -381,17 +402,18 @@ export class Billing {
 		const currentPlan = Billing.planFromSubscription(subscription);
 		const currentQuantity = Number(item.quantity || account.billing.seat_quantity || 1);
 		const currentSeats = currentPlan === 'team' && item.price.billing_scheme === 'tiered' && item.price.metadata?.catalog_version === '2026-09' ? Math.max(5, currentQuantity) : currentQuantity;
+		const price = await Billing.configuredPrice(stripe, target);
 		const downgrade = Billing.plans[target].rank < Billing.plans[currentPlan].rank || seats < currentSeats;
 		if (!downgrade) {
-			const configuration = await Billing.changePortalConfiguration(stripe, target, seats);
-			const session = await stripe.billingPortal.sessions.create({ customer: account.billing.stripe_customer_id, configuration, return_url: options.returnUrl, flow_data: { type: 'subscription_update_confirm', subscription_update_confirm: { subscription: subscription.id, items: [{ id: item.id, price: Billing.priceId(target), quantity: seats }] }, after_completion: { type: 'redirect', redirect: { return_url: options.returnUrl } } } });
+			const configuration = await Billing.changePortalConfiguration(stripe, target, seats, price);
+			const session = await stripe.billingPortal.sessions.create({ customer: account.billing.stripe_customer_id, configuration, return_url: options.returnUrl, flow_data: { type: 'subscription_update_confirm', subscription_update_confirm: { subscription: subscription.id, items: [{ id: item.id, price: price.id, quantity: seats }] }, after_completion: { type: 'redirect', redirect: { return_url: options.returnUrl } } } });
 			return { url: session.url };
 		}
 		const periodEnd = Number(item.current_period_end || subscription.current_period_end);
 		if (!periodEnd) throw Billing.error(409, 'Stripe subscription period is unavailable', 'billing_mismatch');
 		const schedule = await stripe.subscriptionSchedules.create({ from_subscription: subscription.id });
 		const currentStart = Number(schedule.current_phase?.start_date || item.current_period_start || subscription.current_period_start);
-		const scheduled = { plan: target, price_id: Billing.priceId(target), seat_quantity: seats, effective_at: new Date(periodEnd * 1000), schedule_id: schedule.id, pending: true };
+		const scheduled = { plan: target, price_id: price.id, seat_quantity: seats, effective_at: new Date(periodEnd * 1000), schedule_id: schedule.id, pending: true };
 		try {
 			await AccountAccess.write(account._id, async session => {
 				const current = await Billing.account(account._id, session, true);
@@ -404,7 +426,7 @@ export class Billing {
 			throw error;
 		}
 		// Reserve capacity before Stripe changes. On uncertain failure retain it until cancellation, so invitations cannot exceed the future seat count.
-		await stripe.subscriptionSchedules.update(schedule.id, { end_behavior: 'release', phases: [{ items: [{ price: item.price.id, quantity: currentQuantity }], start_date: currentStart, end_date: periodEnd, ...(subscription.trial_end && subscription.trial_end > Date.now() / 1000 ? { trial_end: subscription.trial_end } : {}), proration_behavior: 'none', metadata: subscription.metadata }, { items: [{ price: Billing.priceId(target), quantity: seats }], start_date: periodEnd, duration: { interval: 'month', interval_count: 1 }, proration_behavior: 'none', metadata: Billing.metadata(account, target) }] });
+		await stripe.subscriptionSchedules.update(schedule.id, { end_behavior: 'release', phases: [{ items: [{ price: item.price.id, quantity: currentQuantity }], start_date: currentStart, end_date: periodEnd, ...(subscription.trial_end && subscription.trial_end > Date.now() / 1000 ? { trial_end: subscription.trial_end } : {}), proration_behavior: 'none', metadata: subscription.metadata }, { items: [{ price: price.id, quantity: seats }], start_date: periodEnd, duration: { interval: 'month', interval_count: 1 }, proration_behavior: 'none', metadata: Billing.metadata(account, target) }] });
 		scheduled.pending = false;
 		await Account.updateOne({ _id: account._id, 'billing.scheduled_change.schedule_id': schedule.id }, { $set: { 'billing.scheduled_change.pending': false } });
 		return { scheduled_change: scheduled };
@@ -450,13 +472,14 @@ export class Billing {
 	static planFromSubscription(subscription) {
 		if (Billing.isFreeSubscription(subscription)) return 'free';
 		const price = Billing.subscriptionItem(subscription).price;
-		for (const plan of ['pro', 'team']) if (price?.id && price.id === Billing.priceId(plan)) return plan;
+		for (const plan of ['pro', 'team']) if (price?.id && price.id === Billing.priceId(plan) && (!price.currency || (['usd', 'eur'].includes(price.currency) && Billing.regionalPrice(price, plan, price.currency)))) return plan;
 		// Stripe owns Price metadata. Keep earlier Typerelay catalog subscriptions recognizable after changing configured IDs.
 		const plan = price?.metadata?.plan_key;
-		if (price?.metadata?.catalog === Billing.catalogName && ['2026-09', Billing.catalogVersion].includes(price.metadata.catalog_version) && ['pro', 'team'].includes(plan) && price.currency === 'usd' && price.recurring?.interval === 'month' && price.recurring?.interval_count === 1 && price.recurring?.usage_type === 'licensed') {
+		if (price?.metadata?.catalog === Billing.catalogName && ['2026-09', Billing.catalogVersion].includes(price.metadata.catalog_version) && ['pro', 'team'].includes(plan) && ['usd', 'eur'].includes(price.currency) && price.recurring?.interval === 'month' && price.recurring?.interval_count === 1 && price.recurring?.usage_type === 'licensed') {
 			const legacy = price.metadata.catalog_version === '2026-09';
+			if (legacy && price.currency !== 'usd') throw Billing.error(409, 'Stripe subscription uses an unknown Price', 'billing_mismatch');
 			if (legacy && plan === 'team' && price.billing_scheme === 'tiered' && price.tiers_mode === 'graduated') return plan;
-			if (price.billing_scheme === 'per_unit' && price.unit_amount === (legacy ? 800 : Billing.plans[plan].price * 100)) return plan;
+			if (legacy ? price.billing_scheme === 'per_unit' && price.unit_amount === 800 : Billing.regionalPrice(price, plan, price.currency)) return plan;
 		}
 		throw Billing.error(409, 'Stripe subscription uses an unknown Price', 'billing_mismatch');
 	}
@@ -490,7 +513,6 @@ export class Billing {
 		}
 		Object.assign(account, { plan: update.plan, billing: { ...account.billing, status, price_id: item.price.id, seat_quantity: Number(item.quantity || 1), included_seats: includedSeats, stripe_subscription_id: subscription.id } });
 		if (Billing.entitlements(account).plan !== 'team') {
-			const { WhiteLabel } = await import('./white_label.js');
 			await WhiteLabel.disable(account, options).catch(error => console.error(`White-label disable after downgrade failed: ${error.message}`));
 		}
 		return account;
@@ -500,13 +522,10 @@ export class Billing {
 		const customer = object?.customer?.id || object?.customer;
 		const related = object?.parent?.subscription_details?.subscription || object?.subscription;
 		const subscription = object?.object === 'subscription' ? object.id : related?.id || related;
-		const accountId = object?.metadata?.account_id;
-		const filters = [];
-		if (accountId) filters.push({ _id: accountId });
-		if (customer) filters.push({ 'billing.stripe_customer_id': customer });
-		if (subscription) filters.push({ 'billing.stripe_subscription_id': subscription });
-		if (!filters.length) return null;
-		return Account.findOne({ $or: filters }).select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id +billing.scheduled_change.schedule_id +billing.checkout.session_id +white_label.cloudflare_hostname_id').lean();
+		// Stripe sends events to both regional endpoints. Look up ownership using the local Stripe references.
+		const filter = customer ? { 'billing.stripe_customer_id': customer } : subscription ? { 'billing.stripe_subscription_id': subscription } : null;
+		if (!filter) return null;
+		return Account.findOne(filter).select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id +billing.scheduled_change.schedule_id +billing.checkout.session_id +white_label.cloudflare_hostname_id').lean();
 	}
 
 	static async handleWebhook(rawBody, signature, options = {}) {
@@ -537,7 +556,6 @@ export class Billing {
 			Billing.validateSubscription(account, object);
 			await Billing.updateSubscription(account, { plan: 'free', 'billing.status': 'canceled', 'billing.stripe_subscription_id': null, 'billing.trial_source': null, 'billing.trial_ends_at': null, 'billing.scheduled_change': null, 'billing.status_changed_at': new Date() });
 			account.plan = 'free'; account.billing.status = 'canceled'; account.billing.stripe_subscription_id = null;
-			const { WhiteLabel } = await import('./white_label.js');
 			await WhiteLabel.disable(account, { stripe }).catch(error => console.error(`White-label disable after cancellation failed: ${error.message}`));
 			await Billing.ensureFreeSubscription(account, null, { stripe }).catch(error => console.error(`Free subscription restore failed: ${error.message}`));
 		} else if (['invoice.paid', 'invoice.payment_failed'].includes(event.type)) {
@@ -555,7 +573,10 @@ export class Billing {
 	static locals(account, ctx, usage = null, now = new Date()) {
 		const entitlements = Billing.entitlements(account, now);
 		const status = account?.billing?.status || 'incomplete';
-		return { account, ctx, usage, entitlements, seatCapacity: Billing.seatCapacity(account, entitlements), plan: entitlements.plan, billingStatus: status, isTrialing: entitlements.trial, trialText: entitlements.trial ? Billing.trialText(account, now) : '', trialStartedAt: entitlements.trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: entitlements.trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), trialAvailable: Billing.enabled() && entitlements.plan === 'free' && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), plans: Billing.plans };
+		const currency = Billing.currency();
+		const format = new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 0 });
+		const prices = Object.fromEntries(Object.entries(Billing.plans).map(([key, plan]) => [key, format.format(plan.price)]));
+		return { account, ctx, usage, entitlements, currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan: entitlements.plan, billingStatus: status, isTrialing: entitlements.trial, trialText: entitlements.trial ? Billing.trialText(account, now) : '', trialStartedAt: entitlements.trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: entitlements.trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), trialAvailable: Billing.enabled() && entitlements.plan === 'free' && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), whiteLabelEnabled: WhiteLabel.enabled(), plans: Billing.plans };
 	}
 
 	static async fragments(accountId, ctx) {

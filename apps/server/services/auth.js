@@ -12,9 +12,24 @@ import { Helpmonks } from './helpmonks.js';
 import { SignupNotifications } from './signup_notifications.js';
 import { StarterContent } from './starter_content.js';
 import bcrypt from 'bcryptjs';
+import { hostedServers } from '../public/server-region.js';
 
 export class Auth {
 	static origin = process.env.APP_URL || 'http://localhost:3040';
+	static regionLinks(req, path) {
+		const canonical = new URL(Auth.origin);
+		if (req.boundAccount || (path !== '/login' && req.session.return_to) || canonical.hostname !== req.hostname) return null;
+		const hosted = Object.values(hostedServers).includes(canonical.origin);
+		const login = path === '/login';
+		if (!hosted && !(login && process.env.NODE_ENV === 'development' && Billing.hosted())) return null;
+		const currentOrigin = hosted ? canonical.origin : hostedServers.us;
+		return Object.entries(hostedServers).filter(([, origin]) => !login || origin !== currentOrigin).map(([region, origin]) => ({
+			name: login ? (region === 'us' ? 'Sign in to the US' : 'Sign in to Europe') : (region === 'us' ? 'United States' : 'Europe'),
+			current: origin === canonical.origin,
+			href: origin + path,
+		}));
+	}
+	static recoveryPath(value) { return typeof value === 'string' && /^\/auth\/sso\/[a-f0-9]{24}\/recovery$/.test(value); }
 	static adsDestination = 'AW-11228128444/Wj_dCIWk3Z4dELzJ_ukp';
 	static adsEnabled(req) { return process.env.NODE_ENV === 'production' && Billing.hosted() && Auth.origin === 'https://app.typerelay.com' && (!req || (!req.boundAccount && req.hostname === 'app.typerelay.com')); }
 	static attribution(source = {}) {
@@ -86,14 +101,15 @@ export class Auth {
 		await AdminSettings.send(name ? 'signup' : 'login', email, { url: origin + '/auth/callback?token=' + token, name: data.name });
 	}
 	static continuation(value) {
+		if (Auth.recoveryPath(value)) return value;
 		if (typeof value === 'string' && /^\/account\/delete(?:\?user=[a-f0-9]{24})?$/.test(value)) return value;
-		Support.assert(typeof value === 'string' && value.startsWith('/oauth/authorize?'), 'Invalid sign-in continuation');
+		Support.assert(typeof value === 'string' && (value.startsWith('/oauth/authorize?') || value.startsWith('/integrations/authorize?')), 'Invalid sign-in continuation');
 		const url = new URL(value, Auth.origin);
-		Support.assert(url.origin === new URL(Auth.origin).origin && url.pathname === '/oauth/authorize', 'Invalid sign-in continuation');
-		Auth.redirect(url.searchParams.get('redirect_uri'), url.searchParams.get('client_id'));
+		Support.assert(url.origin === new URL(Auth.origin).origin, 'Invalid sign-in continuation');
+		if (url.pathname === '/oauth/authorize') Auth.redirect(url.searchParams.get('redirect_uri'), url.searchParams.get('client_id'));
 		return url.pathname + url.search;
 	}
-	static async consume(token, details = false) {
+	static async consume(token, details = false, context = null) {
 		let user;
 		let account;
 		let signupNotification;
@@ -102,6 +118,7 @@ export class Auth {
 		await mongoose.connection.transaction(async session => {
 			const ticket = await Ticket.findOneAndDelete({ hash: Support.hash(Support.text(token, 256)), kind: 'login', expires: { $gt: new Date() } }, { session }).lean();
 			Support.assert(ticket, 'Link expired or already used', 401);
+			if (context) Support.assert((!ticket.data?.origin || ticket.data.origin === context.origin) && (ticket.data?.account || null) === (context.account || null), 'Sign-in link belongs to a different site', 401);
 			returnTo = ticket.data?.return_to;
 			user = await User.findOne({ email: ticket.email }).session(session).read('primary').lean();
 			if (ticket.data?.account) AccountAccess.assert(await Account.findById(ticket.data.account).session(session).read('primary').lean());
