@@ -21,9 +21,8 @@ main.mobile-app#workspace
 				button.primary-button.wide(type="submit")
 					span Sign in
 			p#preview-notice.preview-notice(hidden) Browser preview uses your development account. Native keyboard behavior requires the installed app.
-		fieldset.mobile-regions.signup-regions
-			legend Create account
-			each label, region in { us: "United States", eu: "Europe" }
+		div.mobile-regions.signup-regions(role="group" aria-label="Create account")
+			each label, region in { us: "Create US account", eu: "Create EU account" }
 				button.secondary-button(type="button" id="signup-" + region)= label
 	section#signed-in(hidden)
 		section.mobile-screen#snippets-screen(data-screen="snippets")

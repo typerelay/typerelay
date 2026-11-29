@@ -256,4 +256,5 @@ h1, h2, h3, p { margin: 0; }
 #advanced-server summary { cursor: pointer; }
 #advanced-server .mobile-field { margin-top: .65rem; }
 
-.mobile-regions.signup-regions { padding-top: 8rem; }
+.mobile-regions.signup-regions { padding-top: 5rem; }
+.signup-regions .secondary-button { margin-top: 0; padding-inline: .4rem; font-size: .75rem; }
