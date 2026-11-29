@@ -211,19 +211,37 @@ for (const dismissed of [false, true]) test('Android waits for token exchange wi
 });
 
 
-test('Android 13 minimizing the tab keeps the sign-in action pending until its callback', async () => {
- const f = fixture();
+for (const cancelUS of [false, true]) test('Android 13 completes EU callback after minimizing, with canceled US attempt: ' + cancelUS, async () => {
+ const f = fixture(); let onUrl;
+ Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
  f.Native.plugin.androidVersion = async () => ({ sdk: 33 });
+ f.App = { addListener: async (_, handler) => { onUrl = handler; }, getLaunchUrl: async () => null };
+ f.SecureStorage.setKeyPrefix = async () => {};
  f.Browser.open = async options => { f.opened.push(options); };
+ await f.Auth.initialize(async () => {});
+ let stale;
+ if (cancelUS) {
+  const us = f.Auth.begin('https://us.test');
+  while (!f.opened.length) await tick();
+  stale = callback.replace('expected', f.storage.get('pending').state);
+  await f.Auth.cancelAndroidSignIn();
+  await us;
+  assert.equal(f.storage.has('pending'), false);
+ }
  let finished = false;
- const attempt = f.Auth.openAndroid('https://eu.test', 'expected').then(() => { finished = true; });
- await tick();
- assert.equal(f.opened.length, 1);
+ const eu = f.Auth.begin('https://eu.test').then(() => { finished = true; });
+ while (f.opened.length < (cancelUS ? 2 : 1)) await tick();
  f.dismiss?.();
+ if (stale) onUrl({ url: stale });
  await tick();
  assert.equal(finished, false);
- f.Auth.androidAttempt.finish();
- await attempt;
+ assert.equal(f.requests.length, 0);
+ onUrl({ url: callback.replace('expected', f.storage.get('pending').state) });
+ await tick();
+ f.requests[0]({ status: 200, data: tokens });
+ await eu;
+ assert.equal(f.Auth.server, 'https://eu.test');
+ assert.equal(f.Auth.androidAttempt, null);
 });
 
 test('expiry releases a stalled Android launch and removes its dismissal listener', async () => {

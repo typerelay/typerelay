@@ -14,7 +14,8 @@ export class Auth {
  static refresh: Promise<Tokens> | null = null;
  static completing: Promise<void> | null = null;
  static handle: (url: string) => Promise<void> = async () => undefined;
- static androidAttempt: { state: string; finish: () => void } | null = null;
+ static androidAttempt: { state: string; cancelling: boolean; finish: () => void } | null = null;
+ static onAndroidCancelAvailable: (available: boolean) => void = () => {};
  static completed = new Set<string>();
  static version = 0;
  static writes: Promise<unknown> = Promise.resolve();
@@ -26,7 +27,22 @@ export class Auth {
   Auth.server = await SecureStorage.get('server') as string || '';
   Auth.lastServer = await SecureStorage.get('lastServer') as string || Auth.server;
   Auth.tokens = await SecureStorage.get('tokens') as Tokens | null;
-  const handle = Auth.handle = async (url: string) => { if (!Auth.isCallback(url) || Auth.completed.has(url)) return; if (!Auth.completing) { const completion = Auth.complete(url).then(async version => { Auth.assert(version); Auth.completed.add(url); await onLogin(); }).finally(() => { if (Auth.completing === completion) Auth.completing = null; if (Auth.androidAttempt?.state === new URL(url).searchParams.get('state')) Auth.androidAttempt?.finish(); }); Auth.completing = completion; } return Auth.completing; };
+  const handle = Auth.handle = async (url: string) => {
+   if (!Auth.isCallback(url) || Auth.completed.has(url)) return;
+   const attempt = Auth.androidAttempt;
+   if (attempt && (attempt.cancelling || new URL(url).searchParams.get('state') !== attempt.state)) return;
+   if (!Auth.completing) {
+    if (attempt) Auth.onAndroidCancelAvailable(false);
+    const completion = Auth.complete(url).then(async version => {
+     Auth.assert(version); Auth.completed.add(url); await onLogin();
+    }).finally(() => {
+     if (Auth.completing === completion) Auth.completing = null;
+     attempt?.finish();
+    });
+    Auth.completing = completion;
+   }
+   return Auth.completing;
+  };
   if (Preview.enabled) { if (Auth.tokens) await Auth.access().catch(async error => { Auth.onError(error); await Auth.clear(); }); if (Auth.isCallback(location.href)) { await handle(location.href).catch(Auth.onError); history.replaceState(null, '', import.meta.env.BASE_URL); } return; }
   await App.addListener('appUrlOpen', event => { void handle(event.url).catch(Auth.onError); });
   const launch = await App.getLaunchUrl();
@@ -51,7 +67,8 @@ export class Auth {
   const { sdk } = await Native.plugin.androidVersion();
   // Earlier Android versions also report browserFinished when the tab is minimized.
   const listener = sdk >= 34 ? await Browser.addListener('browserFinished', finish) : null;
-  Auth.androidAttempt = { state, finish };
+  Auth.androidAttempt = { state, cancelling: false, finish };
+  Auth.onAndroidCancelAvailable(sdk < 34);
   const timeout = setTimeout(finish, 900000);
   try {
    await Promise.race([Browser.open({ url }).then(() => done), done]);
@@ -60,7 +77,20 @@ export class Auth {
   } finally {
    clearTimeout(timeout);
    Auth.androidAttempt = null;
+   Auth.onAndroidCancelAvailable(false);
    await listener?.remove();
+  }
+ }
+ static async cancelAndroidSignIn() {
+  const attempt = Auth.androidAttempt;
+  if (!attempt || attempt.cancelling || Auth.completing) return;
+  attempt.cancelling = true;
+  try {
+   await Auth.write(Auth.version, () => SecureStorage.remove('pending'));
+   attempt.finish();
+  } catch (error) {
+   attempt.cancelling = false;
+   throw error;
   }
  }
  static async complete(value: string) {

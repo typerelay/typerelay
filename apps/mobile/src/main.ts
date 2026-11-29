@@ -367,6 +367,9 @@ export class MobileApp {
   MobileApp.$('settings-screen').addEventListener('click', event => { const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('[data-external]'); if (!link) return; event.preventDefault(); void Browser.open({ url: link.href }); });
   MobileApp.$('snippets').onclick = event => { const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-use]'); if (!button) return; const article = button.closest<HTMLElement>('[data-record]')!; const library = MobileApp.library(article.dataset.library!); const snippet = library.records.find(snippet => snippet.id === article.dataset.record)!; void MobileApp.use(library, snippet).catch(MobileApp.error); };
   createRoot(MobileApp.$('controller')).render(createElement(Controller));
+  const cancelSignIn = MobileApp.$('cancel-sign-in') as HTMLButtonElement;
+  Auth.onAndroidCancelAvailable = available => { cancelSignIn.hidden = !available; };
+  cancelSignIn.onclick = () => { void MobileApp.busy(cancelSignIn, () => Auth.cancelAndroidSignIn()); };
   Auth.onError = MobileApp.error;
   await Auth.initialize(async () => { await MobileApp.load(); void MobileApp.refreshEmailConfirmation().catch(() => undefined); await MobileApp.sync(); });
   MobileApp.restoreLoginServer();
