@@ -64,6 +64,12 @@ test('options page updates account, sync and prefix controls in place', async ()
 	const listeners = [];
 	globalThis.chrome = { permissions: { request: async ({ origins }) => { if (origins[0] === 'https://app-eu.typerelay.com/*') return false; assert.deepEqual(origins, ['https://custom.example.com/*']); return true; } }, storage: { onChanged: { addListener: listener => { listeners.push(listener); } } }, runtime: { getManifest: () => ({ version: '1.2.0' }), sendMessage: async message => {
 		if (message.type === 'prefix' && message.value === '.') return { ok: false, error: 'Save failed' };
+		if (message.type === 'cancel-connect') {
+			state.authPending = false;
+			for (const changed of listeners) changed({ browserAuth: {} }, 'session');
+			await tick();
+		}
+		if (message.type === 'connect' && !message.origin) return { ok: false, error: 'Tab failed to open' };
 		if (message.type === 'connect') state = { ...state, authPending: true, origin: message.origin };
 		if (message.type === 'sync') state = { ...state, count: 4, lastSync: Date.now() };
 		if (message.type === 'prefix') state = { ...state, prefix: message.value };
@@ -95,6 +101,11 @@ test('options page updates account, sync and prefix controls in place', async ()
 	assert.equal(document.querySelector('#restart-connect').hidden, false);
 	assert.equal(state.origin, 'https://custom.example.com');
 	assert.equal(document.querySelector('section'), accountSection);
+	document.querySelector('#restart-connect').click();
+	await tick(); await tick();
+	assert.match(document.querySelector('#auth-error').textContent, /Tab failed/);
+	assert.equal(document.querySelector('#server-form').hidden, false);
+	for (const control of document.querySelectorAll('[data-region], .server-advanced, #connect')) assert.equal(control.disabled, false);
 	state = { ...state, connected: true, authPending: false, count: 3 };
 	for (const changed of listeners) changed({ tokens: {} }, 'local');
 	await tick();

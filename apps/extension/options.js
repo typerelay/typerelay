@@ -16,6 +16,13 @@ const serverRegion = new ServerRegion($('#server-form'), true);
 
 $('#version').textContent = `Typerelay Extension Version ${chrome.runtime.getManifest().version}`;
 
+function setConnectBusy(value) {
+	connectBusy = value;
+	serverRegion.disabled = value;
+	$('#connect').disabled = value;
+	$('#restart-connect').disabled = value;
+}
+
 async function refresh() {
 	const serial = ++refreshSerial;
 	const state = await send({ type: 'status' });
@@ -27,10 +34,7 @@ async function refresh() {
 	$('#auth-error').hidden = !state.authError;
 	$('#server-form').hidden = state.connected || !!state.authPending;
 	if (!serverLoaded) { serverRegion.set(state.origin); serverLoaded = true; }
-	serverRegion.disabled = connectBusy;
-	$('#connect').disabled = connectBusy;
 	$('#restart-connect').hidden = state.connected || !state.authPending;
-	$('#restart-connect').disabled = connectBusy;
 	$('#disconnect').hidden = !state.connected;
 	$('#sync').disabled = !state.connected || syncBusy;
 	$('#sync-summary').textContent = state.connected ? `${state.count} snippets available offline.` : 'Sign in to sync your snippets.';
@@ -43,9 +47,7 @@ async function refresh() {
 $('#server-form').addEventListener('submit', async event => {
 	event.preventDefault();
 	if (connectBusy || connected) return;
-	connectBusy = true;
-	serverRegion.disabled = true;
-	$('#connect').disabled = true;
+	setConnectBusy(true);
 	try {
 		$('#auth-error').hidden = true;
 		const value = serverRegion.value.trim().replace(/^https:\/\//i, '');
@@ -56,9 +58,9 @@ $('#server-form').addEventListener('submit', async event => {
 		serverRegion.set(server.origin);
 		await refresh();
 	} catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; }
-	finally { connectBusy = false; serverRegion.disabled = false; $('#connect').disabled = false; }
+	finally { setConnectBusy(false); }
 });
-$('#restart-connect').addEventListener('click', async () => { connectBusy = true; $('#restart-connect').disabled = true; try { await send({ type: 'cancel-connect' }); await send({ type: 'connect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { connectBusy = false; $('#restart-connect').disabled = false; } });
+$('#restart-connect').addEventListener('click', async () => { setConnectBusy(true); try { await send({ type: 'cancel-connect' }); await send({ type: 'connect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { setConnectBusy(false); } });
 $('#disconnect').addEventListener('click', async () => { const button = $('#disconnect'); button.disabled = true; try { await send({ type: 'disconnect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { button.disabled = false; } });
 $('#sync').addEventListener('click', async () => { syncBusy = true; $('#sync').disabled = true; $('#sync-status').textContent = 'Syncing…'; try { await send({ type: 'sync' }); await refresh(); $('#sync-status').textContent = 'Synced'; } catch (error) { $('#sync-status').textContent = error.message; } finally { syncBusy = false; $('#sync').disabled = !connected; } });
 $('#prefix').addEventListener('change', async event => { const control = event.target; control.disabled = true; try { await send({ type: 'prefix', value: control.value }); prefix = control.value; $('#prefix-status').textContent = 'Saved'; } catch (error) { control.value = prefix; $('#prefix-status').textContent = error.message; } finally { control.disabled = false; } });

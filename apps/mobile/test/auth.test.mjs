@@ -9,7 +9,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture() {
  const storage = new Map([['pending', { server: 'https://old.test', state: 'expected', verifier: 'verifier', created: Date.now() }]]);
  const requests = []; const actions = []; const events = []; const revocations = []; const opened = [];
- const context = { Preview: { enabled: false }, SecureStorage: { get: async key => storage.get(key) ?? null, set: async (key, value) => storage.set(key, value), remove: async key => storage.delete(key) }, Native: { call: async action => { events.push(action); actions.push(action); }, plugin: { authenticate: async options => { opened.push(options); return {}; }, cancelAuthentication: async () => { events.push('cancel'); } } }, Capacitor: { getPlatform: () => 'android' }, Browser: { open: async options => { opened.push(options); }, close: async () => { events.push('close'); } }, CapacitorHttp: { post: () => new Promise(resolve => requests.push(resolve)), delete: async request => { revocations.push(request); return { status: 200 }; } }, URL, Date, console };
+ const context = { Preview: { enabled: false }, SecureStorage: { get: async key => storage.get(key) ?? null, set: async (key, value) => storage.set(key, value), remove: async key => storage.delete(key) }, Native: { call: async action => { events.push(action); actions.push(action); }, plugin: { authenticate: async options => { opened.push(options); return {}; }, cancelAuthentication: async () => { events.push('cancel'); } } }, Capacitor: { getPlatform: () => 'android' }, Browser: { addListener: async (_, handler) => { context.dismiss = handler; return { remove: async () => {} }; }, open: async options => { opened.push(options); context.dismiss(); }, close: async () => { events.push('close'); } }, CapacitorHttp: { post: () => new Promise(resolve => requests.push(resolve)), delete: async request => { revocations.push(request); return { status: 200 }; } }, URL, Date, console, setTimeout, clearTimeout };
  vm.createContext(context); vm.runInContext(source, context);
  return Object.assign(context, { storage, requests, actions, events, revocations, opened });
 }
@@ -186,4 +186,26 @@ test('EU sign-in pins the authorization origin and remembers it after sign-out',
  await f.Auth.clear();
  assert.equal(f.storage.get('lastServer'), eu);
  assert.equal(f.storage.has('server'), false);
+});
+
+
+for (const dismissed of [false, true]) test('Android waits for token exchange with browser dismissed: ' + dismissed, async () => {
+ const f = fixture(); let onUrl;
+ Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
+ f.App = { addListener: async (_, handler) => { onUrl = handler; }, getLaunchUrl: async () => null };
+ f.SecureStorage.setKeyPrefix = async () => {};
+ f.Browser.open = async options => { f.opened.push(options); };
+ await f.Auth.initialize(async () => {});
+ let finished = false;
+ const attempt = f.Auth.begin('https://eu.test').then(() => { finished = true; });
+ while (!f.opened.length) await tick();
+ assert.equal(finished, false);
+ onUrl({ url: callback.replace('expected', f.storage.get('pending').state) });
+ await tick();
+ if (dismissed) f.dismiss();
+ await tick();
+ assert.equal(finished, false);
+ f.requests[0]({ status: 200, data: tokens });
+ await attempt;
+ assert.equal(f.Auth.server, 'https://eu.test');
 });

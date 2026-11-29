@@ -14,6 +14,7 @@ export class Auth {
  static refresh: Promise<Tokens> | null = null;
  static completing: Promise<void> | null = null;
  static handle: (url: string) => Promise<void> = async () => undefined;
+ static androidAttempt: { state: string; finish: () => void } | null = null;
  static completed = new Set<string>();
  static version = 0;
  static writes: Promise<unknown> = Promise.resolve();
@@ -25,7 +26,7 @@ export class Auth {
   Auth.server = await SecureStorage.get('server') as string || '';
   Auth.lastServer = await SecureStorage.get('lastServer') as string || Auth.server;
   Auth.tokens = await SecureStorage.get('tokens') as Tokens | null;
-  const handle = Auth.handle = async (url: string) => { if (!Auth.isCallback(url) || Auth.completed.has(url)) return; if (!Auth.completing) { const completion = Auth.complete(url).then(async version => { Auth.assert(version); Auth.completed.add(url); await onLogin(); }).finally(() => { if (Auth.completing === completion) Auth.completing = null; }); Auth.completing = completion; } return Auth.completing; };
+  const handle = Auth.handle = async (url: string) => { if (!Auth.isCallback(url) || Auth.completed.has(url)) return; if (!Auth.completing) { const completion = Auth.complete(url).then(async version => { Auth.assert(version); Auth.completed.add(url); await onLogin(); }).finally(() => { if (Auth.completing === completion) Auth.completing = null; if (Auth.androidAttempt?.state === new URL(url).searchParams.get('state')) Auth.androidAttempt?.finish(); }); Auth.completing = completion; } return Auth.completing; };
   if (Preview.enabled) { if (Auth.tokens) await Auth.access().catch(async error => { Auth.onError(error); await Auth.clear(); }); if (Auth.isCallback(location.href)) { await handle(location.href).catch(Auth.onError); history.replaceState(null, '', import.meta.env.BASE_URL); } return; }
   await App.addListener('appUrlOpen', event => { void handle(event.url).catch(Auth.onError); });
   const launch = await App.getLaunchUrl();
@@ -42,7 +43,24 @@ export class Auth {
   await Auth.write(version, async () => { await SecureStorage.set('pending', { server, verifier, state, created: Date.now() }); Auth.assert(version); if (!Auth.tokens) { await SecureStorage.set('lastServer', server); Auth.assert(version); Auth.lastServer = server; } });
   const params = new URLSearchParams({ client_id: Auth.client, redirect_uri: Auth.callback, response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge, state, client_type: 'mobile', os: Capacitor.getPlatform(), device_name: `TypeRelay ${Capacitor.getPlatform()}` });
   const url = signup ? `${server}/signup?${new URLSearchParams({ return_to: `/oauth/authorize?${params}` })}` : `${server}/oauth/authorize?${params}`;
-  if (Preview.enabled) location.assign(url); else if (Capacitor.getPlatform() === 'ios') { const result = await Native.plugin.authenticate({ url, scheme: 'com.typerelay.mobile' }); if (result.url) await Auth.handle(result.url); } else await Browser.open({ url });
+  if (Preview.enabled) location.assign(url); else if (Capacitor.getPlatform() === 'ios') { const result = await Native.plugin.authenticate({ url, scheme: 'com.typerelay.mobile' }); if (result.url) await Auth.handle(result.url); } else await Auth.openAndroid(url, state);
+ }
+ static async openAndroid(url: string, state: string) {
+  let finish!: () => void;
+  const done = new Promise<void>(resolve => { finish = resolve; });
+  const listener = await Browser.addListener('browserFinished', finish);
+  Auth.androidAttempt = { state, finish };
+  const timeout = setTimeout(finish, 900000);
+  try {
+   await Browser.open({ url });
+   await done;
+   // Closing the browser during callback processing can also fire browserFinished.
+   await Auth.completing?.catch(() => undefined);
+  } finally {
+   clearTimeout(timeout);
+   Auth.androidAttempt = null;
+   await listener.remove();
+  }
  }
  static async complete(value: string) {
   const version = Auth.version;
