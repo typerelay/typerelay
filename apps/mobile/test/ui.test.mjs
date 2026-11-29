@@ -144,3 +144,33 @@ test('updates map rows by key: renders only the changed row and removes stale on
  assert.equal(renders, 1); assert.equal(fixture.list.children[0], first); assert.notEqual(fixture.list.children[1], second);
  fixture.libraries[0].records.shift(); Items.update(fixture.list, fixture.libraries, counting); assert.equal(fixture.list.children.length, 1); fixture.dom.window.close();
 });
+
+test('mobile signup shares the sign-in guard and restores the EU server on return', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const dom = new JSDOM(shell, { runScripts: 'outside-only' });
+ const { document } = dom.window;
+ const hostedServers = { us: 'https://app.typerelay.com', eu: 'https://app-eu.typerelay.com' };
+ const calls = [];
+ let finish;
+ const Auth = { begin: async (server, signup) => {
+  calls.push({ server, signup });
+  Auth.lastServer = server;
+  await new Promise(resolve => { finish = resolve; });
+ } };
+ Object.assign(dom.window, { Auth, hostedServers, Preview: { enabled: false } });
+ const restore = source.slice(source.indexOf(' static restoreLoginServer()'), source.indexOf(' static async start()'));
+ const handlers = source.slice(source.indexOf("  const form = MobileApp.$('login-form')"), source.indexOf("  MobileApp.$('settings-sync').onclick"));
+ dom.window.eval(stripTypeScriptTypes("window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); }" + restore + "};" + handlers));
+ document.querySelector('#signup-eu').click();
+ document.querySelector('#signup-us').click();
+ document.querySelector('#login-form').requestSubmit();
+ assert.deepEqual(calls, [{ server: hostedServers.eu, signup: true }]);
+ finish();
+ await new Promise(resolve => setImmediate(resolve));
+ dom.window.MobileApp.restoreLoginServer();
+ document.querySelector('#login-form').requestSubmit();
+ assert.deepEqual(calls[1], { server: hostedServers.eu, signup: false });
+ finish();
+ dom.window.close();
+});

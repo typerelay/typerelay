@@ -27,6 +27,7 @@ async function refresh() {
 	$('#auth-error').hidden = !state.authError;
 	$('#server-form').hidden = state.connected || !!state.authPending;
 	if (!serverLoaded) { serverRegion.set(state.origin); serverLoaded = true; }
+	serverRegion.disabled = connectBusy;
 	$('#connect').disabled = connectBusy;
 	$('#restart-connect').hidden = state.connected || !state.authPending;
 	$('#restart-connect').disabled = connectBusy;
@@ -43,6 +44,7 @@ $('#server-form').addEventListener('submit', async event => {
 	event.preventDefault();
 	if (connectBusy || connected) return;
 	connectBusy = true;
+	serverRegion.disabled = true;
 	$('#connect').disabled = true;
 	try {
 		$('#auth-error').hidden = true;
@@ -54,7 +56,7 @@ $('#server-form').addEventListener('submit', async event => {
 		serverRegion.set(server.origin);
 		await refresh();
 	} catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; }
-	finally { connectBusy = false; $('#connect').disabled = false; }
+	finally { connectBusy = false; serverRegion.disabled = false; $('#connect').disabled = false; }
 });
 $('#restart-connect').addEventListener('click', async () => { connectBusy = true; $('#restart-connect').disabled = true; try { await send({ type: 'cancel-connect' }); await send({ type: 'connect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { connectBusy = false; $('#restart-connect').disabled = false; } });
 $('#disconnect').addEventListener('click', async () => { const button = $('#disconnect'); button.disabled = true; try { await send({ type: 'disconnect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { button.disabled = false; } });

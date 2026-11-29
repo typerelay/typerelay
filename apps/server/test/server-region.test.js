@@ -17,7 +17,7 @@ test('both hosted regions identify their own sign-in, passkey, and browser OAuth
 		process.env.APP_URL = Auth.origin = origin;
 		assert.equal(Billing.hosted(), true);
 		const req = { hostname: new URL(origin).hostname, session: {} };
-		const links = Auth.regionLinks(req, '/login');
+		const links = Auth.regionLinks(req);
 		const page = pug.renderFile('views/login.pug', { regionLinks: links });
 		assert.match(page, /aria-label="Hosting region"/);
 		assert.equal((await Security.passkeyOptions(req, false)).rpId, req.hostname);
@@ -25,19 +25,21 @@ test('both hosted regions identify their own sign-in, passkey, and browser OAuth
 		assert.deepEqual(links.map(link => [link.name, link.href]), [[origin === hostedServers.us ? 'Sign in to Europe' : 'Sign in to the US', destination + '/login']]);
 		assert.doesNotMatch(page, origin === hostedServers.us ? /Sign in to the US/ : /Sign in to Europe/);
 		assert.doesNotMatch(page, /SSO sign-in link or account ID|sso-start-form/);
-		assert.deepEqual(Auth.regionLinks({ ...req, session: { return_to: '/oauth/authorize?state=pending' } }, '/login'), links);
-		assert.equal(Auth.regionLinks({ ...req, boundAccount: 'custom' }, '/login'), null);
+		assert.deepEqual(Auth.regionLinks({ ...req, session: { return_to: '/oauth/authorize?state=pending' } }), links);
+		assert.equal(Auth.regionLinks({ ...req, boundAccount: 'custom' }), null);
 		assert.equal(Auth.redirect(origin + '/oauth/browser-callback', 'typerelay-browser'), origin + '/oauth/browser-callback');
 		assert.throws(() => Auth.redirect(destination + '/oauth/browser-callback', 'typerelay-browser'), /Invalid browser callback URL/);
 	}
 	process.env.APP_URL = Auth.origin = 'https://custom.example';
 	assert.equal(Billing.hosted(), false);
-	assert.equal(Auth.regionLinks({ hostname: 'custom.example', session: {} }, '/signup'), null);
+	const signup = pug.renderFile('views/auth.pug', { kind: 'signup', signupEnabled: true, regionLinks: [{ name: 'Europe', href: hostedServers.eu + '/signup' }] });
+	assert.match(signup, /id="signup-form"/);
+	assert.doesNotMatch(signup, /Hosting region|app-eu\.typerelay\.com/);
 	process.env.NODE_ENV = 'development';
-	assert.equal(Auth.regionLinks({ hostname: 'custom.example', session: {} }, '/login'), null);
+	assert.equal(Auth.regionLinks({ hostname: 'custom.example', session: {} }), null);
 	process.env.TYPERELAY_HOSTED_EDITION = 'true';
-	assert.deepEqual(Auth.regionLinks({ hostname: 'custom.example', session: {} }, '/login').map(link => link.name), ['Sign in to Europe']);
-	assert.equal(Auth.regionLinks({ hostname: 'untrusted.example', session: {} }, '/login'), null);
+	assert.deepEqual(Auth.regionLinks({ hostname: 'custom.example', session: {} }).map(link => link.name), ['Sign in to Europe']);
+	assert.equal(Auth.regionLinks({ hostname: 'untrusted.example', session: {} }), null);
 });
 
 test('EU webhook provisioning leaves the existing US endpoint intact', async t => {

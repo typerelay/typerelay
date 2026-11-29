@@ -81,6 +81,8 @@ test('options page updates account, sync and prefix controls in place', async ()
 	const advanced = document.querySelector('.server-advanced');
 	assert.equal(advanced.getAttribute('aria-expanded'), 'true');
 	document.querySelector('[data-region=eu]').click();
+	assert.ok(document.querySelector('[data-region=us]').disabled);
+	assert.ok(advanced.disabled);
 	await tick();
 	assert.match(document.querySelector('#auth-error').textContent, /Allow access/);
 	assert.equal(document.querySelector('[data-custom-server]').hidden, true);

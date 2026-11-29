@@ -200,7 +200,7 @@ export class Security {
 				if (account.sso.enforce && !req.session.user) return res.redirect(ssoLogin);
 			}
 		}
-		return res.render('login', { ssoLogin, returnTo, regionLinks: showRegions && Auth.regionLinks(req, '/login') });
+		return res.render('login', { ssoLogin, returnTo, regionLinks: showRegions && Auth.regionLinks(req) });
 	}
 	static ssoUrls(account) {
 		const branded = WhiteLabel.enabled() && Billing.entitlements(account).capabilities.white_label && account.white_label?.state === 'active' && account.white_label?.hostname;
