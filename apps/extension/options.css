@@ -39,6 +39,6 @@ p:empty, .actions:has(> :only-child[hidden]) { display: none; }
 #connect { margin-top: 0.5rem; }
 
 .server-regions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
-button.server-advanced { display: block; width: fit-content; margin-block: .5rem; background: transparent; border: 0; }
-.server-advanced::before { content: '▸ '; }
-.server-advanced[aria-expanded="true"]::before { content: '▾ '; }
+button.server-advanced { display: inline-flex; align-items: center; gap: .45rem; padding-inline: 0; width: fit-content; margin-block: .5rem; background: transparent; border: 0; }
+.server-advanced::before { content: ''; width: 0; height: 0; border-block: .4rem solid transparent; border-left: .6rem solid currentColor; }
+.server-advanced[aria-expanded="true"]::before { transform: rotate(90deg); }
