@@ -157,7 +157,8 @@ h1, h2, h3, p { margin: 0; }
 .auth-card { padding: 1rem; border: 0.0625rem solid var(--line); border-radius: 1rem; background: color-mix(in srgb, var(--surface-strong), transparent 3%); box-shadow: var(--shadow); }
 .preview-notice { margin-top: 0.8rem; color: var(--muted); font-size: 0.68rem; line-height: 1.45; }
 
-#login-form > .primary-button { font-size: 1.1rem; font-weight: 800; }
+#login-form { padding-bottom: 1.5rem; }
+#login-form > .primary-button { font-size: .9375rem; font-weight: 800; }
 .mobile-field { display: grid; gap: 0.38rem; margin-bottom: 0.9rem; }
 .mobile-field > span { color: var(--muted); font-size: 0.7rem; font-weight: 680; }
 .mobile-field input, .mobile-field select, .mobile-field textarea { width: 100%; min-height: 2.75rem; padding: 0.65rem 0.75rem; border: 0.0625rem solid var(--line); border-radius: 0.72rem; outline: 0; background: var(--surface-strong); color: var(--ink); }
@@ -246,14 +247,14 @@ h1, h2, h3, p { margin: 0; }
 }
 
 .mobile-regions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; border: 0; padding: 0; margin: 0; }
-.mobile-regions legend { grid-column: 1 / -1; font-size: .9rem; font-weight: 650; }
+.mobile-regions legend { grid-column: 1 / -1; font-size: .8125rem; font-weight: 650; }
 .region-choice { position: relative; cursor: pointer; }
 .region-choice input { position: absolute; opacity: 0; }
-.region-choice span { display: block; font-size: .875rem; min-height: 2.75rem; padding: .75rem; text-align: center; border: .1rem solid var(--line); border-radius: .72rem; }
+.region-choice span { display: block; font-size: .8125rem; min-height: 2.75rem; padding: .75rem; text-align: center; border: .1rem solid var(--line); border-radius: .72rem; }
 .region-choice input:checked + span { border-color: var(--accent); background: var(--surface-strong); font-weight: 750; }
 .region-choice input:focus-visible + span { outline: .15rem solid var(--accent); outline-offset: .12rem; }
 #advanced-server { margin-block: .85rem; }
-#advanced-server summary { cursor: pointer; }
+#advanced-server summary { cursor: pointer; font-size: .8125rem; }
 #advanced-server .mobile-field { margin-top: .65rem; }
 
 .mobile-regions.signup-regions { padding-top: 5rem; }
