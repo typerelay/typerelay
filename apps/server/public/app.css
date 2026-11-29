@@ -312,3 +312,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .avatar-picker .ts-dropdown-content { max-height: 15rem; }
 
 .auth-page summary { cursor: pointer; }
+
+.auth-region-footer { padding-bottom: 15rem; }
+.auth-panel:has(.auth-region-footer) > .auth-container:first-child { margin-top: auto !important; padding-top: 3rem; }

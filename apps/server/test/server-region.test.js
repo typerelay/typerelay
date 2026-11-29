@@ -36,7 +36,7 @@ test('both hosted regions identify their own sign-in, passkey, and browser OAuth
 	process.env.NODE_ENV = 'development';
 	assert.equal(Auth.regionLinks({ hostname: 'custom.example', session: {} }, '/login'), null);
 	process.env.TYPERELAY_HOSTED_EDITION = 'true';
-	assert.deepEqual(Auth.regionLinks({ hostname: 'custom.example', session: {} }, '/login').map(link => link.name), ['Sign in to the US', 'Sign in to Europe']);
+	assert.deepEqual(Auth.regionLinks({ hostname: 'custom.example', session: {} }, '/login').map(link => link.name), ['Sign in to Europe']);
 	assert.equal(Auth.regionLinks({ hostname: 'untrusted.example', session: {} }, '/login'), null);
 });
 

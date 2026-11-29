@@ -13,7 +13,7 @@ description: "Create a TypeRelay account, sign in with passwords, Magic Links or
 | EU | `app-eu.typerelay.com` |
 | Custom | The server URL supplied by your administrator |
 
-On the hosted sign-in page, use the region link to switch between US and EU before starting sign-in. Use the same server on the web, desktop, mobile, and browser extension. If you received an invitation or Magic Link, open the link in the message to reach the server that issued it.
+On the hosted sign-in page, use the button at the bottom to switch to the other region before starting sign-in. Use the same server on the web, desktop, mobile, and browser extension. If you received an invitation or Magic Link, open the link in the message to reach the server that issued it.
 
 ## Create an account
 

@@ -56,6 +56,12 @@ block content
 		p.text-muted.mb-3 Check your email for a sign-in link.
 		p.mb-0 You can close this window.
 
+block authFooter
+	if regionLinks
+		nav.auth-region-footer.container.auth-container.px-4.px-lg-5.mt-auto(aria-label="Hosting region")
+			each region in regionLinks
+				a.btn.btn-outline-secondary.btn-sm(href=region.href)= region.name
+
 block scripts
 	script(src="/vendor/webauthn/index.umd.min.js" defer)
 	script(src='/assets/' + assetVersion + '/auth.js' type="module")

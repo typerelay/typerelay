@@ -22,7 +22,8 @@ export class Auth {
 		const hosted = Object.values(hostedServers).includes(canonical.origin);
 		const login = path === '/login';
 		if (!hosted && !(login && process.env.NODE_ENV === 'development' && Billing.hosted())) return null;
-		return Object.entries(hostedServers).filter(([, origin]) => !login || origin !== canonical.origin).map(([region, origin]) => ({
+		const currentOrigin = hosted ? canonical.origin : hostedServers.us;
+		return Object.entries(hostedServers).filter(([, origin]) => !login || origin !== currentOrigin).map(([region, origin]) => ({
 			name: login ? (region === 'us' ? 'Sign in to the US' : 'Sign in to Europe') : (region === 'us' ? 'United States' : 'Europe'),
 			current: origin === canonical.origin,
 			href: origin + path,
