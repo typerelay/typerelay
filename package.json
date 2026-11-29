@@ -1,9 +1,9 @@
 {
   "name": "typerelay",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "version_extension": "1.2.2",
-  "version_mobile": "1.3.4",
-  "build_mobile": 15,
+  "version_mobile": "1.3.5",
+  "build_mobile": 16,
   "private": true,
   "description": "Cross-platform text expansion with shared snippets and native keyboards",
   "license": "AGPL-3.0",
