@@ -110,7 +110,6 @@ export class Server {
 			res.locals.canonicalHostname = new URL(Auth.origin).hostname;
 			res.locals.passkeysAvailable = !req.boundAccount;
 			res.locals.signupEnabled = Security.signupEnabled();
-			if (req.boundAccount) { const account = await Billing.account(req.boundAccount); res.locals.ssoLogin = Security.ssoActive(account) ? Security.ssoUrls(account).login : null; }
 			const tokenEndpoint = ['/oauth/token', '/integrations/token', '/integrations/register'].includes(req.path) || (req.method === 'POST' && /^\/auth\/sso\/[a-f0-9]{24}\/callback$/.test(req.path));
 			const bearerApi = req.headers.authorization && /^\/api\/v[23](?:\/|$)/.test(req.path);
 			res.locals.csrf = req.session.csrf;
@@ -123,10 +122,10 @@ export class Server {
 		const { auth: authLimit, token: tokenLimit, sso: ssoLimit } = ApiRateLimit.authLimiters();
 		Security.mount(app, authLimit, ssoLimit);
 		await PublicApi.mount(app, authLimit, tokenLimit);
-		app.post('/auth/login', authLimit, async (req, res) => { await Auth.login(req.body.email, null, { origin: req.boundAccount ? Server.requestOrigin(req) : Auth.origin, account: req.boundAccount, return_to: req.session.return_to && (req.session.return_to.startsWith('/oauth/authorize?') || req.session.return_to.startsWith('/account/delete')) ? req.session.return_to : undefined }); res.json({ message: 'Check your email for a sign-in link.' }); });
+		app.post('/auth/login', authLimit, async (req, res) => { await Auth.login(req.body.email, null, { origin: req.boundAccount ? Server.requestOrigin(req) : Auth.origin, account: req.boundAccount, return_to: req.session.return_to && (req.session.return_to.startsWith('/oauth/authorize?') || req.session.return_to.startsWith('/integrations/authorize?') || req.session.return_to.startsWith('/account/delete') || Auth.recoveryPath(req.session.return_to)) ? req.session.return_to : undefined }); res.json({ message: 'Check your email for a sign-in link.' }); });
 		app.get('/auth/callback', async (req, res) => {
 			res.set('Referrer-Policy', 'no-referrer');
-			const login = await Auth.consume(req.query.token, true);
+			const login = await Auth.consume(req.query.token, true, { origin: Server.requestOrigin(req), account: req.boundAccount });
 			if (login.return_to) req.session.return_to = login.return_to;
 			const result = await Security.establish(req, login.createdUser ?? login.user);
 			if (login.signup_account && Auth.adsEnabled(req) && req.session.user) {
@@ -175,7 +174,7 @@ export class Server {
 		app.post('/oauth/token', tokenLimit, async (req, res) => res.json(await Auth.exchange(req.body)));
 		app.get('/oauth/browser-callback', (req, res) => { res.setHeader('Cache-Control', 'no-store'); res.setHeader('Referrer-Policy', 'no-referrer'); res.render('browser-callback'); });
 		app.get('/oauth/authorize', async (req, res) => {
-			if (!req.session.user) { req.session.return_to = req.originalUrl; return res.render('login', { returnTo: req.originalUrl }); }
+			if (!req.session.user) return Security.login(req, res, { returnTo: req.originalUrl });
 			const redirect = new URL(Auth.redirect(req.query.redirect_uri, req.query.client_id));
 			res.setHeader('Content-Security-Policy', String(res.getHeader('Content-Security-Policy')).replace("form-action 'self'", "form-action 'self' " + (['typerelay:', 'com.typerelay.mobile:'].includes(redirect.protocol) ? redirect.protocol : redirect.origin)));
 			const memberships = await Member.find({ user: req.session.user }).lean();
@@ -185,9 +184,9 @@ export class Server {
 		app.post('/oauth/authorize', async (req, res) => Security.authorizeWithSso(req, res));
 		ProductUpdates.mount(app);
 		app.get(['/', '/news'], async (req, res) => {
-			if (req.path === '/news' && !req.session.user) { req.session.return_to = req.originalUrl; return res.render('login'); }
+			if (req.path === '/news' && !req.session.user) { req.session.return_to = req.originalUrl; return Security.login(req, res); }
 			if (req.path === '/news' && !ProductUpdates.eligible(req)) return res.redirect('/');
-			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return res.render('login', { regionLinks: Auth.regionLinks(req, '/login') }); }
+			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return Security.login(req, res, { showRegions: true }); }
 			const memberships = await Member.find({ user: req.session.user }).lean();
 			const records = await Account.find({ _id: { $in: memberships.map(member => member.account) } }).lean();
 			const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at ? Billing.memberAllowed(account, memberships.find(member => String(member.account) === String(account._id))) : false));
