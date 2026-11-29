@@ -7,7 +7,7 @@ description: "Use the TypeRelay CLI to validate, connect, synchronize, import, e
 
 The `typerelay` command manages local storage and synchronization. Linux releases provide it through the distribution package or AppImage's one-time terminal integration. Run `typerelay --help` for the exact commands in the installed version.
 
-For EU, use `typerelay connect --server https://app-eu.typerelay.com`. For US, use `https://app.typerelay.com`. For Custom, supply your server URL.
+Use `typerelay connect --region eu` for `app-eu.typerelay.com` or `typerelay connect --region us` for `app.typerelay.com`. For Custom, pass the full URL with `--server`.
 
 Common commands:
 
