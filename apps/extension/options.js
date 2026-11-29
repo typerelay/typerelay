@@ -1,3 +1,4 @@
+import { ServerRegion } from './server-region.js';
 import { send } from './messages.js';
 import { AiClient } from './ai.js';
 let aiOrigin='';
@@ -11,6 +12,7 @@ let syncBusy = false;
 let connectBusy = false;
 let refreshSerial = 0;
 let serverLoaded = false;
+const serverRegion = new ServerRegion($('#server-form'), true);
 
 $('#version').textContent = `Typerelay Extension Version ${chrome.runtime.getManifest().version}`;
 
@@ -24,7 +26,7 @@ async function refresh() {
 	$('#auth-error').textContent = state.authError || '';
 	$('#auth-error').hidden = !state.authError;
 	$('#server-form').hidden = state.connected || !!state.authPending;
-	if (!serverLoaded) { $('#server').value = new URL(state.origin).host; serverLoaded = true; }
+	if (!serverLoaded) { serverRegion.set(state.origin); serverLoaded = true; }
 	$('#connect').disabled = connectBusy;
 	$('#restart-connect').hidden = state.connected || !state.authPending;
 	$('#restart-connect').disabled = connectBusy;
@@ -43,17 +45,16 @@ $('#server-form').addEventListener('submit', async event => {
 	$('#connect').disabled = true;
 	try {
 		$('#auth-error').hidden = true;
-		const value = $('#server').value.trim().replace(/^https:\/\//i, '');
+		const value = serverRegion.value.trim().replace(/^https:\/\//i, '');
 		const server = new URL(`https://${value}`);
 		if (!value || server.username || server.password || server.pathname !== '/' || server.search || server.hash || /[\s\\/?#@]/.test(value)) throw new Error('Enter a server hostname, without a path.');
 		if (!await chrome.permissions.request({ origins: [`${server.origin}/*`] })) throw new Error('Allow access to this server to sign in.');
 		await send({ type: 'connect', origin: server.origin });
-		$('#server').value = server.host;
+		serverRegion.set(server.origin);
 		await refresh();
 	} catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; }
 	finally { connectBusy = false; $('#connect').disabled = false; }
 });
-$('#reset-server').addEventListener('click', () => { $('#server').value = 'app.typerelay.com'; $('#server').focus(); });
 $('#restart-connect').addEventListener('click', async () => { connectBusy = true; $('#restart-connect').disabled = true; try { await send({ type: 'cancel-connect' }); await send({ type: 'connect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { connectBusy = false; $('#restart-connect').disabled = false; } });
 $('#disconnect').addEventListener('click', async () => { const button = $('#disconnect'); button.disabled = true; try { await send({ type: 'disconnect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { button.disabled = false; } });
 $('#sync').addEventListener('click', async () => { syncBusy = true; $('#sync').disabled = true; $('#sync-status').textContent = 'Syncing…'; try { await send({ type: 'sync' }); await refresh(); $('#sync-status').textContent = 'Synced'; } catch (error) { $('#sync-status').textContent = error.message; } finally { syncBusy = false; $('#sync').disabled = !connected; } });

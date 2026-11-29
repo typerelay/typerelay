@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-for (const custom of [false, true]) test(`browser sign-in captures callbacks and syncs images on the ${custom ? 'custom' : 'default'} server`, async () => {
+for (const [region, origin] of Object.entries({ us: 'https://app.typerelay.com', eu: 'https://app-eu.typerelay.com', custom: 'https://custom.example.com' })) test(`browser sign-in captures callbacks and syncs images on the ${region} server`, async () => {
 	const values = () => {
 		const data = {};
 		return { get: async keys => Object.fromEntries((keys === null ? Object.keys(data) : typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async entries => Object.assign(data, entries), remove: async keys => { for (const key of keys === null ? Object.keys(data) : typeof keys === 'string' ? [keys] : keys) delete data[key]; } };
@@ -16,7 +16,6 @@ for (const custom of [false, true]) test(`browser sign-in captures callbacks and
 	let updateListener;
 	let installedListener;
 	let optionsOpened = 0;
-	const origin = custom ? 'https://custom.example.com' : 'https://app.typerelay.com';
 	globalThis.chrome = { permissions: { contains: async ({ origins }) => origins[0] === `${origin}/*` }, storage: { local, session }, runtime: { onMessage: { addListener: listener => { messageListener = listener; } }, onInstalled: { addListener: listener => { installedListener = listener; } }, onStartup: { addListener: () => {} }, openOptionsPage: async () => { optionsOpened++; }, getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { create: async details => { tabs.push({ id: 10, ...details }); return tabs[0]; }, query: async () => tabs.filter(tab => tab.url.startsWith(`${origin}/oauth/browser-callback`)), remove: async id => { removed.push(id); tabs.splice(tabs.findIndex(tab => tab.id === id), 1); }, onUpdated: { addListener: listener => { updateListener = listener; } } }, alarms: { create: () => {}, onAlarm: { addListener: () => {} } } };
 	globalThis.caches = { open: async () => ({ match: async key => cached.get(key), put: async (key, value) => { assert.match(new URL(key).protocol, /^https?:$/); cached.set(key, value); }, keys: async () => [...cached.keys()].map(url => ({ url })), delete: async key => cached.delete(key) }), delete: async () => true };
 	globalThis.fetch = async (url, options) => {
@@ -34,7 +33,7 @@ for (const custom of [false, true]) test(`browser sign-in captures callbacks and
 	assert.equal((await send('connect', { origin: 'http://unsafe.example.com' })).ok, false);
 	assert.equal((await send('connect', { origin: 'https://denied.example.com' })).ok, false);
 	assert.deepEqual((await send('connect', { origin })).value, { pending: true });
-	if (custom) assert.equal((await local.get('origin')).origin, origin);
+	if (region !== 'us') assert.equal((await local.get('origin')).origin, origin);
 	assert.equal(tabs.length, 1);
 	const authorize = new URL(tabs[0].url);
 	assert.equal(authorize.origin, origin);
@@ -62,6 +61,6 @@ for (const custom of [false, true]) test(`browser sign-in captures callbacks and
 	assert.equal((await session.get('browserAuth')).browserAuth, undefined);
 	await installedListener({ reason: 'update' });
 	assert.equal(optionsOpened, 2);
-	await import(`../worker.js?restart=${custom}-${Date.now()}`);
+	await import(`../worker.js?restart=${region}-${Date.now()}`);
 	assert.equal((await send('status')).value.origin, origin);
 });

@@ -13,7 +13,8 @@ class Fixture {
 	  dom.window.Swal={fire:async()=>({isConfirmed:true})};
   dom.window.__TAURI__={core:{invoke:async(name,args)=>{calls.push({name,args});if(name==='initialize')return{config:{shortcut:'Ctrl+Shift+Semicolon',launch_at_login:false},theme:{os:'linux'},settings:false,accessibility:false,input_monitoring:false,empty:false,version:'1.2.0'};if(name==='search')return new Promise(resolve=>pending.push({query:args.query,resolve}));if(name==='native_ai')return{model:null,models:[{id:'small',name:'Small',bytes:1000000,publisher:'test',license:'apache-2.0',recommended:true,installed:false,downloaded:0}],download:null};if(name==='libraries'||name==='conflicts'||name==='recovery')return[];if(name==='prepare_template')return{fields:[],steps:[{kind:'text',text:'Literal'}],text:'Literal',enter_actions:0,template:{text:'Literal',variables:{}}};return null;}},event:{listen:(name,callback)=>{callbacks[name]=callback;}}};
   dom.window.eval((await readFile('ui/suggestions.js','utf8')).replace('export class Suggestions','window.Suggestions = class Suggestions'));
-  dom.window.eval((await readFile('ui/panel.js','utf8')).replace("import { Suggestions } from './suggestions.js';",'').replace("import { AiClient } from './ai.js';",'').replace('new Panel();','window.panel = new Panel();'));
+  dom.window.eval((await readFile('../server/public/server-region.js','utf8')).replace('export const','const').replace('export class ServerRegion','window.ServerRegion = class ServerRegion'));
+  dom.window.eval((await readFile('ui/panel.js','utf8')).replace("import { ServerRegion } from './server-region.js';",'').replace("import { Suggestions } from './suggestions.js';",'').replace("import { AiClient } from './ai.js';",'').replace('new Panel();','window.panel = new Panel();'));
   await new Promise(resolve=>setTimeout(resolve,0));
   return {dom,panel:dom.window.panel,calls,pending,callbacks};
  }
@@ -231,7 +232,7 @@ test('empty desktop offers sync, web app and TUI with the production server defa
 	assert.equal(f.dom.window.document.querySelector('#empty-state').hidden,false);
 	assert.match(f.dom.window.document.querySelector('#empty-state').textContent,/no snippets yet/);
 	assert.equal(f.dom.window.document.querySelector('#hint').hidden,true);
-	assert.equal(f.dom.window.document.querySelector('#server').value,'https://app.typerelay.com');
+	assert.equal(f.dom.window.document.querySelector('#server-region').value,'https://app.typerelay.com');
 	f.dom.window.document.querySelector('#empty-web').click();await new Promise(resolve=>setTimeout(resolve,0));f.dom.window.document.querySelector('#empty-tui').click();await new Promise(resolve=>setTimeout(resolve,0));
 	assert.ok(f.calls.some(call=>call.name==='open_web_app'));
 	assert.ok(f.calls.some(call=>call.name==='open_tui'));
@@ -460,7 +461,7 @@ test('connected clients disconnect through the URL label row without reloading s
  const f=await Fixture.create();try{
   await f.panel.settings(true);f.panel.settingsPage('sync');
   f.panel.configure({config:{shortcut:'Ctrl+Shift+Semicolon',launch_at_login:false},connected:true,accessibility:false,input_monitoring:false});
-  const document=f.dom.window.document;const button=document.querySelector('#disconnect');assert.equal(button.hidden,false);assert.equal(button.disabled,false);assert.equal(button.parentElement.querySelector('label').htmlFor,'server');assert.equal(document.querySelector('#connection-status').hidden,true);assert.equal(document.querySelector('#connection-status').textContent,'');
+  const document=f.dom.window.document;const button=document.querySelector('#disconnect');assert.equal(button.hidden,false);assert.equal(button.disabled,false);assert.equal(button.parentElement.querySelector('label').htmlFor,'server-region');assert.equal(document.querySelector('#connection-status').hidden,true);assert.equal(document.querySelector('#connection-status').textContent,'');
   assert.equal(document.querySelector('#authenticate').parentElement,document.querySelector('#server').parentElement);f.panel.settings=()=>{throw Error('No settings reload allowed');};f.panel.render=()=>{throw Error('No surrounding render allowed');};const before=f.calls.length;
   await button.onclick();
   assert.ok(f.calls.some(call=>call.name==='disconnect'));
@@ -554,4 +555,28 @@ test('Tab is shown in the ordered fill preview and reported when copy omits it',
   await f.panel.commit();
   assert.deepEqual(notices,['Copied text. Tab key actions were omitted.']);
  }finally{f.dom.window.close();}
+});
+
+test('regional sign-in uses the chosen origin and restores saved custom origins', async () => {
+ const f = await Fixture.create();
+ try {
+  const document = f.dom.window.document;
+  const region = document.querySelector('#server-region');
+  const custom = document.querySelector('#server');
+  const change = () => region.dispatchEvent(new f.dom.window.Event('change'));
+  f.panel.serverRegion.set('https://custom.example');
+  assert.equal(region.value, 'custom');
+  assert.equal(custom.value, 'https://custom.example');
+  region.value = 'https://app-eu.typerelay.com';
+  change();
+  assert.equal(custom.hidden, true);
+  await f.panel.authenticate();
+  assert.equal(f.calls.find(call => call.name === 'connect').args.url, 'https://app-eu.typerelay.com');
+  assert.equal(region.disabled, true);
+  f.panel.connection('disconnected');
+  region.value = 'custom';
+  change();
+  assert.equal(custom.hidden, false);
+  assert.equal(custom.value, 'https://custom.example');
+ } finally { f.dom.window.close(); }
 });

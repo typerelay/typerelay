@@ -146,7 +146,7 @@ export class Security {
 		return { password: result.password };
 	}
 	static async passkeyOptions(req, register) {
-		Support.assert(!req.boundAccount, 'Use app.typerelay.com for passkeys', 403);
+		Support.assert(!req.boundAccount, 'Use ' + new URL(Auth.origin).hostname + ' for passkeys', 403);
 		const rpID = new URL(Auth.origin).hostname;
 		let options;
 		if (register) {
@@ -162,7 +162,7 @@ export class Security {
 	}
 	static passkeyFailure() { throw new Fault(400, 'Passkey response could not be verified. Try again.'); }
 	static async passkeyVerify(req, register) {
-		Support.assert(!req.boundAccount, 'Use app.typerelay.com for passkeys', 403);
+		Support.assert(!req.boundAccount, 'Use ' + new URL(Auth.origin).hostname + ' for passkeys', 403);
 		if (register) Security.browserSession(req);
 		Support.assert(req.session.passkey, 'Passkey challenge expired; try again');
 		const ticket = await Ticket.findOneAndDelete({ hash: Support.hash(req.session.passkey), kind: register ? 'passkey-register' : 'passkey-login', expires: { $gt: new Date() } }).lean();
@@ -407,7 +407,7 @@ export class Security {
 		app.get('/auth/sso/:account/metadata', ssoLimit, async (req, res) => { const account = await Security.ssoAccount(req.params.account, true); Billing.assertCapability({ entitlements: Billing.entitlements(account) }, 'sso', 'SSO requires Pro or Team'); Support.assert(account.sso?.certificate, 'Save the identity provider configuration first'); res.type('application/xml').send(Security.saml(account).generateServiceProviderMetadata(null, null)); });
 		app.get('/auth/sso/:account/recovery', limit, (req, res) => res.render('sso-recovery', { account: Support.id(req.params.account), signedIn: Boolean(req.session.user && !req.session.sso) }));
 		app.post('/auth/sso/:account/recovery', limit, async (req, res) => res.json(await Security.ssoRecover(req)));
-		app.get('/login', (req, res) => res.render('login'));
+		app.get('/login', (req, res) => res.render('login', { regionLinks: Auth.regionLinks(req, '/login') }));
 		app.get('/signup', (req, res) => {
 			if (req.boundAccount) return res.redirect(new URL('/signup', Auth.origin).toString());
 			if (typeof req.query.return_to === 'string' && req.query.return_to.startsWith('/oauth/authorize?')) { try { req.session.return_to = Auth.continuation(req.query.return_to); } catch { delete req.session.return_to; } }
@@ -415,10 +415,10 @@ export class Security {
 				const attribution = Auth.attribution(req.query);
 				if (Object.keys(attribution).length) req.session.signupAttribution = { ...attribution, captured_at: Date.now() };
 			}
-			res.render('auth', { kind: 'signup' });
+			res.render('auth', { kind: 'signup', regionLinks: Auth.regionLinks(req, '/signup') });
 		});
 		app.post('/auth/signup', limit, async (req, res) => {
-			Support.assert(Security.signupEnabled(), 'Signup is disabled', 403); Support.assert(!req.boundAccount, 'Create accounts at app.typerelay.com', 403);
+			Support.assert(Security.signupEnabled(), 'Signup is disabled', 403); Support.assert(!req.boundAccount, 'Create accounts at ' + new URL(Auth.origin).hostname, 403);
 			const acquisition = Auth.adsEnabled(req) && req.session.signupAttribution?.captured_at > Date.now() - 30 * 86400000 ? Auth.attribution(req.session.signupAttribution) : undefined;
 			const email = Security.email(req.body.email);
 			const user = await Auth.signup(email, req.body.name, acquisition);

@@ -7,6 +7,7 @@ for (const [phase, message] of [['checking', 'Checking for updates…'], ['insta
   await writeFile(`dist/update-${phase}.html`, pug.renderFile('ui/update-progress.pug', {message}));
 }
 for (const file of ['panel.js','suggestions.js','panel.css','icon.svg','update-progress.css']) await copyFile('ui/'+file,'dist/'+file);
+await copyFile('../server/public/server-region.js','dist/server-region.js');
 await copyFile('../server/public/typerelay-logo.svg','dist/typerelay-logo.svg');
 await copyFile('node_modules/sweetalert2/dist/sweetalert2.all.min.js','dist/sweetalert2.all.min.js');
 await copyFile('node_modules/sweetalert2/dist/sweetalert2.min.css','dist/sweetalert2.min.css');

@@ -1,3 +1,4 @@
+include ../../server/views/mixins/server-region.pug
 doctype html
 html(lang="en")
 	head
@@ -110,10 +111,11 @@ html(lang="en")
 				section#settings-sync.settings-page(hidden)
 					form#connect-form.settings-list.setting-section
 						.row
-							label(for="server") Sync server URL
+							label(for="server-region") Sync server
 							button#disconnect.link-button(type="button" hidden) Disconnect
+						+server-region("form-control-sm")
 						.input-group
-							input#server.form-control-sm(type="url" value="https://app.typerelay.com" required)
+							input#server.form-control-sm(type="url" data-custom-server hidden aria-label="Custom server URL" autocomplete="url" spellcheck="false")
 							button#authenticate.primary.btn-sm(type="submit") Authenticate
 						p#connection-status.settings-description(role="status" aria-live="polite") Not connected
 					#sync-libraries-card.settings-list

@@ -12,9 +12,14 @@ import { Helpmonks } from './helpmonks.js';
 import { SignupNotifications } from './signup_notifications.js';
 import { StarterContent } from './starter_content.js';
 import bcrypt from 'bcryptjs';
+import { hostedServers } from '../public/server-region.js';
 
 export class Auth {
 	static origin = process.env.APP_URL || 'http://localhost:3040';
+	static regionLinks(req, path) {
+		if (req.boundAccount || req.session.return_to || new URL(Auth.origin).hostname !== req.hostname || !Object.values(hostedServers).includes(Auth.origin)) return null;
+		return Object.entries(hostedServers).map(([region, origin]) => ({ name: region === 'us' ? 'United States' : 'Europe', current: origin === Auth.origin, href: origin + path }));
+	}
 	static adsDestination = 'AW-11228128444/Wj_dCIWk3Z4dELzJ_ukp';
 	static adsEnabled(req) { return process.env.NODE_ENV === 'production' && Billing.hosted() && Auth.origin === 'https://app.typerelay.com' && (!req || (!req.boundAccount && req.hostname === 'app.typerelay.com')); }
 	static attribution(source = {}) {

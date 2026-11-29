@@ -1,3 +1,4 @@
+include ../../../server/views/mixins/server-region.pug
 main.mobile-app#workspace
 	section.auth-screen#login
 		.auth-brand
@@ -7,13 +8,14 @@ main.mobile-app#workspace
 			p Search, edit, and sync your TypeRelay libraries. Then use the TypeRelay keyboard in any app.
 		.auth-card
 			form#login-form
+				label.mobile-field(for="server-region")
+					span Server
+					+server-region("")
+				label.mobile-field(for="server" data-custom-server hidden)
+					span Custom server URL
+					input#server(type="url" autocomplete="url" autocapitalize="none" spellcheck="false")
 				button.primary-button.wide(type="submit")
 					span Sign in
-				details.login-advanced#login-advanced
-					summary Advanced
-					label.mobile-field(for="server")
-						span Server URL
-						input#server(type="url" required value="https://app.typerelay.com" autocomplete="url" autocapitalize="none" spellcheck="false")
 			button.secondary-button.wide#create-account(type="button")
 				span Create account
 			p#preview-notice.preview-notice(hidden) Browser preview uses your development account. Native keyboard behavior requires the installed app.

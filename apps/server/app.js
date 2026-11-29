@@ -107,6 +107,7 @@ export class Server {
 				if (!user || user.deletion?.requested_at || (user.auth_version || 0) !== (req.session.auth_version || 0)) { delete req.session.user; delete req.session.auth_at; }
 			}
 			res.locals.serverOrigin = Auth.origin;
+			res.locals.canonicalHostname = new URL(Auth.origin).hostname;
 			res.locals.passkeysAvailable = !req.boundAccount;
 			res.locals.signupEnabled = Security.signupEnabled();
 			if (req.boundAccount) { const account = await Billing.account(req.boundAccount); res.locals.ssoLogin = Security.ssoActive(account) ? Security.ssoUrls(account).login : null; }
@@ -186,7 +187,7 @@ export class Server {
 		app.get(['/', '/news'], async (req, res) => {
 			if (req.path === '/news' && !req.session.user) { req.session.return_to = req.originalUrl; return res.render('login'); }
 			if (req.path === '/news' && !ProductUpdates.eligible(req)) return res.redirect('/');
-			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return res.render('login'); }
+			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return res.render('login', { regionLinks: Auth.regionLinks(req, '/login') }); }
 			const memberships = await Member.find({ user: req.session.user }).lean();
 			const records = await Account.find({ _id: { $in: memberships.map(member => member.account) } }).lean();
 			const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at ? Billing.memberAllowed(account, memberships.find(member => String(member.account) === String(account._id))) : false));

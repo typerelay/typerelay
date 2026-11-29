@@ -53,7 +53,7 @@ test('macOS startup checks both permissions and offers settings and TUI launcher
 	assert.match(main, /Runtime::open\(app\.handle\(\),missing_permissions\)/);
 	assert.match(main, /open_input_monitoring_settings/);
 	assert.match(main, /snapshot\.is_empty\(\)/);
-	assert.match(shared, /open_web_app[\s\S]*https:\/\/app\.typerelay\.com/);
+	assert.match(shared, /open_web_app[\s\S]*settings.sync_url[\s\S]*unwrap_or\(US_SERVER\)/);
 	assert.match(platform, /open_url[\s\S]*\/usr\/bin\/open/);
 	assert.match(platform, /with_file_name\("typerelay-tui"\)/);
 	assert.match(platform, /CGEvent::new_keyboard_event/);

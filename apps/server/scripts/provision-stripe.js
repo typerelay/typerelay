@@ -1,4 +1,5 @@
 import Stripe from 'stripe';
+import { hostedServers } from '../public/server-region.js';
 import { Billing } from '../services/billing.js';
 
 export class StripeProvisioner {
@@ -59,9 +60,11 @@ export class StripeProvisioner {
 	}
 
 	static async webhook(stripe) {
-		const url = 'https://app.typerelay.com/billing/webhook';
+		const origin = process.env.APP_URL || hostedServers.us;
+		if (!Object.values(hostedServers).includes(origin)) throw new Error('APP_URL must identify the US or EU Typerelay app');
+		const url = origin + '/billing/webhook';
 		const endpoints = await stripe.webhookEndpoints.list({ limit: 100 });
-		let endpoint = endpoints.data.find(candidate => candidate.metadata?.catalog === Billing.catalogName || candidate.url === url);
+		let endpoint = endpoints.data.find(candidate => candidate.url === url);
 		if (endpoint) endpoint = await stripe.webhookEndpoints.update(endpoint.id, { url, enabled_events: StripeProvisioner.webhookEvents, metadata: StripeProvisioner.metadata(), description: 'TypeRelay subscription billing' });
 		else endpoint = await stripe.webhookEndpoints.create({ url, api_version: '2026-08-26.dahlia', enabled_events: StripeProvisioner.webhookEvents, metadata: StripeProvisioner.metadata(), description: 'TypeRelay subscription billing' });
 		return endpoint;

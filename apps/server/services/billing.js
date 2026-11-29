@@ -1,4 +1,5 @@
 import Stripe from 'stripe';
+import { hostedServers } from '../public/server-region.js';
 import { AccountAccess } from './account_access.js';
 import { randomBytes } from 'node:crypto';
 import { mongoose, Account, Device, Library, Member, Snippet, Ticket, User } from '../model/index.js';
@@ -17,7 +18,7 @@ export class Billing {
 
 	static hosted() {
 		if (process.env.TYPERELAY_HOSTED_EDITION === 'true') return true;
-		try { return new URL(process.env.APP_URL || '').hostname === 'app.typerelay.com'; } catch { return false; }
+		try { return Object.values(hostedServers).includes(new URL(process.env.APP_URL || '').origin); } catch { return false; }
 	}
 
 	static enabled() { return Billing.hosted() && process.env.BILLING_ENABLED === 'true'; }
@@ -500,13 +501,10 @@ export class Billing {
 		const customer = object?.customer?.id || object?.customer;
 		const related = object?.parent?.subscription_details?.subscription || object?.subscription;
 		const subscription = object?.object === 'subscription' ? object.id : related?.id || related;
-		const accountId = object?.metadata?.account_id;
-		const filters = [];
-		if (accountId) filters.push({ _id: accountId });
-		if (customer) filters.push({ 'billing.stripe_customer_id': customer });
-		if (subscription) filters.push({ 'billing.stripe_subscription_id': subscription });
-		if (!filters.length) return null;
-		return Account.findOne({ $or: filters }).select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id +billing.scheduled_change.schedule_id +billing.checkout.session_id +white_label.cloudflare_hostname_id').lean();
+		// Stripe sends events to both regional endpoints. Look up ownership using the local Stripe references.
+		const filter = customer ? { 'billing.stripe_customer_id': customer } : subscription ? { 'billing.stripe_subscription_id': subscription } : null;
+		if (!filter) return null;
+		return Account.findOne(filter).select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id +billing.scheduled_change.schedule_id +billing.checkout.session_id +white_label.cloudflare_hostname_id').lean();
 	}
 
 	static async handleWebhook(rawBody, signature, options = {}) {

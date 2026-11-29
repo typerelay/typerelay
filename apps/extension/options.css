@@ -34,3 +34,7 @@ a { color: #1e5fbd; cursor: pointer; }
 .prefix-group select { width: 3rem; padding: 0.25rem; border-radius: 0.25rem; }
 .prefix-group label { margin: 0; padding: 0 0.5rem; font-weight: 400; font-size: 0.875rem; }
 p:empty, .actions:has(> :only-child[hidden]) { display: none; }
+
+#server-region { margin: 0 0 0.5rem 0.5rem; font: inherit; }
+.server-group[hidden] { display: none; }
+#connect { margin-top: 0.5rem; }
