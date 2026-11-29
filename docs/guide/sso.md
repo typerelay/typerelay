@@ -11,7 +11,7 @@ Owners and admins manage one provider per account under **Settings → Single si
 
 ## Sign in
 
-Open the SSO sign-in link shared by your administrator. Alternatively, expand **Sign in with your organization's SSO** on the login page and enter that link or the account ID. Complete your provider's authentication and any authenticator-code step enabled on your TypeRelay user.
+Open the SSO sign-in link shared by your administrator. On your organization’s branded sign-in page, choose **SSO** beside **Magic Link** if SSO is optional. If your organization requires SSO, the page takes you directly to its identity provider. Complete the provider’s sign-in and any authenticator-code step enabled for your TypeRelay user.
 
 Desktop, mobile, the browser extension, and OAuth integrations use this same browser sign-in. After SSO, return to the account/device approval screen and complete the connection. Keep the flow in the same browser; it expires after ten minutes.
 
