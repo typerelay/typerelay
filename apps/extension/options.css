@@ -39,7 +39,6 @@ p:empty, .actions:has(> :only-child[hidden]) { display: none; }
 #connect { margin-top: 0.5rem; }
 
 .server-regions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
-.server-regions button[aria-pressed="true"] { border-color: currentColor; font-weight: 700; }
 button.server-advanced { display: block; width: fit-content; margin-block: .5rem; background: transparent; border: 0; }
 .server-advanced::before { content: '▸ '; }
 .server-advanced[aria-expanded="true"]::before { content: '▾ '; }

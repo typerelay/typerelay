@@ -232,7 +232,7 @@ test('empty desktop offers sync, web app and TUI with the production server defa
 	assert.equal(f.dom.window.document.querySelector('#empty-state').hidden,false);
 	assert.match(f.dom.window.document.querySelector('#empty-state').textContent,/no snippets yet/);
 	assert.equal(f.dom.window.document.querySelector('#hint').hidden,true);
-	assert.equal(f.dom.window.document.querySelector('[data-region][aria-pressed=true]').dataset.region,'us');
+	assert.equal(f.dom.window.document.querySelector('[data-region=us]').textContent,'Sign-in to US');
 	f.dom.window.document.querySelector('#empty-web').click();await new Promise(resolve=>setTimeout(resolve,0));f.dom.window.document.querySelector('#empty-tui').click();await new Promise(resolve=>setTimeout(resolve,0));
 	assert.ok(f.calls.some(call=>call.name==='open_web_app'));
 	assert.ok(f.calls.some(call=>call.name==='open_tui'));
@@ -485,9 +485,9 @@ for(const os of ['macos','windows','linux'])test(`${os} authentication stays vis
  const f=await Fixture.create();try{
 	  f.dom.window.document.body.dataset.os=os;await f.panel.settings(true);f.panel.settingsPage('sync');let fail;const original=f.panel.invoke;f.panel.invoke=async(name,args)=>name==='connect'?new Promise((_,reject)=>{fail=reject;}):original(name,args);
   const form=f.dom.window.document.querySelector('#connect-form');form.requestSubmit();await new Promise(resolve=>setTimeout(resolve,0));
-  assert.equal(f.dom.window.document.querySelector('#settings-view').hidden,false);assert.equal(f.dom.window.document.querySelector('#authenticate').textContent,'Cancel authentication');assert.match(f.dom.window.document.querySelector('#connection-status').textContent,/any browser/);
-	  form.requestSubmit();await new Promise(resolve=>setTimeout(resolve,0));assert.ok(f.calls.some(call=>call.name==='cancel_connect'));assert.match(f.dom.window.document.querySelector('#connection-status').textContent,/Cancelling/);assert.equal(f.dom.window.document.querySelector('#authenticate').disabled,true);
-	  fail(Error('Authentication cancelled'));await new Promise(resolve=>setTimeout(resolve,0));assert.equal(f.dom.window.document.querySelector('#authenticate').textContent,'Authenticate');assert.equal(f.dom.window.document.querySelector('#authenticate').disabled,false);
+  assert.equal(f.dom.window.document.querySelector('#settings-view').hidden,false);assert.equal(f.dom.window.document.querySelector('#cancel-connect').hidden,false);assert.match(f.dom.window.document.querySelector('#connection-status').textContent,/any browser/);
+	  form.querySelector('#cancel-connect').click();await new Promise(resolve=>setTimeout(resolve,0));assert.ok(f.calls.some(call=>call.name==='cancel_connect'));assert.match(f.dom.window.document.querySelector('#connection-status').textContent,/Cancelling/);assert.equal(f.dom.window.document.querySelector('#cancel-connect').disabled,true);
+	  fail(Error('Authentication cancelled'));await new Promise(resolve=>setTimeout(resolve,0));assert.equal(f.dom.window.document.querySelector('#authenticate').textContent,'Login');assert.equal(f.dom.window.document.querySelector('#authenticate').disabled,false);
  }finally{f.dom.window.close();}
 });
 
@@ -571,10 +571,10 @@ test('regional sign-in uses the chosen origin and restores saved custom origins'
   region.click();
   assert.equal(custom.hidden, true);
   assert.equal(custom.disabled, true);
-  document.querySelector('#connect-form').requestSubmit();
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(f.calls.find(call => call.name === 'connect').args.url, 'https://app-eu.typerelay.com');
   assert.equal(region.disabled, true);
+  assert.equal(document.querySelector('#login-actions').hidden, true);
   f.panel.connection('disconnected');
   document.querySelector('.server-advanced').click();
   assert.equal(custom.hidden, false);

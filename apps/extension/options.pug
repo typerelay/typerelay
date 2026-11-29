@@ -20,7 +20,7 @@ html(lang="en")
 				h2 Account
 				div.status-row
 					p#account-state(role="status") Checking connection…
-					button#disconnect.button-sm(type="button" hidden) Sign out
+					button#disconnect.button-sm(type="button" hidden) Log out
 				p#auth-error.error(role="alert" hidden)
 				form#server-form(hidden)
 					span Server
@@ -28,7 +28,7 @@ html(lang="en")
 					div.server-group(data-custom-server hidden)
 						span https://
 						input#server(type="text" aria-label="Custom server hostname" autocapitalize="none" spellcheck="false")
-					button#connect(type="submit") Sign in
+					button#connect(type="submit" data-custom-login hidden) Login
 				div.actions
 					button#restart-connect(type="button" hidden) Start over
 			section

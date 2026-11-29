@@ -43,7 +43,8 @@ body:not([data-os=macos]) #settings-form>.setting-row{padding:.9rem}
 #observation-exclusions-card{padding:1.5rem;margin-top:1.5rem}
 
 .server-regions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
-.server-regions button[aria-pressed="true"] { border-color: currentColor; font-weight: 700; }
 button.server-advanced { display: block; width: fit-content; margin-block: .5rem; background: transparent; border: 0; }
 .server-advanced::before { content: '▸ '; }
 .server-advanced[aria-expanded="true"]::before { content: '▾ '; }
+
+#connect-form [hidden] { display: none; }

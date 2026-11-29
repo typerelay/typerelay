@@ -22,7 +22,7 @@ async function refresh() {
 	if (serial !== refreshSerial) return;
 	connected = state.connected;
 	$('#statistics-link').href = state.origin + '/#statistics';
-	$('#account-state').textContent = state.connected ? `Signed in to ${state.origin}` : state.authPending ? 'Finish sign-in in the Chrome tab.' : 'Signed out';
+	$('#account-state').textContent = state.connected ? `Signed in to ${state.origin}` : state.authPending ? 'Finish sign-in in the Chrome tab.' : '';
 	$('#auth-error').textContent = state.authError || '';
 	$('#auth-error').hidden = !state.authError;
 	$('#server-form').hidden = state.connected || !!state.authPending;
@@ -41,6 +41,7 @@ async function refresh() {
 
 $('#server-form').addEventListener('submit', async event => {
 	event.preventDefault();
+	if (connectBusy || connected) return;
 	connectBusy = true;
 	$('#connect').disabled = true;
 	try {

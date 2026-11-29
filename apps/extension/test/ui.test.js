@@ -62,7 +62,7 @@ test('options page updates account, sync and prefix controls in place', async ()
 	page('options');
 	let state = { connected: false, authPending: false, count: 0, prefix: ';', origin: 'https://tr.n.lan' };
 	const listeners = [];
-	globalThis.chrome = { permissions: { request: async ({ origins }) => { assert.deepEqual(origins, ['https://custom.example.com/*']); return true; } }, storage: { onChanged: { addListener: listener => { listeners.push(listener); } } }, runtime: { getManifest: () => ({ version: '1.2.0' }), sendMessage: async message => {
+	globalThis.chrome = { permissions: { request: async ({ origins }) => { if (origins[0] === 'https://app-eu.typerelay.com/*') return false; assert.deepEqual(origins, ['https://custom.example.com/*']); return true; } }, storage: { onChanged: { addListener: listener => { listeners.push(listener); } } }, runtime: { getManifest: () => ({ version: '1.2.0' }), sendMessage: async message => {
 		if (message.type === 'prefix' && message.value === '.') return { ok: false, error: 'Save failed' };
 		if (message.type === 'connect') state = { ...state, authPending: true, origin: message.origin };
 		if (message.type === 'sync') state = { ...state, count: 4, lastSync: Date.now() };
@@ -81,6 +81,8 @@ test('options page updates account, sync and prefix controls in place', async ()
 	const advanced = document.querySelector('.server-advanced');
 	assert.equal(advanced.getAttribute('aria-expanded'), 'true');
 	document.querySelector('[data-region=eu]').click();
+	await tick();
+	assert.match(document.querySelector('#auth-error').textContent, /Allow access/);
 	assert.equal(document.querySelector('[data-custom-server]').hidden, true);
 	advanced.click();
 	assert.equal(document.querySelector('#server').value, 'tr.n.lan');
@@ -113,7 +115,7 @@ test('options page updates account, sync and prefix controls in place', async ()
 	document.querySelector('#disconnect').click();
 	await tick();
 	assert.equal(document.querySelector('section'), accountSection);
-	assert.equal(document.querySelector('#account-state').textContent, 'Signed out');
+	assert.equal(document.querySelector('#account-state').textContent, '');
 });
 
 test('Detail previews toggle independently without inserting and ignore stale responses', async () => {
