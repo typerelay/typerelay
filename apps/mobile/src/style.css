@@ -249,7 +249,7 @@ h1, h2, h3, p { margin: 0; }
 .mobile-regions legend { grid-column: 1 / -1; font-size: .9rem; font-weight: 650; }
 .region-choice { position: relative; cursor: pointer; }
 .region-choice input { position: absolute; opacity: 0; }
-.region-choice span { display: block; padding: .75rem; text-align: center; border: .1rem solid var(--line); border-radius: .72rem; }
+.region-choice span { display: block; font-size: .875rem; min-height: 2.75rem; padding: .75rem; text-align: center; border: .1rem solid var(--line); border-radius: .72rem; }
 .region-choice input:checked + span { border-color: var(--accent); background: var(--surface-strong); font-weight: 750; }
 .region-choice input:focus-visible + span { outline: .15rem solid var(--accent); outline-offset: .12rem; }
 #advanced-server { margin-block: .85rem; }
@@ -257,4 +257,4 @@ h1, h2, h3, p { margin: 0; }
 #advanced-server .mobile-field { margin-top: .65rem; }
 
 .mobile-regions.signup-regions { padding-top: 5rem; }
-.signup-regions .secondary-button { margin-top: 0; padding-inline: .4rem; font-size: .75rem; }
+.signup-regions .secondary-button { margin-top: 0; padding-inline: .4rem; font-size: .6875rem; }
