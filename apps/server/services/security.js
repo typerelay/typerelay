@@ -439,7 +439,7 @@ export class Security {
 				const attribution = Auth.attribution(req.query);
 				if (Object.keys(attribution).length) req.session.signupAttribution = { ...attribution, captured_at: Date.now() };
 			}
-			res.render('auth', { kind: 'signup', regionLinks: Auth.regionLinks(req, '/signup') });
+			res.render('auth', { kind: 'signup' });
 		});
 		app.post('/auth/signup', limit, async (req, res) => {
 			Support.assert(Security.signupEnabled(), 'Signup is disabled', 403); Support.assert(!req.boundAccount, 'Create accounts at ' + new URL(Auth.origin).hostname, 403);

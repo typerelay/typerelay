@@ -25,13 +25,6 @@ html(lang="en")
 						a.navbar-brand.justify-content-center(href="/login" aria-label="Type Relay login")
 							img.auth-brand(src=authBrandAsset || '/assets/typerelay-logo.svg' alt=authBrandAsset ? 'Logo' : 'Type Relay')
 					block content
-					if regionLinks && kind === 'signup'
-						nav.d-flex.gap-3.small.mt-4(aria-label="Hosting region")
-							each region in regionLinks
-								if region.current
-									span.text-muted(aria-current="page")= region.name
-								else
-									a(href=region.href)= region.name
 				block authFooter
 			.col-12.col-lg-6.col-xl-8.d-none.d-lg-block.auth-cover-column
 				.auth-cover.h-100.min-vh-100
