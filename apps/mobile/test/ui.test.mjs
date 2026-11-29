@@ -49,7 +49,9 @@ test('body-mounted SweetAlert toasts and dialogs use all four safe-area insets',
  style.textContent = css.match(/\.swal2-container\s*\{[^}]+}/)?.[0] ?? '';
  dom.window.document.head.append(style);
  try {
-  const padding = ['top', 'right', 'bottom', 'left'].map(side => `calc(0.625em + var(--app-inset-${side}))`).join(' ');
+  const sides = ['top', 'right', 'bottom', 'left'];
+  sides.forEach((side, i) => dom.window.document.documentElement.style.setProperty(`--app-inset-${side}`, `${i + 1}rem`));
+  const padding = sides.map((_, i) => `calc(0.625em + ${i + 1}rem)`).join(' ');
   for (const overlay of dom.window.document.body.children) assert.equal(dom.window.getComputedStyle(overlay).getPropertyValue('--swal2-container-padding'), padding);
  } finally { dom.window.close(); }
 });
