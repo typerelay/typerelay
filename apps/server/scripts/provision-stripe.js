@@ -19,28 +19,32 @@ export class StripeProvisioner {
 		if (settings.status !== 'active' || !registrations.data.length) throw new Error('Stripe Tax requires active settings and at least one active registration before Checkout activation');
 	}
 
-	static async product(stripe, plan) {
+	static async product(stripe, plan, currency = Billing.currency()) {
 		const products = await stripe.products.list({ active: true, limit: 100 });
 		let product = products.data.find(candidate => candidate.metadata?.catalog === Billing.catalogName && candidate.metadata?.plan_key === plan.key);
+		if (currency === 'eur') {
+			if (!product) throw new Error(`Provision the US TypeRelay ${plan.name} Product before adding its EUR Price`);
+			return product;
+		}
 		const params = { name: `TypeRelay ${plan.name}`, tax_code: StripeProvisioner.taxCode, metadata: StripeProvisioner.metadata(plan.key) };
 		if (!product) product = await stripe.products.create(params);
 		else if (product.name !== params.name || product.metadata?.catalog_version !== Billing.catalogVersion) product = await stripe.products.update(product.id, { name: params.name, metadata: params.metadata });
 		return product;
 	}
 
-	static priceParams(product, plan) {
-		const common = { product: product.id, currency: 'usd', recurring: { interval: 'month', usage_type: 'licensed' }, tax_behavior: 'exclusive', metadata: StripeProvisioner.metadata(plan.key) };
+	static priceParams(product, plan, currency = Billing.currency()) {
+		const common = { product: product.id, currency, recurring: { interval: 'month', usage_type: 'licensed' }, tax_behavior: 'exclusive', metadata: { ...StripeProvisioner.metadata(plan.key), ...(plan.key !== 'free' ? { billing_model: 'per_user' } : {}) } };
 		return { ...common, billing_scheme: 'per_unit', unit_amount: plan.price * 100 };
 	}
 
-	static validPrice(price, product, plan) {
-		return price.product === product.id && price.currency === 'usd' && price.recurring?.interval === 'month' && price.recurring?.interval_count === 1 && price.recurring?.usage_type === 'licensed' && price.tax_behavior === 'exclusive' && price.billing_scheme === 'per_unit' && price.unit_amount === plan.price * 100;
+	static validPrice(price, product, plan, currency = Billing.currency()) {
+		return price.product === product.id && Billing.regionalPrice(price, plan.key, currency);
 	}
 
-	static async price(stripe, product, plan) {
+	static async price(stripe, product, plan, currency = Billing.currency()) {
 		const prices = await stripe.prices.list({ product: product.id, active: true, type: 'recurring', limit: 100, expand: ['data.tiers'] });
-		const price = prices.data.find(candidate => candidate.metadata?.catalog === Billing.catalogName && (plan.key === 'free' || candidate.metadata?.catalog_version === Billing.catalogVersion) && candidate.metadata?.plan_key === plan.key && StripeProvisioner.validPrice(candidate, product, plan));
-		return price || stripe.prices.create(StripeProvisioner.priceParams(product, plan));
+		const price = prices.data.find(candidate => candidate.metadata?.catalog === Billing.catalogName && (candidate.metadata?.catalog_version === Billing.catalogVersion || (plan.key === 'free' && currency === 'usd' && candidate.metadata?.catalog_version === '2026-09')) && candidate.metadata?.plan_key === plan.key && StripeProvisioner.validPrice(candidate, product, plan, currency));
+		return price || stripe.prices.create(StripeProvisioner.priceParams(product, plan, currency));
 	}
 
 	static portalParams() {
@@ -71,12 +75,15 @@ export class StripeProvisioner {
 	}
 
 	static async run(stripe = StripeProvisioner.client()) {
+		const origin = process.env.APP_URL || hostedServers.us;
+		if (!Object.values(hostedServers).includes(origin)) throw new Error('APP_URL must identify the US or EU Typerelay app');
 		await StripeProvisioner.validateTax(stripe);
+		const currency = Billing.currency(origin);
 		const products = [];
 		for (const plan of Object.values(Billing.plans)) {
-			const product = await StripeProvisioner.product(stripe, plan);
-			const price = await StripeProvisioner.price(stripe, product, plan);
-			if (product.default_price !== price.id) await stripe.products.update(product.id, { default_price: price.id });
+			const product = await StripeProvisioner.product(stripe, plan, currency);
+			const price = await StripeProvisioner.price(stripe, product, plan, currency);
+			if (currency === 'usd' && product.default_price !== price.id) await stripe.products.update(product.id, { default_price: price.id });
 			products.push({ plan, product, price });
 		}
 		const portal = await StripeProvisioner.portal(stripe);

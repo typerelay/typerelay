@@ -2,7 +2,11 @@
 
 The application and production Swarm configuration are prepared for Free, Pro at $4 per user/month (1–5 users), and Team at $8 per user/month (from one user). Pro includes collaboration. White-label branding and custom domains remain Team features. SSO/SAML implementation is a separate task.
 
-## Live catalog configuration
+## Regional price configuration
+
+The US app bills in USD and the EU app bills in EUR. Set the regional `STRIPE_FREE_PRICE_ID`, `STRIPE_PRO_PRICE_ID`, and `STRIPE_TEAM_PRICE_ID` to the matching currency. Prices are monthly, licensed, tax-exclusive, and use the same amount in each currency. The regional provisioner adds EUR Prices to the shared products and keeps their USD default Prices. Set `APP_URL=https://app-eu.typerelay.com` for EU provisioning and verify its webhook signing secret separately.
+
+## US live catalog configuration
 
 | Setting | Stripe ID |
 | --- | --- |

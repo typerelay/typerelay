@@ -9,7 +9,8 @@ class Fixture {
 	static async open(plan = 'free', quantity = 1) {
 		const entitlements = { ...Billing.plans[plan], plan, billing_enabled: true };
 		const account = { plan, billing: { status: 'active', seat_quantity: quantity } };
-		const locals = { account, usage: { people: 1, invitations: 0, libraries: 1, snippets: 2, machines: 1 }, entitlements, seatCapacity: quantity, plan, billingStatus: 'active', isTrialing: false, trialAvailable: true, canManageBilling: true, billingEnabled: true, plans: Billing.plans };
+		const usage = { people: 1, invitations: 0, libraries: 1, snippets: 2, machines: 1 };
+		const locals = { ...Billing.locals(account, { role: 'owner' }, usage), entitlements, seatCapacity: quantity, plan, trialAvailable: true, billingEnabled: true };
 		const dom = new JSDOM(pug.renderFile('./views/ajax/subscription.pug', locals), { runScripts: 'outside-only', url: 'https://tr.n.lan' });
 		const source = (await readFile('./public/app.js', 'utf8')).replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;');
 		dom.window.eval(source);

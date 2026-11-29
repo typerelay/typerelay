@@ -18,6 +18,10 @@ import { StorageMigration } from '../services/storage_migration.js';
 
 class Fixture {
 	static environment = {};
+	static prices = { retrieve: async id => {
+		const key = id.replace('price_', '');
+		return { id, active: true, ...StripeProvisioner.priceParams({ id: 'prod_' + key }, Billing.plans[key]), recurring: { interval: 'month', interval_count: 1, usage_type: 'licensed' } };
+	} };
 	static owner;
 	static account;
 	static ctx;
@@ -216,6 +220,7 @@ test('new Free account gets one Stripe customer and tracking subscription', asyn
 	await Member.create({ account: account._id, user: user._id, role: 'owner' });
 	const calls = [];
 	const stripe = {
+		prices: Fixture.prices,
 		customers: { create: async params => { calls.push(['customer', params]); return { id: params.id }; } },
 		subscriptions: { list: async params => { calls.push(['list', params]); return { data: [] }; }, create: async params => { calls.push(['subscription', params]); return { id: 'sub_free', ...params }; } },
 	};
@@ -231,11 +236,13 @@ test('Checkout uses dynamic payment methods and approved Team quantity', async (
 	const account = await Billing.account(Fixture.account._id, null, true);
 	await Account.updateOne({ _id: account._id }, { $set: { 'billing.stripe_customer_id': String(account._id) } });
 	let params;
-	const stripe = { checkout: { sessions: { create: async value => { params = value; return { id: 'cs_fixture', url: 'https://checkout.example/session' }; } } } };
+	const stripe = { prices: Fixture.prices, checkout: { sessions: { create: async value => { params = value; return { id: 'cs_fixture', url: 'https://checkout.example/session' }; } } } };
 	const url = await Billing.checkout(account._id, Fixture.owner, { plan: 'team', seats: 7 }, { stripe, successUrl: 'https://app.typerelay.com/billing/success?session_id={CHECKOUT_SESSION_ID}', cancelUrl: 'https://app.typerelay.com/#settings-subscription' });
 	assert.equal(url, 'https://checkout.example/session');
 	assert.deepEqual(params.line_items, [{ price: 'price_team', quantity: 7 }]);
 	assert.equal(Object.hasOwn(params, 'payment_method_types'), false);
+	assert.equal(params.currency, 'usd');
+	assert.deepEqual(params.adaptive_pricing, { enabled: false });
 	assert.deepEqual(params.automatic_tax, { enabled: true });
 	assert.deepEqual(params.tax_id_collection, { enabled: true });
 	assert.deepEqual(params.customer_update, { address: 'auto', name: 'auto' });
@@ -258,7 +265,7 @@ test('Team to Pro downgrade uses a renewal subscription schedule', async () => {
 	await Member.create({ account: account._id, user: owner._id, role: 'owner' });
 	let phases;
 	const subscription = { id: 'sub_team', customer: 'cus_team', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ id: 'si_team', price: { id: 'price_team' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
-	const stripe = { subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => ({ id: 'sched', current_phase: { start: 100 } }), update: async (id, input) => { assert.equal(id, 'sched'); phases = input.phases; return { id }; } } };
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => ({ id: 'sched', current_phase: { start: 100 } }), update: async (id, input) => { assert.equal(id, 'sched'); phases = input.phases; return { id }; } } };
 	const result = await Billing.change(account._id, { plan: 'pro', seats: 1 }, { stripe, returnUrl: 'https://app.typerelay.com/#settings-subscription' });
 	assert.equal(result.scheduled_change.plan, 'pro');
 	assert.equal(result.scheduled_change.seat_quantity, 1);
@@ -433,7 +440,7 @@ test('general Stripe Portal manages invoices, payments and cancellation without 
 
 test('Stripe confirmation configurations restrict the target price and Pro seat range', async () => {
 	let created;
-	const price = { id: 'price_pro', product: 'prod_pro', active: true, currency: 'usd', unit_amount: 400, billing_scheme: 'per_unit', recurring: { interval: 'month', interval_count: 1, usage_type: 'licensed' }, metadata: { catalog: Billing.catalogName, catalog_version: Billing.catalogVersion, plan_key: 'pro' } };
+	const price = { id: 'price_pro', product: 'prod_pro', active: true, currency: 'usd', unit_amount: 400, billing_scheme: 'per_unit', tax_behavior: 'exclusive', recurring: { interval: 'month', interval_count: 1, usage_type: 'licensed' }, metadata: { catalog: Billing.catalogName, catalog_version: Billing.catalogVersion, plan_key: 'pro' } };
 	const stripe = { prices: { retrieve: async () => price }, billingPortal: { configurations: { list: async () => ({ data: [] }), create: async params => { created = params; return { id: 'portal_offer' }; } } } };
 	assert.equal(await Billing.changePortalConfiguration(stripe, 'pro', 3), 'portal_offer');
 	assert.deepEqual(created.features.subscription_update.products, [{ product: 'prod_pro', prices: ['price_pro'], adjustable_quantity: { enabled: true, minimum: 1, maximum: 5 } }]);
@@ -450,7 +457,7 @@ test('scheduled seat reductions reserve capacity during Stripe calls and can be 
 	const ctx = await Fixture.context(account, owner);
 	const subscription = { id: 'sub_seats', customer: 'cus_seats', status: 'active', metadata: Billing.metadata(account, 'pro'), items: { data: [{ id: 'si_seats', price: { id: 'price_pro' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
 	let released = false;
-	const stripe = { subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => ({ id: 'sched_seats', current_phase: { start: 100 } }), retrieve: async () => ({ id: 'sched_seats', customer: 'cus_seats', status: 'active' }), release: async () => { released = true; }, update: async (id, input) => { await assert.rejects(Team.invite(ctx, `${randomUUID()}@example.test`), error => error.code === 'plan_limit'); assert.equal(input.phases[1].items[0].quantity, 1); } } };
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => ({ id: 'sched_seats', current_phase: { start: 100 } }), retrieve: async () => ({ id: 'sched_seats', customer: 'cus_seats', status: 'active' }), release: async () => { released = true; }, update: async (id, input) => { await assert.rejects(Team.invite(ctx, `${randomUUID()}@example.test`), error => error.code === 'plan_limit'); assert.equal(input.phases[1].items[0].quantity, 1); } } };
 	await Billing.change(account._id, { plan: 'pro', seats: 1 }, { stripe });
 	assert.equal(Billing.seatCapacity(await Billing.account(account._id)), 1);
 	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 4 }, { stripe }), error => error.code === 'billing_change_scheduled');
@@ -463,9 +470,9 @@ test('open Checkout reserves trial seats, is reused, and releases capacity only 
 	const account = await Account.create({ name: 'Checkout reservation', billing: { stripe_customer_id: 'cus_checkout', status: 'trialing', trial_source: 'no_card', trial_ends_at: new Date(Date.now() + 86400000) } });
 	const owner = await User.create({ email: `${randomUUID()}@example.test`, name: 'Checkout owner' });
 	await Member.create({ account: account._id, user: owner._id, role: 'owner' });
-	const checkout = { id: 'cs_reserved', status: 'open', url: 'https://checkout.example/reserved' };
+	const checkout = { id: 'cs_reserved', status: 'open', currency: 'usd', url: 'https://checkout.example/reserved' };
 	let creates = 0;
-	const stripe = { checkout: { sessions: { create: async () => { creates++; return checkout; }, retrieve: async () => checkout, expire: async () => { checkout.status = 'expired'; } } } };
+	const stripe = { prices: Fixture.prices, checkout: { sessions: { create: async () => { creates++; return checkout; }, retrieve: async () => checkout, expire: async () => { checkout.status = 'expired'; } } } };
 	await Billing.checkout(account._id, owner, { plan: 'pro', seats: 1 }, { stripe });
 	assert.equal(await Billing.checkout(account._id, owner, { plan: 'pro', seats: 1 }, { stripe }), checkout.url);
 	assert.equal(creates, 1);
@@ -638,7 +645,7 @@ test('legacy Typerelay price metadata is recognized without accepting other prod
 	assert.equal(Billing.planFromSubscription(subscription), 'team');
 	price.metadata.catalog = 'streamient';
 	assert.throws(() => Billing.planFromSubscription(subscription), error => error.code === 'billing_mismatch');
-	price.metadata = { catalog: Billing.catalogName, catalog_version: Billing.catalogVersion, plan_key: 'pro' }; price.billing_scheme = 'per_unit'; price.unit_amount = 400;
+	price.metadata = { catalog: Billing.catalogName, catalog_version: Billing.catalogVersion, plan_key: 'pro' }; price.billing_scheme = 'per_unit'; price.unit_amount = 400; price.tax_behavior = 'exclusive';
 	assert.equal(Billing.planFromSubscription(subscription), 'pro');
 	price.unit_amount = 1;
 	assert.throws(() => Billing.planFromSubscription(subscription), error => error.code === 'billing_mismatch');
@@ -668,7 +675,7 @@ test('already-applied legacy schedules are released while future changes remain 
 	const subscription = { id: 'sub_orphan', customer: 'cus_orphan', status: 'active', schedule: 'sched_orphan', metadata: Billing.metadata(account, 'pro'), items: { data: [{ id: 'si_orphan', price: { id: 'price_pro' }, quantity: 3, current_period_start: 200, current_period_end: 300 }] } };
 	const schedule = { id: 'sched_orphan', customer: 'cus_orphan', status: 'active', end_behavior: 'release', current_phase: { start_date: 100 }, phases: [{ start_date: 100 }, { start_date: 200, metadata: Billing.metadata(account, 'pro'), items: [{ price: 'price_pro', quantity: 3 }] }] };
 	const released = [];
-	const stripe = { subscriptions: { retrieve: async () => structuredClone(subscription) }, subscriptionSchedules: { retrieve: async () => schedule, release: async id => { released.push(id); subscription.schedule = null; }, create: async () => ({ id: 'sched_next', current_phase: { start_date: 200 } }), update: async () => ({ id: 'sched_next' }) } };
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => structuredClone(subscription) }, subscriptionSchedules: { retrieve: async () => schedule, release: async id => { released.push(id); subscription.schedule = null; }, create: async () => ({ id: 'sched_next', current_phase: { start_date: 200 } }), update: async () => ({ id: 'sched_next' }) } };
 	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe }), error => error.code === 'billing_change_scheduled');
 	assert.deepEqual(released, []);
 	schedule.current_phase.start_date = 200;
@@ -683,7 +690,7 @@ test('moving legacy included seats to fewer per-user seats waits for renewal and
 	const subscription = { id: 'sub_migrate', customer: 'cus_migrate', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ id: 'si_migrate', price, quantity: 1, current_period_start: 100, current_period_end: 200 }] } };
 	let phases;
 	const released = [];
-	const stripe = { subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => { subscription.schedule = 'sched_migrate'; return { id: 'sched_migrate', current_phase: { start_date: 100 } }; }, update: async (id, input) => { phases = input.phases; }, release: async id => { released.push(id); } } };
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => { subscription.schedule = 'sched_migrate'; return { id: 'sched_migrate', current_phase: { start_date: 100 } }; }, update: async (id, input) => { phases = input.phases; }, release: async id => { released.push(id); } } };
 	const result = await Billing.change(account._id, { plan: 'team', seats: 1 }, { stripe });
 	assert.equal(result.scheduled_change.seat_quantity, 1);
 	assert.equal(result.scheduled_change.price_id, 'price_team');
