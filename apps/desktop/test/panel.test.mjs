@@ -461,7 +461,7 @@ test('connected clients disconnect through the URL label row without reloading s
  const f=await Fixture.create();try{
   await f.panel.settings(true);f.panel.settingsPage('sync');
   f.panel.configure({config:{shortcut:'Ctrl+Shift+Semicolon',launch_at_login:false},connected:true,accessibility:false,input_monitoring:false});
-  const document=f.dom.window.document;const button=document.querySelector('#disconnect');assert.equal(button.hidden,false);assert.equal(button.disabled,false);assert.equal(button.parentElement.querySelector('span').textContent,'Sync server');assert.equal(document.querySelector('#connection-status').hidden,true);assert.equal(document.querySelector('#connection-status').textContent,'');
+  const document=f.dom.window.document;const button=document.querySelector('#disconnect');assert.equal(button.hidden,false);assert.equal(button.disabled,false);assert.equal(document.querySelector('#login-actions .connect-heading').textContent,'Connect to...');assert.equal(document.querySelector('#connection-status').hidden,true);assert.equal(document.querySelector('#connection-status').textContent,'');
   assert.equal(document.querySelector('#authenticate').parentElement,document.querySelector('#server').parentElement);f.panel.settings=()=>{throw Error('No settings reload allowed');};f.panel.render=()=>{throw Error('No surrounding render allowed');};const before=f.calls.length;
   await button.onclick();
   assert.ok(f.calls.some(call=>call.name==='disconnect'));

@@ -48,3 +48,5 @@ button.server-advanced { display: block; width: fit-content; margin-block: .5rem
 .server-advanced[aria-expanded="true"]::before { content: '▾ '; }
 
 #connect-form [hidden] { display: none; }
+
+#login-actions .connect-heading { margin: 0; padding-bottom: .75rem; }
