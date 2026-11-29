@@ -78,13 +78,11 @@ test('options page updates account, sync and prefix controls in place', async ()
 	const prefix = document.querySelector('#prefix');
 	assert.equal(document.querySelector('#server-form').hidden, false);
 	assert.equal(document.querySelector('#server').value, 'tr.n.lan');
-	const region = document.querySelector('#server-region');
-	assert.equal(region.value, 'custom');
-	region.value = 'https://app-eu.typerelay.com';
-	region.dispatchEvent(new window.Event('change'));
+	const advanced = document.querySelector('.server-advanced');
+	assert.equal(advanced.getAttribute('aria-expanded'), 'true');
+	document.querySelector('[data-region=eu]').click();
 	assert.equal(document.querySelector('[data-custom-server]').hidden, true);
-	region.value = 'custom';
-	region.dispatchEvent(new window.Event('change'));
+	advanced.click();
 	assert.equal(document.querySelector('#server').value, 'tr.n.lan');
 	document.querySelector('#server').value = 'custom.example.com';
 	assert.equal(document.querySelector('#sync').disabled, true);

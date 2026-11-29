@@ -232,7 +232,7 @@ test('empty desktop offers sync, web app and TUI with the production server defa
 	assert.equal(f.dom.window.document.querySelector('#empty-state').hidden,false);
 	assert.match(f.dom.window.document.querySelector('#empty-state').textContent,/no snippets yet/);
 	assert.equal(f.dom.window.document.querySelector('#hint').hidden,true);
-	assert.equal(f.dom.window.document.querySelector('#server-region').value,'https://app.typerelay.com');
+	assert.equal(f.dom.window.document.querySelector('[data-region][aria-pressed=true]').dataset.region,'us');
 	f.dom.window.document.querySelector('#empty-web').click();await new Promise(resolve=>setTimeout(resolve,0));f.dom.window.document.querySelector('#empty-tui').click();await new Promise(resolve=>setTimeout(resolve,0));
 	assert.ok(f.calls.some(call=>call.name==='open_web_app'));
 	assert.ok(f.calls.some(call=>call.name==='open_tui'));
@@ -461,12 +461,12 @@ test('connected clients disconnect through the URL label row without reloading s
  const f=await Fixture.create();try{
   await f.panel.settings(true);f.panel.settingsPage('sync');
   f.panel.configure({config:{shortcut:'Ctrl+Shift+Semicolon',launch_at_login:false},connected:true,accessibility:false,input_monitoring:false});
-  const document=f.dom.window.document;const button=document.querySelector('#disconnect');assert.equal(button.hidden,false);assert.equal(button.disabled,false);assert.equal(button.parentElement.querySelector('label').htmlFor,'server-region');assert.equal(document.querySelector('#connection-status').hidden,true);assert.equal(document.querySelector('#connection-status').textContent,'');
+  const document=f.dom.window.document;const button=document.querySelector('#disconnect');assert.equal(button.hidden,false);assert.equal(button.disabled,false);assert.equal(button.parentElement.querySelector('span').textContent,'Sync server');assert.equal(document.querySelector('#connection-status').hidden,true);assert.equal(document.querySelector('#connection-status').textContent,'');
   assert.equal(document.querySelector('#authenticate').parentElement,document.querySelector('#server').parentElement);f.panel.settings=()=>{throw Error('No settings reload allowed');};f.panel.render=()=>{throw Error('No surrounding render allowed');};const before=f.calls.length;
   await button.onclick();
   assert.ok(f.calls.some(call=>call.name==='disconnect'));
   assert.equal((f.panel.lastStatus||''),'Disconnected');
-  assert.ok(!f.calls.slice(before).some(call=>['dismiss','initialize','set_settings_view'].includes(call.name)));assert.equal(document.querySelector('#settings-sync').hidden,false);assert.equal(document.querySelector('#sync').disabled,true);assert.equal(document.querySelector('#server-region').disabled,false);assert.equal(button.hidden,true);
+  assert.ok(!f.calls.slice(before).some(call=>['dismiss','initialize','set_settings_view'].includes(call.name)));assert.equal(document.querySelector('#settings-sync').hidden,false);assert.equal(document.querySelector('#sync').disabled,true);assert.equal(document.querySelector('[data-region=us]').disabled,false);assert.equal(button.hidden,true);
   f.panel.connection('authenticating');assert.equal(button.hidden,true);f.panel.connection('connected','Connected');assert.equal(button.hidden,false);assert.equal(document.querySelector('#connection-status').hidden,true);
  }finally{f.dom.window.close();}
 });
@@ -561,16 +561,14 @@ test('regional sign-in uses the chosen origin and restores saved custom origins'
  const f = await Fixture.create();
  try {
   const document = f.dom.window.document;
-  const region = document.querySelector('#server-region');
+  const region = document.querySelector('[data-region=eu]');
   const custom = document.querySelector('#server');
-  const change = () => region.dispatchEvent(new f.dom.window.Event('change'));
   f.panel.serverRegion.set('https://custom.example');
-  assert.equal(region.value, 'custom');
+  assert.equal(document.querySelector('.server-advanced').getAttribute('aria-expanded'), 'true');
   assert.equal(custom.value, 'https://custom.example');
   custom.value = 'invalid';
   assert.equal(custom.checkValidity(), false);
-  region.value = 'https://app-eu.typerelay.com';
-  change();
+  region.click();
   assert.equal(custom.hidden, true);
   assert.equal(custom.disabled, true);
   document.querySelector('#connect-form').requestSubmit();
@@ -578,8 +576,7 @@ test('regional sign-in uses the chosen origin and restores saved custom origins'
   assert.equal(f.calls.find(call => call.name === 'connect').args.url, 'https://app-eu.typerelay.com');
   assert.equal(region.disabled, true);
   f.panel.connection('disconnected');
-  region.value = 'custom';
-  change();
+  document.querySelector('.server-advanced').click();
   assert.equal(custom.hidden, false);
   assert.equal(custom.disabled, false);
   assert.equal(custom.value, 'invalid');

@@ -23,8 +23,8 @@ html(lang="en")
 					button#disconnect.button-sm(type="button" hidden) Sign out
 				p#auth-error.error(role="alert" hidden)
 				form#server-form(hidden)
-					label(for="server-region") Server
-					+server-region("")
+					span Server
+					+server-region()
 					div.server-group(data-custom-server hidden)
 						span https://
 						input#server(type="text" aria-label="Custom server hostname" autocapitalize="none" spellcheck="false")

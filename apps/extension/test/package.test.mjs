@@ -29,7 +29,8 @@ test('store package excludes stale files and always uses the production origin',
 	assert.deepEqual(manifest.optional_host_permissions, ['https://*/*']);
 	assert.match(strFromU8(files['worker.js']), /https:\/\/app.typerelay.com/);
 	assert.doesNotMatch(strFromU8(files['worker.js']), /dev.example.test/);
-	assert.match(strFromU8(files['options.html']), /https:\/\/app-eu\.typerelay\.com/);
+	assert.match(strFromU8(files['options.html']), /data-region="eu"/);
+	assert.match(strFromU8(files['server-region.js']), /https:\/\/app-eu\.typerelay\.com/);
 	assert.equal(WebAssembly.validate(files['template.wasm']), true);
 	execFileSync(process.execPath, ['build.mjs'], { cwd, stdio: 'pipe' });
 	const unpacked = JSON.parse(readFileSync(new URL('../dist/manifest.json', import.meta.url)));

@@ -13,6 +13,8 @@ description: "Create a TypeRelay account, sign in with passwords, Magic Links or
 | EU | `app-eu.typerelay.com` |
 | Custom | The server URL supplied by your administrator |
 
+In desktop **Settings → Sync** and the browser extension’s **Options → Account**, select **United States** or **Europe**. Open **Advanced** for a custom server. On desktop, enter the full server URL. In the extension, enter the hostname and approve access when prompted.
+
 On the hosted sign-in page, use the button at the bottom to switch to the other region before starting sign-in. Use the same server on the web, desktop, mobile, and browser extension. If you received an invitation or Magic Link, open the link in the message to reach the server that issued it.
 
 ## Create an account

@@ -111,9 +111,9 @@ html(lang="en")
 				section#settings-sync.settings-page(hidden)
 					form#connect-form.settings-list.setting-section
 						.row
-							label(for="server-region") Sync server
+							span Sync server
 							button#disconnect.link-button(type="button" hidden) Disconnect
-						+server-region("form-control-sm")
+						+server-region()
 						.input-group
 							input#server.form-control-sm(type="url" data-custom-server hidden aria-label="Custom server URL" autocomplete="url" spellcheck="false")
 							button#authenticate.primary.btn-sm(type="submit") Authenticate

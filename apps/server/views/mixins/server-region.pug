@@ -1,5 +1,5 @@
-mixin server-region(classes)
-	select#server-region(class=classes)
-		option(value="https://app.typerelay.com") United States
-		option(value="https://app-eu.typerelay.com") Europe
-		option(value="custom") Custom server
+mixin server-region()
+	.server-regions(role="group" aria-label="Hosting region")
+		each label, key in { us: 'United States', eu: 'Europe' }
+			button(type="button" data-region=key aria-pressed=key === 'us' ? 'true' : 'false')= label
+	button.server-advanced(type="button" aria-controls="server" aria-expanded="false") Advanced
