@@ -7,6 +7,13 @@ description: "Set up TypeRelay MCP with OAuth or personal access tokens, discove
 
 Configure the exact Streamable HTTP resource URL and use OAuth sign-in or a personal access token. Hosted MCP access requires an active Pro trial, Pro or Team account. Self-hosted installations are unrestricted.
 
+Use the endpoint for the region where your TypeRelay account is hosted.
+
+| Region | MCP endpoint | Authorization server |
+| --- | --- | --- |
+| US | `https://mcp.typerelay.com/mcp` | `https://app.typerelay.com` |
+| EU | `https://mcp-eu.typerelay.com/mcp` | `https://app-eu.typerelay.com` |
+
 For development, the MCP endpoint and protected-resource metadata are:
 
 ```text

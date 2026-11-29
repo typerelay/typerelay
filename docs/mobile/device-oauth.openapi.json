@@ -7,7 +7,12 @@
   },
   "servers": [
     {
-      "url": "https://app.typerelay.com"
+      "url": "https://app.typerelay.com",
+      "description": "US"
+    },
+    {
+      "url": "https://app-eu.typerelay.com",
+      "description": "EU"
     }
   ],
   "paths": {

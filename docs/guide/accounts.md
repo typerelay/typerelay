@@ -5,6 +5,16 @@ description: "Create a TypeRelay account, sign in with passwords, Magic Links or
 
 # Accounts and sign-in
 
+## Choose your server
+
+| Login choice | Application hostname |
+| --- | --- |
+| US | `app.typerelay.com` |
+| EU | `app-eu.typerelay.com` |
+| Custom | The server URL supplied by your administrator |
+
+Use the same server on the web, desktop, mobile, and browser extension. If you received an invitation or Magic Link, open the link in the message to reach the server that issued it.
+
 ## Create an account
 
 When public sign-up is enabled, choose **Create one** and enter your name and email address. TypeRelay creates your personal account, makes you its owner, and signs you in right away.
@@ -49,7 +59,7 @@ Under **Settings → Security**:
 - **Disable 2FA** requires a current code.
 - **Add passkey** registers a named discoverable credential. Removing a passkey affects only that credential.
 
-Passkeys are bound to the hostname configured as the main TypeRelay application. Hosted branded domains therefore use password, Magic Link and authenticator-code sign-in; register and use passkeys at `app.typerelay.com`.
+Passkeys are bound to the hostname configured as the main TypeRelay application. Hosted branded domains therefore use password, Magic Link and authenticator-code sign-in; register and use passkeys on your regional application hostname.
 
 ## Multiple accounts
 

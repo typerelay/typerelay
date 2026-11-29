@@ -28,3 +28,9 @@ Desktop input changes require real target-application checks because successful 
 `release.sh` uses the shared `Nitai Release` GitHub App launcher from `~/repos/helpmonks-install-script/scripts/github-app-release/release.mjs`. Keep that checkout current. Its key is `~/.config/github-apps/nitai-release/private-key.pem` with owner-only permissions. Check installation access without publishing using `node ~/repos/helpmonks-install-script/scripts/github-app-release/release.mjs --check`. `--dry-run` and `--help` do not require the key. See the [shared authentication and ruleset guide](https://github.com/Helpmonks/helpmonks-install-script/blob/master/scripts/github-app-release/README.md) for other projects and private-repository plan requirements.
 
 The GitHub settings use `develop` as the default branch and separate `main` rulesets: history protection has no bypass; update restriction permits only the release App. The key can authorize writes across its installed repositories, so keep it separate from ordinary development access. These rules do not prevent an administrator from changing repository settings.
+
+## EU hosting
+
+The production configuration lives in the helpmonks-install-script repository. Use `docker/compose.swarm.typerelay.eu.yml` for the EU stack and `caddy-eu/Caddyfile` for ingress. Verify the app, scheduler, and MCP service use the EU database and regional credentials before enabling traffic.
+
+Point `app-eu.typerelay.com` and `mcp-eu.typerelay.com` at EU ingress. Verify TLS for both names. Check that `https://mcp-eu.typerelay.com/.well-known/oauth-protected-resource/mcp` advertises `https://app-eu.typerelay.com` as the authorization server. Open an EU Magic Link and authorize a device on that host. The corresponding US hosts are `app.typerelay.com` and `mcp.typerelay.com`.

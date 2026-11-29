@@ -46,7 +46,7 @@ Domain changes run one at a time per account. A conflicting request returns 409;
 
 Older Cloudflare records without account and claim metadata require operator reconciliation before domain changes or cleanup. TypeRelay preserves their existing routing and reservation and does not automatically adopt or delete them. A disabled domain stays disabled until its pending cleanup is resolved, even if the Team entitlement returns.
 
-Passkeys remain bound to `app.typerelay.com`; branded domains support password, magic-link, and authenticator-code sign-in.
+Passkeys are bound to the regional application hostname (`app.typerelay.com` for US or `app-eu.typerelay.com` for EU); branded domains support password, magic-link, and authenticator-code sign-in.
 
 ## Single sign-on
 
