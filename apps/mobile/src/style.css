@@ -244,3 +244,14 @@ h1, h2, h3, p { margin: 0; }
 @media (max-width: 30rem) {
 	.mobile-field-grid { grid-template-columns: 1fr; gap: 0; }
 }
+
+.mobile-regions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; border: 0; padding: 0; margin: 0; }
+.mobile-regions legend { font-size: .9rem; font-weight: 650; }
+.region-choice { position: relative; cursor: pointer; }
+.region-choice input { position: absolute; opacity: 0; }
+.region-choice span { display: block; padding: .75rem; text-align: center; border: .1rem solid var(--line); border-radius: .72rem; }
+.region-choice input:checked + span { border-color: var(--accent); background: var(--surface-strong); font-weight: 750; }
+.region-choice input:focus-visible + span { outline: .15rem solid var(--accent); outline-offset: .12rem; }
+#advanced-server { margin-block: .85rem; }
+#advanced-server summary { cursor: pointer; }
+#advanced-server .mobile-field { margin-top: .65rem; }

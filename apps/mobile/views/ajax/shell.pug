@@ -1,4 +1,3 @@
-include ../../../server/views/mixins/server-region.pug
 main.mobile-app#workspace
 	section.auth-screen#login
 		.auth-brand
@@ -8,12 +7,17 @@ main.mobile-app#workspace
 			p Search, edit, and sync your TypeRelay libraries. Then use the TypeRelay keyboard in any app.
 		.auth-card
 			form#login-form
-				label.mobile-field(for="server-region")
-					span Server
-					+server-region("")
-				label.mobile-field(for="server" data-custom-server hidden)
-					span Custom server URL
-					input#server(type="url" autocomplete="url" autocapitalize="none" spellcheck="false")
+				fieldset.mobile-regions
+					legend Choose your TypeRelay server
+					each label, key in { us: 'United States', eu: 'Europe' }
+						label.region-choice
+							input(type="radio" name="region" value=key checked=key === 'us')
+							span= label
+				details#advanced-server
+					summary Advanced
+					label.mobile-field(for="server")
+						span Custom server URL
+						input#server(type="url" autocomplete="url" autocapitalize="none" spellcheck="false" disabled)
 				button.primary-button.wide(type="submit")
 					span Sign in
 			button.secondary-button.wide#create-account(type="button")
