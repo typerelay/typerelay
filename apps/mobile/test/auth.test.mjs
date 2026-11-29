@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
 import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { hostedServers } from '../../server/public/server-region.js';
 
 const source = stripTypeScriptTypes(readFileSync(new URL('../src/auth.ts', import.meta.url), 'utf8').replace(/^import .*$/gm, '').replace('export class Auth', 'globalThis.Auth = class Auth').replaceAll('import.meta.env.BASE_URL', "'/'"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -255,4 +257,44 @@ test('expiry releases a stalled Android launch and removes its dismissal listene
  await attempt;
  assert.equal(f.Auth.androidAttempt, null);
  assert.equal(removed, true);
+});
+
+
+test('Android 13 cancel button unlocks regional actions and allows EU sign-in', { timeout: 3000 }, async t => {
+ const require = createRequire(new URL('../../server/package.json', import.meta.url));
+ const shell = require('pug').renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const dom = new (require('jsdom').JSDOM)(shell, { runScripts: 'outside-only' });
+ const f = fixture();
+ t.after(() => { f.Auth.androidAttempt?.finish(); dom.window.close(); });
+ Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
+ f.Native.plugin.androidVersion = async () => ({ sdk: 33 });
+ const first = Promise.withResolvers(), second = Promise.withResolvers();
+ const launches = [first, second];
+ f.Browser.open = async ({ url }) => launches.shift().resolve(new URL(url));
+ const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const section = (from, to) => main.slice(main.indexOf(from), main.indexOf(to));
+ const busy = section(' static async busy(', ' static async refreshEmailConfirmation(');
+ const login = section("  const form = MobileApp.$('login-form')", "  MobileApp.$('settings-sync').onclick");
+ const cancelHandler = section("  const cancelSignIn =", "  Auth.onError = MobileApp.error");
+ Object.assign(dom.window, { Auth: f.Auth, hostedServers, Preview: f.Preview });
+ dom.window.eval(stripTypeScriptTypes('class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); }' + busy + '}' + login + cancelHandler));
+ const page = dom.window.document;
+ const signIn = page.querySelector('#login-form [type=submit]');
+ const actions = [signIn, page.querySelector('#signup-us'), page.querySelector('#signup-eu')];
+ const cancel = page.querySelector('#cancel-sign-in');
+ assert.equal(cancel.hidden, true);
+ signIn.click();
+ assert.equal((await first.promise).origin, hostedServers.us);
+ assert.equal(cancel.hidden, false);
+ assert.ok(actions.every(button => button.disabled));
+ cancel.click();
+ await tick();
+ assert.equal(f.storage.has('pending'), false);
+ assert.equal(cancel.hidden, true);
+ assert.ok(actions.every(button => !button.disabled));
+ page.querySelector('input[value=eu]').click();
+ signIn.click();
+ assert.equal((await second.promise).origin, hostedServers.eu);
+ cancel.click();
+ await tick();
 });
