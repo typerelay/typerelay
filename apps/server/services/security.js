@@ -187,8 +187,8 @@ export class Security {
 		return Security.establish(req, key.user, true);
 	}
 	static async login(req, res, { accountId, returnTo, showRegions = false } = {}) {
-		if (returnTo) req.session.return_to = returnTo;
 		if (req.boundAccount && accountId) Support.assert(req.boundAccount === String(accountId), 'Account access denied', 403);
+		if (returnTo) req.session.return_to = returnTo;
 		const trusted = req.boundAccount || accountId;
 		const continuation = req.session.return_to;
 		let ssoLogin;

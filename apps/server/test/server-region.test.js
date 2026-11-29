@@ -81,6 +81,9 @@ test('SSO discovery uses a bound account and preserves trusted OAuth return path
 	const generic = await Security.login(req, res);
 	assert.doesNotMatch(generic.html, /sso-login-link|sso-start-form/);
 	assert.equal(lookup.mock.callCount(), 0);
+	const session = { return_to: '/oauth/authorize?state=earlier' };
+	await assert.rejects(Security.login({ ...req, session, boundAccount: id }, res, { accountId: 'abcdef0123456789abcdef01', returnTo: '/integrations/authorize?state=other' }), error => error.status === 403);
+	assert.equal(session.return_to, '/oauth/authorize?state=earlier');
 	const returnTo = '/oauth/authorize?state=retain&code_challenge=challenge';
 	const optional = await Security.login({ ...req, boundAccount: id }, res, { returnTo });
 	assert.match(optional.html, /auth-methods[\s\S]*id="magic-link-btn"[\s\S]*id="sso-login-link"/);
