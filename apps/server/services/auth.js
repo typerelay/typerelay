@@ -18,7 +18,7 @@ export class Auth {
 	static origin = process.env.APP_URL || 'http://localhost:3040';
 	static regionLinks(req, path) {
 		const canonical = new URL(Auth.origin);
-		if (req.boundAccount || req.session.return_to || canonical.hostname !== req.hostname) return null;
+		if (req.boundAccount || (path !== '/login' && req.session.return_to) || canonical.hostname !== req.hostname) return null;
 		const hosted = Object.values(hostedServers).includes(canonical.origin);
 		const login = path === '/login';
 		if (!hosted && !(login && process.env.NODE_ENV === 'development' && Billing.hosted())) return null;

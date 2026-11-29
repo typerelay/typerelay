@@ -186,7 +186,7 @@ export class Server {
 		app.get(['/', '/news'], async (req, res) => {
 			if (req.path === '/news' && !req.session.user) { req.session.return_to = req.originalUrl; return Security.login(req, res); }
 			if (req.path === '/news' && !ProductUpdates.eligible(req)) return res.redirect('/');
-			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return Security.login(req, res, { showRegions: true }); }
+			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return Security.login(req, res, { showRegions: !req.query.invite }); }
 			const memberships = await Member.find({ user: req.session.user }).lean();
 			const records = await Account.find({ _id: { $in: memberships.map(member => member.account) } }).lean();
 			const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at ? Billing.memberAllowed(account, memberships.find(member => String(member.account) === String(account._id))) : false));

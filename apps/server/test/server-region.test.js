@@ -25,7 +25,7 @@ test('both hosted regions identify their own sign-in, passkey, and browser OAuth
 		assert.deepEqual(links.map(link => [link.name, link.href]), [[origin === hostedServers.us ? 'Sign in to Europe' : 'Sign in to the US', destination + '/login']]);
 		assert.doesNotMatch(page, origin === hostedServers.us ? /Sign in to the US/ : /Sign in to Europe/);
 		assert.doesNotMatch(page, /SSO sign-in link or account ID|sso-start-form/);
-		assert.equal(Auth.regionLinks({ ...req, session: { return_to: '/oauth/authorize?state=pending' } }, '/login'), null);
+		assert.deepEqual(Auth.regionLinks({ ...req, session: { return_to: '/oauth/authorize?state=pending' } }, '/login'), links);
 		assert.equal(Auth.regionLinks({ ...req, boundAccount: 'custom' }, '/login'), null);
 		assert.equal(Auth.redirect(origin + '/oauth/browser-callback', 'typerelay-browser'), origin + '/oauth/browser-callback');
 		assert.throws(() => Auth.redirect(destination + '/oauth/browser-callback', 'typerelay-browser'), /Invalid browser callback URL/);
