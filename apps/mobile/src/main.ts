@@ -327,7 +327,10 @@ export class MobileApp {
   advanced.ontoggle = () => { custom.disabled = !advanced.open; custom.required = advanced.open; };
   for (const radio of form.querySelectorAll<HTMLInputElement>('[name="region"]')) radio.onclick = () => { advanced.open = false; };
   form.onsubmit = event => { event.preventDefault(); void MobileApp.busy(form.querySelector<HTMLButtonElement>('[type=submit]')!, () => Auth.begin(selectedServer())); };
-  MobileApp.$('create-account').onclick = () => { if (form.reportValidity()) void MobileApp.busy(MobileApp.$('create-account') as HTMLButtonElement, () => Auth.begin(selectedServer(), true)); };
+  for (const region of ['us', 'eu'] as const) {
+   const button = MobileApp.$('signup-' + region) as HTMLButtonElement;
+   button.onclick = () => { void MobileApp.busy(button, () => Auth.begin(Preview.enabled ? Preview.origin : hostedServers[region], true)); };
+  }
   MobileApp.$('settings-sync').onclick = () => { void MobileApp.busy(MobileApp.$('settings-sync') as HTMLButtonElement, MobileApp.sync); };
   MobileApp.$('profile').onclick = MobileApp.showSettings;
   MobileApp.$('settings-back').onclick = () => MobileApp.switchScreen('snippets');

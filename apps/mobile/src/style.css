@@ -255,3 +255,5 @@ h1, h2, h3, p { margin: 0; }
 #advanced-server { margin-block: .85rem; }
 #advanced-server summary { cursor: pointer; }
 #advanced-server .mobile-field { margin-top: .65rem; }
+
+.mobile-regions.signup-regions { padding-top: 8rem; }
