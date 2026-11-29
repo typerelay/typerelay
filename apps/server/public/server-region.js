@@ -20,6 +20,7 @@ export class ServerRegion {
 		const custom = this.control.value === 'custom';
 		this.custom.hidden = !custom;
 		this.input.required = custom;
+		this.input.disabled = !custom || this.control.disabled;
 	}
-	set disabled(disabled) { this.control.disabled = this.input.disabled = disabled; }
+	set disabled(disabled) { this.control.disabled = disabled; this.update(); }
 }

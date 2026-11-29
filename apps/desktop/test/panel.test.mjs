@@ -466,7 +466,7 @@ test('connected clients disconnect through the URL label row without reloading s
   await button.onclick();
   assert.ok(f.calls.some(call=>call.name==='disconnect'));
   assert.equal((f.panel.lastStatus||''),'Disconnected');
-  assert.ok(!f.calls.slice(before).some(call=>['dismiss','initialize','set_settings_view'].includes(call.name)));assert.equal(document.querySelector('#settings-sync').hidden,false);assert.equal(document.querySelector('#sync').disabled,true);assert.equal(document.querySelector('#server').disabled,false);assert.equal(button.hidden,true);
+  assert.ok(!f.calls.slice(before).some(call=>['dismiss','initialize','set_settings_view'].includes(call.name)));assert.equal(document.querySelector('#settings-sync').hidden,false);assert.equal(document.querySelector('#sync').disabled,true);assert.equal(document.querySelector('#server-region').disabled,false);assert.equal(button.hidden,true);
   f.panel.connection('authenticating');assert.equal(button.hidden,true);f.panel.connection('connected','Connected');assert.equal(button.hidden,false);assert.equal(document.querySelector('#connection-status').hidden,true);
  }finally{f.dom.window.close();}
 });
@@ -567,16 +567,21 @@ test('regional sign-in uses the chosen origin and restores saved custom origins'
   f.panel.serverRegion.set('https://custom.example');
   assert.equal(region.value, 'custom');
   assert.equal(custom.value, 'https://custom.example');
+  custom.value = 'invalid';
+  assert.equal(custom.checkValidity(), false);
   region.value = 'https://app-eu.typerelay.com';
   change();
   assert.equal(custom.hidden, true);
-  await f.panel.authenticate();
+  assert.equal(custom.disabled, true);
+  document.querySelector('#connect-form').requestSubmit();
+  await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(f.calls.find(call => call.name === 'connect').args.url, 'https://app-eu.typerelay.com');
   assert.equal(region.disabled, true);
   f.panel.connection('disconnected');
   region.value = 'custom';
   change();
   assert.equal(custom.hidden, false);
-  assert.equal(custom.value, 'https://custom.example');
+  assert.equal(custom.disabled, false);
+  assert.equal(custom.value, 'invalid');
  } finally { f.dom.window.close(); }
 });
