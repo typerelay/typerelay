@@ -9,7 +9,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture() {
  const storage = new Map([['pending', { server: 'https://old.test', state: 'expected', verifier: 'verifier', created: Date.now() }]]);
  const requests = []; const actions = []; const events = []; const revocations = []; const opened = [];
- const context = { Preview: { enabled: false }, SecureStorage: { get: async key => storage.get(key) ?? null, set: async (key, value) => storage.set(key, value), remove: async key => storage.delete(key) }, Native: { call: async action => { events.push(action); actions.push(action); }, plugin: { authenticate: async options => { opened.push(options); return {}; }, cancelAuthentication: async () => { events.push('cancel'); } } }, Capacitor: { getPlatform: () => 'android' }, Browser: { addListener: async (_, handler) => { context.dismiss = handler; return { remove: async () => {} }; }, open: async options => { opened.push(options); context.dismiss(); }, close: async () => { events.push('close'); } }, CapacitorHttp: { post: () => new Promise(resolve => requests.push(resolve)), delete: async request => { revocations.push(request); return { status: 200 }; } }, URL, Date, console, setTimeout, clearTimeout };
+ const context = { Preview: { enabled: false }, SecureStorage: { get: async key => storage.get(key) ?? null, set: async (key, value) => storage.set(key, value), remove: async key => storage.delete(key) }, Native: { call: async action => { events.push(action); actions.push(action); }, plugin: { androidVersion: async () => ({ sdk: 34 }), authenticate: async options => { opened.push(options); return {}; }, cancelAuthentication: async () => { events.push('cancel'); } } }, Capacitor: { getPlatform: () => 'android' }, Browser: { addListener: async (_, handler) => { context.dismiss = handler; return { remove: async () => {} }; }, open: async options => { opened.push(options); context.dismiss(); }, close: async () => { events.push('close'); } }, CapacitorHttp: { post: () => new Promise(resolve => requests.push(resolve)), delete: async request => { revocations.push(request); return { status: 200 }; } }, URL, Date, console, setTimeout, clearTimeout };
  vm.createContext(context); vm.runInContext(source, context);
  return Object.assign(context, { storage, requests, actions, events, revocations, opened });
 }
@@ -208,4 +208,33 @@ for (const dismissed of [false, true]) test('Android waits for token exchange wi
  f.requests[0]({ status: 200, data: tokens });
  await attempt;
  assert.equal(f.Auth.server, 'https://eu.test');
+});
+
+
+test('Android 13 minimizing the tab keeps the sign-in action pending until its callback', async () => {
+ const f = fixture();
+ f.Native.plugin.androidVersion = async () => ({ sdk: 33 });
+ f.Browser.open = async options => { f.opened.push(options); };
+ let finished = false;
+ const attempt = f.Auth.openAndroid('https://eu.test', 'expected').then(() => { finished = true; });
+ await tick();
+ assert.equal(f.opened.length, 1);
+ f.dismiss?.();
+ await tick();
+ assert.equal(finished, false);
+ f.Auth.androidAttempt.finish();
+ await attempt;
+});
+
+test('expiry releases a stalled Android launch and removes its dismissal listener', async () => {
+ const f = fixture(); let expire; let removed = false;
+ f.setTimeout = (callback, delay) => { assert.equal(delay, 900000); expire = callback; };
+ f.Browser.addListener = async () => ({ remove: async () => { removed = true; } });
+ f.Browser.open = () => new Promise(() => {});
+ const attempt = f.Auth.openAndroid('https://eu.test', 'expected');
+ await tick();
+ expire();
+ await attempt;
+ assert.equal(f.Auth.androidAttempt, null);
+ assert.equal(removed, true);
 });

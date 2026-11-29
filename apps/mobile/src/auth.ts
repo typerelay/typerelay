@@ -48,18 +48,19 @@ export class Auth {
  static async openAndroid(url: string, state: string) {
   let finish!: () => void;
   const done = new Promise<void>(resolve => { finish = resolve; });
-  const listener = await Browser.addListener('browserFinished', finish);
+  const { sdk } = await Native.plugin.androidVersion();
+  // Earlier Android versions also report browserFinished when the tab is minimized.
+  const listener = sdk >= 34 ? await Browser.addListener('browserFinished', finish) : null;
   Auth.androidAttempt = { state, finish };
   const timeout = setTimeout(finish, 900000);
   try {
-   await Browser.open({ url });
-   await done;
+   await Promise.race([Browser.open({ url }).then(() => done), done]);
    // Closing the browser during callback processing can also fire browserFinished.
    await Auth.completing?.catch(() => undefined);
   } finally {
    clearTimeout(timeout);
    Auth.androidAttempt = null;
-   await listener.remove();
+   await listener?.remove();
   }
  }
  static async complete(value: string) {
