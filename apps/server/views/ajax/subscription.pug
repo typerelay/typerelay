@@ -3,6 +3,7 @@
 	if !billingEnabled
 		.alert.alert-secondary Billing is managed only by the hosted TypeRelay service.
 	else
+		- const teamFeatures = whiteLabelEnabled ? 'Everything in Pro, white-label branding, and custom domains.' : 'Everything in Pro.'
 		if account.billing && account.billing.checkout && account.billing.checkout.plan
 			.alert.alert-info
 				span= `Checkout is open for ${account.billing.checkout.seat_quantity} ${plans[account.billing.checkout.plan].name} seats. Finish checkout or cancel it to choose a different quantity.`
@@ -62,7 +63,7 @@
 				- const target = plan === 'team' ? 'pro' : 'team'
 				form#change-plan-form.card.p-3.mb-5(data-billing-change data-plan=target)
 					h3.h6.fw-bold= `Change to ${plans[target].name}`
-					p.text-muted= target === 'pro' ? 'Up to five people. Remove extra members and invitations before scheduling a change at renewal.' : 'All Pro features, white-labeling, and custom domains.'
+					p.text-muted= target === 'pro' ? 'Up to five people. Remove extra members and invitations before scheduling a change at renewal.' : teamFeatures
 					label.form-label(for="change-plan-seats") Purchased seats
 					input#change-plan-seats.form-control.form-control-sm.mb-3(type="number" name="seats" min="1" max=plans[target].limits.people || 10000 value=Math.min(Math.max(1, usage.people + usage.invitations), plans[target].limits.people || 10000) required)
 					.d-flex.justify-content-between
@@ -91,5 +92,5 @@
 			.col-lg-4
 				.card.p-3.h-100
 					h3.h6.fw-bold= `Team — ${prices.team}/user/month`
-					p.small.mb-0 No plan user cap. Everything in Pro, white-labeling and custom domains. Billed per user from the first seat.
+					p.small.mb-0 No plan user cap. #{teamFeatures} Billed per user from the first seat.
 		p.small.text-muted Prices in #{currency}, billed monthly per user, excluding applicable taxes. Seat reductions and changes to Pro take effect at renewal.

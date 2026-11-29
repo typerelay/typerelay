@@ -9,7 +9,7 @@ import { hostedServers } from '../public/server-region.js';
 
 class Fixture {
 	static env(t, region) {
-		t.mock.property(process, 'env', { ...process.env, APP_URL: hostedServers[region], BILLING_ENABLED: 'true', STRIPE_SECRET_KEY: 'sk_test_fixture', STRIPE_FREE_PRICE_ID: 'price_free', STRIPE_PRO_PRICE_ID: 'price_pro', STRIPE_TEAM_PRICE_ID: 'price_team' });
+		t.mock.property(process, 'env', { ...process.env, APP_URL: hostedServers[region], BILLING_ENABLED: 'true', WHITE_LABEL_ENABLED: String(region === 'us'), STRIPE_SECRET_KEY: 'sk_test_fixture', STRIPE_FREE_PRICE_ID: 'price_free', STRIPE_PRO_PRICE_ID: 'price_pro', STRIPE_TEAM_PRICE_ID: 'price_team' });
 	}
 	static price(plan, currency) {
 		return { id: 'price_' + plan, active: true, ...StripeProvisioner.priceParams({ id: 'prod_' + plan }, Billing.plans[plan], currency), recurring: { interval: 'month', interval_count: 1, usage_type: 'licensed' } };
@@ -43,6 +43,17 @@ for (const [region, currency, symbol] of [['us', 'usd', '$'], ['eu', 'eur', '€
 	stripe.prices.retrieve = async () => Fixture.price('team', currency === 'usd' ? 'eur' : 'usd');
 	await assert.rejects(Billing.checkout(account._id, null, { plan: 'team', seats: 2 }, { stripe }), error => error.code === 'billing_mismatch');
 	assert.equal(payment.length, 1);
+});
+
+for (const region of ['us', 'eu']) test(region + ' Team offers reflect white-label availability', t => {
+	Fixture.env(t, region);
+	const account = { plan: 'pro', billing: { status: 'active', seat_quantity: 1 } };
+	const usage = { libraries: 0, snippets: 0, machines: 0, people: 1, invitations: 0 };
+	const locals = Billing.locals(account, { role: 'owner' }, usage);
+	const page = pug.renderFile('views/ajax/subscription.pug', locals);
+	assert.equal((page.match(/white-label branding, and custom domains/g) || []).length, region === 'us' ? 2 : 0);
+	assert.match(page, /No plan user cap/);
+	assert.match(page, /Change to Team/);
 });
 
 for (const [region, currency] of [['us', 'usd'], ['eu', 'eur']]) test(region + ' plan changes confirm the regional Price in Stripe Portal', async t => {

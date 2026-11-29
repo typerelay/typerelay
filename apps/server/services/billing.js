@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { mongoose, Account, Device, Library, Member, Snippet, Ticket, User } from '../model/index.js';
 import { Helpmonks } from './helpmonks.js';
 import { Support } from './support.js';
+import { WhiteLabel } from './white_label.js';
 
 export class Billing {
 	static catalogName = 'typerelay_2026';
@@ -512,7 +513,6 @@ export class Billing {
 		}
 		Object.assign(account, { plan: update.plan, billing: { ...account.billing, status, price_id: item.price.id, seat_quantity: Number(item.quantity || 1), included_seats: includedSeats, stripe_subscription_id: subscription.id } });
 		if (Billing.entitlements(account).plan !== 'team') {
-			const { WhiteLabel } = await import('./white_label.js');
 			await WhiteLabel.disable(account, options).catch(error => console.error(`White-label disable after downgrade failed: ${error.message}`));
 		}
 		return account;
@@ -556,7 +556,6 @@ export class Billing {
 			Billing.validateSubscription(account, object);
 			await Billing.updateSubscription(account, { plan: 'free', 'billing.status': 'canceled', 'billing.stripe_subscription_id': null, 'billing.trial_source': null, 'billing.trial_ends_at': null, 'billing.scheduled_change': null, 'billing.status_changed_at': new Date() });
 			account.plan = 'free'; account.billing.status = 'canceled'; account.billing.stripe_subscription_id = null;
-			const { WhiteLabel } = await import('./white_label.js');
 			await WhiteLabel.disable(account, { stripe }).catch(error => console.error(`White-label disable after cancellation failed: ${error.message}`));
 			await Billing.ensureFreeSubscription(account, null, { stripe }).catch(error => console.error(`Free subscription restore failed: ${error.message}`));
 		} else if (['invoice.paid', 'invoice.payment_failed'].includes(event.type)) {
@@ -577,7 +576,7 @@ export class Billing {
 		const currency = Billing.currency();
 		const format = new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 0 });
 		const prices = Object.fromEntries(Object.entries(Billing.plans).map(([key, plan]) => [key, format.format(plan.price)]));
-		return { account, ctx, usage, entitlements, currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan: entitlements.plan, billingStatus: status, isTrialing: entitlements.trial, trialText: entitlements.trial ? Billing.trialText(account, now) : '', trialStartedAt: entitlements.trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: entitlements.trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), trialAvailable: Billing.enabled() && entitlements.plan === 'free' && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), plans: Billing.plans };
+		return { account, ctx, usage, entitlements, currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan: entitlements.plan, billingStatus: status, isTrialing: entitlements.trial, trialText: entitlements.trial ? Billing.trialText(account, now) : '', trialStartedAt: entitlements.trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: entitlements.trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), trialAvailable: Billing.enabled() && entitlements.plan === 'free' && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), whiteLabelEnabled: WhiteLabel.enabled(), plans: Billing.plans };
 	}
 
 	static async fragments(accountId, ctx) {

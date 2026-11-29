@@ -1,6 +1,6 @@
 # October 2026 billing rollout
 
-The application and production Swarm configuration are prepared for Free, Pro at $4 per user/month (1–5 users), and Team at $8 per user/month (from one user). Pro includes collaboration. White-label branding and custom domains remain Team features. SSO/SAML implementation is a separate task.
+The application and production Swarm configuration are prepared for Free, Pro at $4 per user/month (1–5 users), and Team at $8 per user/month (from one user). Pro includes collaboration. White-label branding and custom domains are US Team features. SSO/SAML implementation is a separate task.
 
 ## Regional price configuration
 
