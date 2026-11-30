@@ -31,7 +31,7 @@ Preview uses sample names and an inert example URL in a sandboxed frame that blo
 
 The Managani integration uses `@managani/node`, with base URL, public site key, enable/disable, and a masked server secret. Set `GIT_ENCRYPTION_KEY` to 32 bytes or 64 hexadecimal characters before saving a secret. Secrets use AES-256-GCM; back up the key alongside deployment secrets. A blank replacement keeps the current secret; clearing is explicit. Managani failures do not fail application requests.
 
-Signed-in web events include the current workspace ID and stable feature and section keys, such as `libraries`, `search`, or `news`. They use the `in_app` surface. Opening What's new or returning to the workspace in the same browser tab records one pageview per transition.
+Signed-in web events include the current workspace ID and stable feature and section keys, such as `libraries`, `search`, or `news`. They use the `in_app` surface. Library, snippet, personal abbreviation, conflict, move, and import forms use the context of the open form, including its Save, Move, or Import button. Opening What's new or returning to the workspace in the same browser tab records one pageview per transition.
 
 TypeRelay signs the workspace's effective plan code with the customer identity. When billing is enabled and the account status is known, Managani can separate free, paid, and trial activity while still showing the plan code, such as `pro` during a Pro trial. Billing classification stays unknown when billing is disabled or payment status is unavailable.
 

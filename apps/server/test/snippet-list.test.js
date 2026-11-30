@@ -172,3 +172,55 @@ test('failed saves restore the submitter focus without stealing moved focus or r
   assert.deepEqual(errors, ['Save unavailable', 'Save unavailable', 'Save unavailable']);
  } finally { dom.window.close(); }
 });
+
+test('reused form and Save carry the active Managani feature and section', async () => {
+	const dom = new JSDOM('<div id="settings"></div><div id="form-modal"><h2 id="form-title"></h2><form id="record-form"><div id="form-fields"></div><button type="button" data-bs-dismiss="modal">Cancel</button><button type="submit">Save</button></form></div>', { runScripts: 'outside-only' });
+	try {
+		const source = (await readFile('./public/app.js', 'utf8')).replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;');
+		dom.window.eval(source);
+		const { document } = dom.window;
+		const modal = document.querySelector('#form-modal');
+		const form = document.querySelector('#record-form');
+		const button = form.querySelector('[type=submit]');
+		const instance = { show: () => modal.classList.add('show'), hide: () => modal.classList.remove('show') };
+		dom.window.bootstrap = { Modal: { getOrCreateInstance: () => instance, getInstance: () => instance } };
+		const client = Object.create(dom.window.TypeRelay.prototype);
+		client.codeEditor = async () => {};
+		client.toast = () => {};
+		const saved = [];
+		const fragment = kind => '<input name="kind" value="' + kind + '"><select id="destination-library"><option>Library</option></select>';
+		client.request = async path => fragment(path.split(/[/?]/)[1]);
+		const record = fields => saved.push(fields.get('kind'));
+		const context = element => [element.closest('[data-managani-feature]').dataset.managaniFeature, element.closest('[data-managani-section]').dataset.managaniSection];
+		const kinds = [
+			['library', 'libraries', 'library_form'],
+			['snippet', 'snippets', 'snippet_editor'],
+			['personal', 'snippets', 'personal_abbreviations'],
+			['conflict', 'snippets', 'sync_conflicts'],
+			['move', 'snippets', 'move_snippets'],
+			['import', 'import', 'snippet_import'],
+			['snippetslab', 'import', 'snippet_import'],
+			['library', 'libraries', 'library_form'],
+		];
+		for (const [kind, feature, section] of kinds) {
+			await client.form(kind, {}, record);
+			assert.equal(modal.classList.contains('show'), true);
+			assert.equal(form.elements.kind.value, kind);
+			assert.deepEqual(context(form.elements.kind), [feature, section]);
+			assert.deepEqual(context(button), [feature, section]);
+			if (button.disabled) instance.hide();
+			else await client.onSubmit({ target: form, submitter: button, preventDefault() {} });
+		}
+		assert.deepEqual(saved, ['library', 'snippet', 'personal', 'conflict', 'move', 'library']);
+		let resolveOld;
+		client.request = path => path.startsWith('forms/snippet?') ? new Promise(resolve => { resolveOld = resolve; }) : Promise.resolve(fragment('personal'));
+		const older = client.form('snippet', {}, record);
+		await client.form('personal', {}, record);
+		resolveOld(fragment('snippet'));
+		assert.equal(await older, false);
+		assert.deepEqual(context(button), ['snippets', 'personal_abbreviations']);
+		assert.equal(form.elements.kind.value, 'personal');
+		await client.onSubmit({ target: form, submitter: button, preventDefault() {} });
+		assert.equal(saved.at(-1), 'personal');
+	} finally { dom.window.close(); }
+});
