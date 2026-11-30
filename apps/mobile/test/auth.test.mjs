@@ -1,15 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
 import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { hostedServers } from '../../server/public/server-region.js';
 
 const source = stripTypeScriptTypes(readFileSync(new URL('../src/auth.ts', import.meta.url), 'utf8').replace(/^import .*$/gm, '').replace('export class Auth', 'globalThis.Auth = class Auth').replaceAll('import.meta.env.BASE_URL', "'/'"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture() {
  const storage = new Map([['pending', { server: 'https://old.test', state: 'expected', verifier: 'verifier', created: Date.now() }]]);
  const requests = []; const actions = []; const events = []; const revocations = []; const opened = [];
- const context = { Preview: { enabled: false }, SecureStorage: { get: async key => storage.get(key) ?? null, set: async (key, value) => storage.set(key, value), remove: async key => storage.delete(key) }, Native: { call: async action => { events.push(action); actions.push(action); }, plugin: { authenticate: async options => { opened.push(options); return {}; }, cancelAuthentication: async () => { events.push('cancel'); } } }, Capacitor: { getPlatform: () => 'android' }, Browser: { open: async options => { opened.push(options); }, close: async () => { events.push('close'); } }, CapacitorHttp: { post: () => new Promise(resolve => requests.push(resolve)), delete: async request => { revocations.push(request); return { status: 200 }; } }, URL, Date, console };
+ const context = { Preview: { enabled: false }, SecureStorage: { get: async key => storage.get(key) ?? null, set: async (key, value) => storage.set(key, value), remove: async key => storage.delete(key) }, Native: { call: async action => { events.push(action); actions.push(action); }, plugin: { androidVersion: async () => ({ sdk: 34 }), authenticate: async options => { opened.push(options); return {}; }, cancelAuthentication: async () => { events.push('cancel'); } } }, Capacitor: { getPlatform: () => 'android' }, Browser: { addListener: async (_, handler) => { context.dismiss = handler; return { remove: async () => {} }; }, open: async options => { opened.push(options); context.dismiss(); }, close: async () => { events.push('close'); } }, CapacitorHttp: { post: () => new Promise(resolve => requests.push(resolve)), delete: async request => { revocations.push(request); return { status: 200 }; } }, URL, Date, console, setTimeout, clearTimeout };
  vm.createContext(context); vm.runInContext(source, context);
  return Object.assign(context, { storage, requests, actions, events, revocations, opened });
 }
@@ -186,4 +188,113 @@ test('EU sign-in pins the authorization origin and remembers it after sign-out',
  await f.Auth.clear();
  assert.equal(f.storage.get('lastServer'), eu);
  assert.equal(f.storage.has('server'), false);
+});
+
+
+for (const dismissed of [false, true]) test('Android waits for token exchange with browser dismissed: ' + dismissed, async () => {
+ const f = fixture(); let onUrl;
+ Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
+ f.App = { addListener: async (_, handler) => { onUrl = handler; }, getLaunchUrl: async () => null };
+ f.SecureStorage.setKeyPrefix = async () => {};
+ f.Browser.open = async options => { f.opened.push(options); };
+ await f.Auth.initialize(async () => {});
+ let finished = false;
+ const attempt = f.Auth.begin('https://eu.test').then(() => { finished = true; });
+ while (!f.opened.length) await tick();
+ assert.equal(finished, false);
+ onUrl({ url: callback.replace('expected', f.storage.get('pending').state) });
+ await tick();
+ if (dismissed) f.dismiss();
+ await tick();
+ assert.equal(finished, false);
+ f.requests[0]({ status: 200, data: tokens });
+ await attempt;
+ assert.equal(f.Auth.server, 'https://eu.test');
+});
+
+
+for (const cancelUS of [false, true]) test('Android 13 completes EU callback after minimizing, with canceled US attempt: ' + cancelUS, async () => {
+ const f = fixture(); let onUrl;
+ Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
+ f.Native.plugin.androidVersion = async () => ({ sdk: 33 });
+ f.App = { addListener: async (_, handler) => { onUrl = handler; }, getLaunchUrl: async () => null };
+ f.SecureStorage.setKeyPrefix = async () => {};
+ f.Browser.open = async options => { f.opened.push(options); };
+ await f.Auth.initialize(async () => {});
+ let stale;
+ if (cancelUS) {
+  const us = f.Auth.begin('https://us.test');
+  while (!f.opened.length) await tick();
+  stale = callback.replace('expected', f.storage.get('pending').state);
+  await f.Auth.cancelAndroidSignIn();
+  await us;
+  assert.equal(f.storage.has('pending'), false);
+ }
+ let finished = false;
+ const eu = f.Auth.begin('https://eu.test').then(() => { finished = true; });
+ while (f.opened.length < (cancelUS ? 2 : 1)) await tick();
+ f.dismiss?.();
+ if (stale) onUrl({ url: stale });
+ await tick();
+ assert.equal(finished, false);
+ assert.equal(f.requests.length, 0);
+ onUrl({ url: callback.replace('expected', f.storage.get('pending').state) });
+ await tick();
+ f.requests[0]({ status: 200, data: tokens });
+ await eu;
+ assert.equal(f.Auth.server, 'https://eu.test');
+ assert.equal(f.Auth.androidAttempt, null);
+});
+
+test('expiry releases a stalled Android launch and removes its dismissal listener', async () => {
+ const f = fixture(); let expire; let removed = false;
+ f.setTimeout = (callback, delay) => { assert.equal(delay, 900000); expire = callback; };
+ f.Browser.addListener = async () => ({ remove: async () => { removed = true; } });
+ f.Browser.open = () => new Promise(() => {});
+ const attempt = f.Auth.openAndroid('https://eu.test', 'expected');
+ await tick();
+ expire();
+ await attempt;
+ assert.equal(f.Auth.androidAttempt, null);
+ assert.equal(removed, true);
+});
+
+
+test('Android 13 cancel button unlocks regional actions and allows EU sign-in', { timeout: 3000 }, async t => {
+ const require = createRequire(new URL('../../server/package.json', import.meta.url));
+ const shell = require('pug').renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const dom = new (require('jsdom').JSDOM)(shell, { runScripts: 'outside-only' });
+ const f = fixture();
+ t.after(() => { f.Auth.androidAttempt?.finish(); dom.window.close(); });
+ Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
+ f.Native.plugin.androidVersion = async () => ({ sdk: 33 });
+ const first = Promise.withResolvers(), second = Promise.withResolvers();
+ const launches = [first, second];
+ f.Browser.open = async ({ url }) => launches.shift().resolve(new URL(url));
+ const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const section = (from, to) => main.slice(main.indexOf(from), main.indexOf(to));
+ const busy = section(' static async busy(', ' static async refreshEmailConfirmation(');
+ const login = section("  const form = MobileApp.$('login-form')", "  MobileApp.$('settings-sync').onclick");
+ const cancelHandler = section("  const cancelSignIn =", "  Auth.onError = MobileApp.error");
+ Object.assign(dom.window, { Auth: f.Auth, hostedServers, Preview: f.Preview });
+ dom.window.eval(stripTypeScriptTypes('class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); }' + busy + '}' + login + cancelHandler));
+ const page = dom.window.document;
+ const signIn = page.querySelector('#login-form [type=submit]');
+ const actions = [signIn, page.querySelector('#signup-us'), page.querySelector('#signup-eu')];
+ const cancel = page.querySelector('#cancel-sign-in');
+ assert.equal(cancel.hidden, true);
+ signIn.click();
+ assert.equal((await first.promise).origin, hostedServers.us);
+ assert.equal(cancel.hidden, false);
+ assert.ok(actions.every(button => button.disabled));
+ cancel.click();
+ await tick();
+ assert.equal(f.storage.has('pending'), false);
+ assert.equal(cancel.hidden, true);
+ assert.ok(actions.every(button => !button.disabled));
+ page.querySelector('input[value=eu]').click();
+ signIn.click();
+ assert.equal((await second.promise).origin, hostedServers.eu);
+ cancel.click();
+ await tick();
 });

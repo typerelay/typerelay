@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@hyperdx/node-opentelemetry": "^0.11.0",
-    "@opentelemetry/instrumentation": "0.222.0",
-    "@opentelemetry/instrumentation-runtime-node": "0.35.0"
+    "@opentelemetry/instrumentation": "0.301.2",
+    "@opentelemetry/instrumentation-runtime-node": "0.38.0"
   }
 }

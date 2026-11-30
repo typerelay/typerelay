@@ -49,7 +49,9 @@ test('body-mounted SweetAlert toasts and dialogs use all four safe-area insets',
  style.textContent = css.match(/\.swal2-container\s*\{[^}]+}/)?.[0] ?? '';
  dom.window.document.head.append(style);
  try {
-  const padding = ['top', 'right', 'bottom', 'left'].map(side => `calc(0.625em + var(--app-inset-${side}))`).join(' ');
+  const sides = ['top', 'right', 'bottom', 'left'];
+  sides.forEach((side, i) => dom.window.document.documentElement.style.setProperty(`--app-inset-${side}`, `${i + 1}rem`));
+  const padding = sides.map((_, i) => `calc(0.625em + ${i + 1}rem)`).join(' ');
   for (const overlay of dom.window.document.body.children) assert.equal(dom.window.getComputedStyle(overlay).getPropertyValue('--swal2-container-padding'), padding);
  } finally { dom.window.close(); }
 });
@@ -143,4 +145,38 @@ test('updates map rows by key: renders only the changed row and removes stale on
  fixture.libraries[0].records[1].title = 'Changed'; Items.update(fixture.list, fixture.libraries, counting);
  assert.equal(renders, 1); assert.equal(fixture.list.children[0], first); assert.notEqual(fixture.list.children[1], second);
  fixture.libraries[0].records.shift(); Items.update(fixture.list, fixture.libraries, counting); assert.equal(fixture.list.children.length, 1); fixture.dom.window.close();
+});
+
+test('mobile signup shares the sign-in guard and restores the EU server on return', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const dom = new JSDOM(shell, { runScripts: 'outside-only' });
+ const { document } = dom.window;
+ const hostedServers = { us: 'https://app.typerelay.com', eu: 'https://app-eu.typerelay.com' };
+ const calls = [];
+ let finish;
+ const Auth = { begin: async (server, signup) => {
+  calls.push({ server, signup });
+  Auth.lastServer = server;
+  await new Promise(resolve => { finish = resolve; });
+ } };
+ Object.assign(dom.window, { Auth, hostedServers, Items, row: render, SwipeRows: { bind() {} }, Preview: { enabled: false } });
+ const restore = source.slice(source.indexOf(' static restoreLoginServer()'), source.indexOf(' static async start()'));
+ const handlers = source.slice(source.indexOf("  const form = MobileApp.$('login-form')"), source.indexOf("  MobileApp.$('settings-sync').onclick"));
+ dom.window.eval(stripTypeScriptTypes("window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); }" + restore + source.slice(source.indexOf(" static reconcile("), source.indexOf(" static searchTimer")) + "static filter() {} };" + handlers));
+ document.querySelector('#signup-eu').click();
+ document.querySelector('#signup-us').click();
+ document.querySelector('#login-form').requestSubmit();
+ assert.deepEqual(calls, [{ server: hostedServers.eu, signup: true }]);
+ finish();
+ await new Promise(resolve => setImmediate(resolve));
+ const state = { libraries: [], conflicts: [], pending: 0 };
+ Auth.tokens = {};
+ dom.window.MobileApp.reconcile(state);
+ Auth.tokens = null;
+ dom.window.MobileApp.reconcile(state);
+ document.querySelector('#login-form').requestSubmit();
+ assert.deepEqual(calls[1], { server: hostedServers.eu, signup: false });
+ finish();
+ dom.window.close();
 });

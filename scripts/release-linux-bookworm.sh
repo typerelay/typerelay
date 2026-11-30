@@ -55,7 +55,7 @@ if [[ ! -d $root ]]; then
         printf "%s  %s\n" 5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864 "/tmp/$node" | sha256sum --check
         tar --no-same-owner -xJf "/tmp/$node" --strip-components=1 -C /usr/local
         rm "/tmp/$node"
-        npm install --global --ignore-scripts pnpm@12.18.0
+        npm install --global --ignore-scripts pnpm@12.23.0
         curl -fsSL --retry 2 https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init
         printf "%s  %s\n" 20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c /tmp/rustup-init | sha256sum --check
         chmod +x /tmp/rustup-init

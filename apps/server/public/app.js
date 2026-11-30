@@ -407,7 +407,7 @@ class TypeRelay {
 		await this.codeView.configure(selector.value, document.querySelector('#code-indent').value === 'spaces', document.querySelector('#code-width').value);
 	}
 	async editSnippet(library, id) {
-		await this.form('snippet', { library: library._id, snippet: id || '' }, async fields => {
+		const opened = await this.form('snippet', { library: library._id, snippet: id || '' }, async fields => {
 			const value = await this.snippetValue(fields);
 			const destination = fields.get('destination_library');
 			if (id && destination && destination !== library._id) {
@@ -415,6 +415,7 @@ class TypeRelay {
 				await this.applyBatch(await this.request('snippets/batch', 'POST', { action: 'move', source_library: library._id, destination_library: destination, items: [{ id, base_revision: item.revision, value }] }), false);
 			} else await this.snippet(id, value, library);
 		});
+		if (opened === false) return;
 		if (library.permissions.edit) this.ai.bindAuthor(document.querySelector('[data-ai-author]'), async () => { this.richView?.content(); return { library: library._id, entry: await this.snippetValue(new FormData(document.querySelector('#record-form'))) }; }, async proposal => { this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null; document.querySelector('#replace').value = proposal.content.markdown ?? proposal.content.text; document.querySelector('#snippet-title').value = proposal.title; this.templateEditor.variables = proposal.content.variables || {}; document.querySelector('#template-options').dataset.variables = JSON.stringify(this.templateEditor.variables); await this.codeEditor(); document.querySelector('#replace').dispatchEvent(new Event('input', { bubbles: true })); });
 		if (!library.permissions.edit) {
 			const author = document.querySelector('[data-ai-author]'); if (author) author.hidden = true;
@@ -427,23 +428,37 @@ class TypeRelay {
 		}
 	}
 	async form(kind, params, submit) {
-		this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null; this.codeReadonly = false;
-		document.querySelector('#form-title').textContent = ({ library: 'Library', snippet: 'Snippet', group: 'Group', conflict: 'Resolve conflict', move: 'Move snippets', snippetslab: 'Import SnippetsLab', import: 'Import snippets' })[kind];
-		document.querySelector('#form-fields').replaceChildren();
+		const version = this.formVersion = (this.formVersion || 0) + 1;
 		const template = document.createElement('template');
 		template.innerHTML = await this.request('forms/' + kind + '?' + new URLSearchParams(params), 'GET', null, true);
+		if (version !== this.formVersion) return false;
+		const [title, feature, section] = {
+			library: ['Library', 'libraries', 'library_form'],
+			snippet: ['Snippet', 'snippets', 'snippet_editor'],
+			personal: ['My abbreviation', 'snippets', 'personal_abbreviations'],
+			conflict: ['Resolve conflict', 'snippets', 'sync_conflicts'],
+			move: ['Move snippets', 'snippets', 'move_snippets'],
+			snippetslab: ['Import SnippetsLab', 'import', 'snippet_import'],
+			import: ['Import snippets', 'import', 'snippet_import'],
+		}[kind];
+		this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null; this.codeReadonly = false;
+		const modal = document.querySelector('#form-modal');
+		Object.assign(modal.dataset, { managaniFeature: feature, managaniSection: section, managaniLabel: title });
+		document.querySelector('#form-title').textContent = title;
 		document.querySelector('#form-fields').replaceChildren(template.content);
 		document.querySelector('#record-form button[type="submit"]').disabled = ['snippetslab', 'import'].includes(kind) || (kind === 'move' && !document.querySelector('#destination-library option'));
 		document.querySelector('#record-form button[type="submit"]').textContent = kind === 'move' ? 'Move' : ['import', 'snippetslab'].includes(kind) ? 'Import' : 'Save';
 		await this.codeEditor();
+		if (version !== this.formVersion) return false;
 		document.querySelector('#record-form button[type=submit]').hidden = false;
 		document.querySelector('#record-form [data-bs-dismiss=modal]').textContent = 'Cancel';
-		this.submit = submit;
-		this.formOperation = crypto.randomUUID();
 		const settings = document.querySelector('#settings');
 		this.returnSettings = settings.classList.contains('show');
 		if (this.returnSettings) await new Promise(resolve => { settings.addEventListener('hidden.bs.modal', resolve, { once: true }); bootstrap.Modal.getInstance(settings).hide(); });
-		bootstrap.Modal.getOrCreateInstance(document.querySelector('#form-modal')).show();
+		if (version !== this.formVersion) return false;
+		this.submit = submit;
+		this.formOperation = crypto.randomUUID();
+		bootstrap.Modal.getOrCreateInstance(modal).show();
 	}
 	renderImportPage(page) {
 		const entries = [...document.querySelectorAll('#import-preview [data-import-entry]')];

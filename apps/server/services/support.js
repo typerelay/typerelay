@@ -32,7 +32,7 @@ export class Support {
 		if (!entitlements.capabilities.team && member.role !== 'owner') throw new Fault(403, 'This account requires Pro or Team', 'plan_required', { capability: 'people', upgrade_url: '/#settings-subscription' });
 		if (!await Billing.memberAllowed(record, member, session)) throw new Fault(403, 'This membership exceeds the account seat capacity. Ask the owner to add seats or remove extra members.', 'plan_limit', { resource: 'people', upgrade_url: '/#settings-subscription' });
 		const groups = await Support.transactionRead(Group.find({ account, users: user }).session(session || null).lean(), session);
-		return { user: String(user), account: String(account), role: member.role, groups: groups.map(group => String(group._id)), plan: record.plan || 'free', entitlements };
+		return { user: String(user), account: String(account), role: member.role, groups: groups.map(group => String(group._id)), plan: record.plan || 'free', entitlements, billing_context: Billing.trackingContext(record, entitlements) };
 	}
 	static admin(ctx) { return ['owner', 'admin'].includes(ctx.role); }
 	static access(ctx, library) {

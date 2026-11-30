@@ -1,12 +1,12 @@
 extends layout
 block content
-	#workspace(data-account=account._id data-user=ctx.user)
+	#workspace(data-account=account._id data-user=ctx.user data-managani-feature="workspace" data-managani-section="workspace" data-managani-label="Workspace")
 		if profile.email_confirm_by
 			#email-confirmation-banner.alert.alert-warning.d-flex.align-items-center.justify-content-between.gap-3.mb-5(role="alert")
 				span Check your email to confirm your email address. Unconfirmed accounts are deleted after 24 hours.
 				button#email-confirmation-resend.btn.btn-sm.btn-warning(type="button") Resend
 		.row#workspace-content
-			aside.col-md-4
+			aside.col-md-4(data-managani-feature="libraries" data-managani-section="libraries" data-managani-label="Libraries")
 				.library-controls.d-flex.align-items-center.gap-3.mb-3
 					if accounts.length > 1
 						select#account-switch.form-select.form-select-sm(aria-label="Team")
@@ -30,7 +30,7 @@ block content
 							li
 								button.dropdown-item(type="button" data-import-format=id)= format.name + (format.beta ? ' · Beta' : '')
 
-			section.col-md-8
+			section.col-md-8(data-managani-feature="snippets" data-managani-section="library_editor" data-managani-label="Library editor")
 				#editor.card.p-4
 					if libraries.length
 						- var library = libraries[0]
@@ -40,7 +40,7 @@ block content
 						p.text-muted Import YAML or create your first library.
 		include ajax/statistics
 		#conflicts.mt-3
-		#rich-image-modal.modal.fade(tabindex="-1" aria-label="Add rich-text image" data-bs-backdrop="static" data-bs-keyboard="false")
+		#rich-image-modal.modal.fade(data-managani-feature="snippets" data-managani-section="rich_text" data-managani-label="Add image" tabindex="-1" aria-label="Add rich-text image" data-bs-backdrop="static" data-bs-keyboard="false")
 			.modal-dialog.modal-lg.modal-dialog-scrollable
 				.modal-content
 					.modal-header
@@ -72,7 +72,7 @@ block content
 						.modal-footer.justify-content-between
 							button.btn.btn-outline-secondary.btn-sm(type="button" data-bs-dismiss="modal") Cancel
 							button.btn.btn-primary.btn-sm(type="submit") Add image
-		#settings.modal.fade(tabindex="-1" aria-label="Settings" data-bs-backdrop="static" data-bs-keyboard="false")
+		#settings.modal.fade(data-managani-feature="settings" data-managani-section="settings" data-managani-label="Settings" tabindex="-1" aria-label="Settings" data-bs-backdrop="static" data-bs-keyboard="false")
 			.modal-dialog.modal-xl.modal-dialog-scrollable.settings-dialog
 				.modal-content
 					.modal-header
@@ -88,16 +88,16 @@ block content
 							if whiteLabelEnabled && ['owner', 'admin'].includes(ctx.role)
 								- settingsSections.whiteLabel = 'White-label'
 							each label, key in settingsSections
-								button.list-group-item.list-group-item-action(type="button" role="tab" id='settings-tab-' + key data-settings-tab=key aria-controls='settings-pane-' + key aria-selected=(key === 'profile').toString() tabindex=key === 'profile' ? '0' : '-1' class=key === 'profile' ? 'active' : '')= label
+								button.list-group-item.list-group-item-action(type="button" role="tab" id='settings-tab-' + key data-settings-tab=key data-managani-section=(key === "whiteLabel" ? "white_label" : key) aria-controls='settings-pane-' + key aria-selected=(key === 'profile').toString() tabindex=key === 'profile' ? '0' : '-1' class=key === 'profile' ? 'active' : '')= label
 						.settings-content
 							if ['owner', 'admin'].includes(ctx.role)
-								section.settings-pane(id="settings-pane-sso" role="tabpanel" aria-labelledby="settings-tab-sso" hidden=true)
+								section.settings-pane(id="settings-pane-sso" data-managani-section="sso" data-managani-label="Single sign-on" role="tabpanel" aria-labelledby="settings-tab-sso" hidden=true)
 									#sso-settings-container
 									#sso-secret-container
 									h3.h6.mb-3.mt-5 Login logs
 									button.btn.btn-outline-secondary.btn-sm.mb-3(type="button" data-sso-logs) Refresh logs
 									#sso-logs-container
-							section.settings-pane(id="settings-pane-profile" role="tabpanel" aria-labelledby="settings-tab-profile" hidden=false)
+							section.settings-pane(id="settings-pane-profile" data-managani-section="profile" data-managani-label="Profile" role="tabpanel" aria-labelledby="settings-tab-profile" hidden=false)
 								h3.h6.fw-bold Profile
 								form#profile-form.card.p-4.mb-5
 									include ajax/avatar-picker
@@ -108,9 +108,9 @@ block content
 									p#profile-status.text-muted New email addresses must be verified before they replace your current address.
 									.d-flex.justify-content-end
 										button.btn.btn-primary.btn-sm Save Changes
-							section.settings-pane(id="settings-pane-security" role="tabpanel" aria-labelledby="settings-tab-security" hidden=true)
+							section.settings-pane(id="settings-pane-security" data-managani-section="security" data-managani-label="Security" role="tabpanel" aria-labelledby="settings-tab-security" hidden=true)
 								include ajax/security
-							section.settings-pane(id="settings-pane-team" role="tabpanel" aria-labelledby="settings-tab-team" hidden=true)
+							section.settings-pane(id="settings-pane-team" data-managani-section="team" data-managani-label="My team" role="tabpanel" aria-labelledby="settings-tab-team" hidden=true)
 								h3.h6.fw-bold.mb-4 My Team
 								include ajax/team-plan-notice
 								#team-controls.row.g-4.mb-5
@@ -147,13 +147,13 @@ block content
 														input#account-name.form-control.form-control-sm.mb-3(name="name" value=account.name required)
 														.text-end
 															button.btn.btn-primary.btn-sm Save
-							section.settings-pane(id="settings-pane-ai" role="tabpanel" aria-labelledby="settings-tab-ai" hidden=true)
+							section.settings-pane(id="settings-pane-ai" data-managani-section="ai" data-managani-label="AI" role="tabpanel" aria-labelledby="settings-tab-ai" hidden=true)
 								- var canManageTeam = ['owner','admin'].includes(ctx.role)
 								include ajax/ai-settings
-							section.settings-pane(id="settings-pane-devices" role="tabpanel" aria-labelledby="settings-tab-devices" hidden=true)
+							section.settings-pane(id="settings-pane-devices" data-managani-section="devices" data-managani-label="Connected devices" role="tabpanel" aria-labelledby="settings-tab-devices" hidden=true)
 								h3.h6.fw-bold Connected devices
 								ul#devices.list-group.mb-3
-							section.settings-pane(id="settings-pane-tokens" role="tabpanel" aria-labelledby="settings-tab-tokens" hidden=true)
+							section.settings-pane(id="settings-pane-tokens" data-managani-section="tokens" data-managani-label="Apps Access" role="tabpanel" aria-labelledby="settings-tab-tokens" hidden=true)
 								h3.h6.fw-bold Access Tokens
 								if !ctx.entitlements.capabilities.api
 									.alert.alert-warning API and MCP access require Pro or Team. Existing tokens stay stored but cannot authenticate.
@@ -202,13 +202,13 @@ block content
 											#oauth-client-secret.mb-4
 											#oauth-clients.list-group.mb-5
 							if billingEnabled
-								section.settings-pane(id="settings-pane-subscription" role="tabpanel" aria-labelledby="settings-tab-subscription" hidden=true)
+								section.settings-pane(id="settings-pane-subscription" data-managani-section="subscription" data-managani-label="Subscription" role="tabpanel" aria-labelledby="settings-tab-subscription" hidden=true)
 									include ajax/subscription
 							if whiteLabelEnabled && ['owner', 'admin'].includes(ctx.role)
-								section.settings-pane(id="settings-pane-whiteLabel" role="tabpanel" aria-labelledby="settings-tab-whiteLabel" hidden=true)
+								section.settings-pane(id="settings-pane-whiteLabel" data-managani-section="white_label" data-managani-label="White-label" role="tabpanel" aria-labelledby="settings-tab-whiteLabel" hidden=true)
 									include ajax/white-label
 		include ajax/template-fill
-		#form-modal.modal.fade(tabindex="-1" aria-label="Edit" data-bs-backdrop="static" data-bs-keyboard="false")
+		#form-modal.modal.fade(data-managani-feature="workspace" data-managani-section="editor_form" data-managani-label="Edit" tabindex="-1" aria-label="Edit" data-bs-backdrop="static" data-bs-keyboard="false")
 			.modal-dialog.modal-xl.modal-dialog-scrollable
 				.modal-content
 					.modal-header
@@ -221,7 +221,7 @@ block content
 								button.btn.btn-outline-secondary.btn-sm(type="button" data-bs-dismiss="modal") Cancel
 								button.btn.btn-primary.btn-sm(type="submit") Save
 
-		#help.modal.fade(tabindex="-1" aria-label="Help" data-bs-backdrop="static" data-bs-keyboard="false")
+		#help.modal.fade(data-managani-feature="help" data-managani-section="help" data-managani-label="Help" tabindex="-1" aria-label="Help" data-bs-backdrop="static" data-bs-keyboard="false")
 			.modal-dialog
 				.modal-content
 					.modal-header
@@ -238,7 +238,7 @@ block content
 						p Press F5 in the TUI to sync now. Conflicts appear here for review; local drafts are kept in your TypeRelay sync/recovery directory.
 						a(href="https://github.com/typerelay/typerelay/tree/main/docs" target="_blank" rel="noopener") Documentation
 
-		#mobile-apps-modal.modal.fade(tabindex="-1" aria-labelledby="mobile-apps-modal-title" aria-hidden="true" data-bs-backdrop="static" data-bs-keyboard="false")
+		#mobile-apps-modal.modal.fade(data-managani-feature="mobile_apps" data-managani-section="mobile_apps" data-managani-label="Get the mobile app" tabindex="-1" aria-labelledby="mobile-apps-modal-title" aria-hidden="true" data-bs-backdrop="static" data-bs-keyboard="false")
 			.modal-dialog.modal-lg.modal-dialog-centered
 				.modal-content
 					.modal-header
@@ -250,7 +250,7 @@ block content
 							span Loading mobile app links...
 						.alert.alert-danger.mb-0.d-none.mobile-beta-error(role="alert") Unable to load the mobile app links. Close and reopen this dialog to try again.
 
-		#search-modal.modal(tabindex="-1" aria-labelledby="search-title" data-bs-backdrop="static" data-bs-keyboard="false")
+		#search-modal.modal(data-managani-feature="search" data-managani-section="search" data-managani-label="Search" tabindex="-1" aria-labelledby="search-title" data-bs-backdrop="static" data-bs-keyboard="false")
 			.modal-dialog.modal-lg.modal-dialog-scrollable
 				.modal-content
 					h2#search-title.visually-hidden.fw-bold Search
@@ -270,7 +270,7 @@ block content
 						span.small.text-muted ↑ ↓ Navigate · Enter Open
 						span.small.text-muted Use Close to dismiss
 
-		#trash.modal.fade(tabindex="-1" aria-label="Trash" data-bs-backdrop="static" data-bs-keyboard="false")
+		#trash.modal.fade(data-managani-feature="trash" data-managani-section="trash" data-managani-label="Trash" tabindex="-1" aria-label="Trash" data-bs-backdrop="static" data-bs-keyboard="false")
 			.modal-dialog.modal-lg.modal-dialog-scrollable
 				.modal-content
 					.modal-header
@@ -284,7 +284,7 @@ block content
 						button#empty-trash.btn.btn-outline-danger.btn-sm(type="button" disabled) Empty Trash
 
 		button#beta-notice-trigger.beta-notice-trigger(type="button" data-bs-toggle="modal" data-bs-target="#beta-notice-modal" aria-label="About the TypeRelay beta" hidden) Beta
-		#beta-notice-modal.modal.fade(tabindex="-1" aria-labelledby="beta-notice-title" data-bs-backdrop="static" data-bs-keyboard="false")
+		#beta-notice-modal.modal.fade(data-managani-feature="workspace" data-managani-section="beta_notice" data-managani-label="Beta notice" tabindex="-1" aria-labelledby="beta-notice-title" data-bs-backdrop="static" data-bs-keyboard="false")
 			.modal-dialog.modal-sm.modal-dialog-centered
 				.modal-content
 					.modal-header

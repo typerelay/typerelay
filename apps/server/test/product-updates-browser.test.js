@@ -9,8 +9,10 @@ class Fixture {
 	static archive(updates = [Fixture.post()], cursor = '') { return pug.renderFile('./views/ajax/section/news.pug', { product_updates: { updates, latest_update_id: updates[0]?._id || '', next_cursor: cursor } }); }
 	static modal() { return pug.renderFile('./views/ajax/product_updates_modal.pug', { product_updates: { updates: [Fixture.post()], through_update_id: 'one' } }); }
 	static async create(request, path = '/?account=account', archive = '') {
-		const dom = new JSDOM(`<a class="brand-link" href="/">Home</a><a href="/news" data-product-updates-nav>News</a><span id="product-updates-badge" class="d-none"></span><div id="workspace-content"><input id="draft" value="unsaved"><input type="checkbox" checked></div><div id="conflicts"></div><div id="product-updates-modal-root"></div><div id="product-updates-drawer"><div id="news-view">${archive}</div></div>`, { url: 'https://app.typerelay.com' + path, runScripts: 'outside-only', pretendToBeVisual: true });
+		const dom = new JSDOM(`<script id="managani-widget"></script><a class="brand-link" href="/">Home</a><a href="/news" data-product-updates-nav>News</a><span id="product-updates-badge" class="d-none"></span><div id="workspace-content"><input id="draft" value="unsaved"><input type="checkbox" checked></div><div id="conflicts"></div><div id="product-updates-modal-root"></div><div id="product-updates-drawer"><div id="news-view">${archive}</div></div>`, { url: 'https://app.typerelay.com' + path, runScripts: 'outside-only', pretendToBeVisual: true });
 		const { window } = dom;
+		const tracked = [];
+		window.Managani = { track: (event, metadata) => { tracked.push({ event, ...metadata }); } };
 		window.scrollTo = (x, y) => { Object.defineProperty(window, 'scrollX', { configurable: true, value: x }); Object.defineProperty(window, 'scrollY', { configurable: true, value: y }); };
 		const instances = new Map();
 		window.bootstrap = {
@@ -22,7 +24,7 @@ class Fixture {
 		window.eval((await readFile('./public/product-updates.js', 'utf8')).replace('export class ProductNews', 'window.ProductNews = class ProductNews'));
 		const news = new window.ProductNews(app);
 		await Fixture.flush();
-		return { dom, window, news, calls, errors };
+		return { dom, window, news, calls, errors, tracked };
 	}
 	static async flush() { await new Promise(resolve => setImmediate(resolve)); }
 }
@@ -36,7 +38,7 @@ test('drawer navigation preserves workspace nodes and draft while URL history an
 		assert.fail('Unexpected reload: ' + path);
 	});
 	try {
-		const { news, window, calls } = fixture; const { document } = window;
+		const { news, window, calls, tracked } = fixture; const { document } = window;
 		const workspace = document.querySelector('#workspace-content'); const input = document.querySelector('#draft');
 		input.value = 'unsaved changes'; input.focus(); input.setSelectionRange(2, 5); window.scrollTo(0, 450);
 		await news.navigate(true, true);
@@ -57,6 +59,7 @@ test('drawer navigation preserves workspace nodes and draft while URL history an
 		assert.equal(window.location.pathname, '/news'); assert.equal(document.querySelector('#product-updates-drawer').classList.contains('show'), true);
 		assert.equal(document.querySelector('#product-updates-list'), list);
 		assert.equal(calls.filter(([path]) => path === '/ajax/section/news').length, 1);
+		assert.deepEqual(tracked, ['news', 'workspace', 'news'].map(feature => ({ event: 'pageview', page: feature === 'news' ? '/news' : '/', feature, section: feature, surface: 'in_app', workspace_id: 'account', app_instance: 'typerelay' })));
 	} finally { fixture.dom.window.close(); }
 });
 
@@ -68,13 +71,15 @@ test('direct news URL opens the populated drawer and closing restores the worksp
 		assert.fail(path);
 	}, '/news?account=account', archive);
 	try {
-		const { news, window } = fixture;
+		const { news, window, tracked } = fixture;
 		assert.equal(news.active, true);
+		assert.equal(tracked.length, 0);
 		assert.equal(window.document.querySelector('#product-updates-drawer').classList.contains('show'), true);
 		assert.equal(window.document.querySelector('#workspace-content').hidden, false);
 		window.bootstrap.Offcanvas.getOrCreateInstance(news.drawer).hide();
 		assert.equal(window.location.pathname, '/');
 		assert.equal(news.active, false);
+		assert.deepEqual(tracked.map(event => event.feature), ['workspace']);
 	} finally { fixture.dom.window.close(); }
 });
 
@@ -164,5 +169,27 @@ test('new arrivals refresh the archive on explicit navigation, never during poll
 		await news.navigate(true, true);
 		assert.equal(archiveLoads, 2);
 		assert.equal(window.document.querySelector('[data-product-update-id]').dataset.productUpdateId, 'two');
+	} finally { fixture.dom.window.close(); }
+});
+
+test('a view transition while the widget is loading queues one event', async () => {
+	const fixture = await Fixture.create(async path => {
+		if (path.endsWith('/status')) return { new_count: 1, has_modal: false };
+		if (path === '/ajax/section/news') return Fixture.archive();
+		if (path.endsWith('/seen')) return { new_count: 0 };
+		assert.fail(path);
+	});
+	try {
+		const { news, window, tracked } = fixture;
+		const widget = window.Managani;
+		const queue = [];
+		window.Managani = { _queue: queue };
+		await news.navigate(true, true);
+		await news.navigate(true, true);
+		assert.equal(tracked.length, 0);
+		assert.equal(queue.length, 1);
+		window.Managani = widget;
+		for (const { method, args } of queue.splice(0)) window.Managani[method](...args);
+		assert.deepEqual(tracked.map(event => event.feature), ['news']);
 	} finally { fixture.dom.window.close(); }
 });

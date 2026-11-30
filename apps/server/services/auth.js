@@ -16,18 +16,13 @@ import { hostedServers } from '../public/server-region.js';
 
 export class Auth {
 	static origin = process.env.APP_URL || 'http://localhost:3040';
-	static regionLinks(req, path) {
+	static regionLinks(req) {
 		const canonical = new URL(Auth.origin);
-		if (req.boundAccount || (path !== '/login' && req.session.return_to) || canonical.hostname !== req.hostname) return null;
+		if (req.boundAccount || canonical.hostname !== req.hostname) return null;
 		const hosted = Object.values(hostedServers).includes(canonical.origin);
-		const login = path === '/login';
-		if (!hosted && !(login && process.env.NODE_ENV === 'development' && Billing.hosted())) return null;
-		const currentOrigin = hosted ? canonical.origin : hostedServers.us;
-		return Object.entries(hostedServers).filter(([, origin]) => !login || origin !== currentOrigin).map(([region, origin]) => ({
-			name: login ? (region === 'us' ? 'Sign in to the US' : 'Sign in to Europe') : (region === 'us' ? 'United States' : 'Europe'),
-			current: origin === canonical.origin,
-			href: origin + path,
-		}));
+		if (!hosted && !(process.env.NODE_ENV === 'development' && Billing.hosted())) return null;
+		const eu = canonical.origin === hostedServers.eu;
+		return [{ name: eu ? 'Sign in to the US' : 'Sign in to Europe', href: (eu ? hostedServers.us : hostedServers.eu) + '/login' }];
 	}
 	static recoveryPath(value) { return typeof value === 'string' && /^\/auth\/sso\/[a-f0-9]{24}\/recovery$/.test(value); }
 	static adsDestination = 'AW-11228128444/Wj_dCIWk3Z4dELzJ_ukp';

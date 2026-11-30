@@ -36,5 +36,10 @@ class TypeRelayPlugin: Plugin() {
         call.resolve()
     }
     override fun handleOnDestroy() { executor.shutdown() }
+    @PluginMethod fun androidVersion(call: PluginCall) {
+        val result = JSObject()
+        result.put("sdk", android.os.Build.VERSION.SDK_INT)
+        call.resolve(result)
+    }
     @PluginMethod fun keyboardSettings(call: PluginCall) { context.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); call.resolve() }
 }

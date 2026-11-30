@@ -79,6 +79,21 @@ export class Billing {
 		return { ...Billing.plans[stored], plan: stored, trial: false, billing_enabled: true, trial_ends_at: trialEnds };
 	}
 
+	static trackingContext(account, entitlements, now = new Date()) {
+		const { plan, billing_enabled } = entitlements;
+		const { status, trial_ends_at } = account.billing || {};
+		const workspace_id = String(account._id);
+		const context = { plan, workspace_id };
+		if (!billing_enabled) return context;
+		const verified = { ...context, billing_account_id: workspace_id, billing_verified_at: now.toISOString() };
+		const hasPaidPlan = ['pro', 'team'].includes(account.plan);
+		const isTrial = status === 'trialing' && new Date(trial_ends_at) > now;
+		if (isTrial) return { ...verified, is_paid: false, is_trial: true };
+		if (hasPaidPlan && ['active', 'past_due'].includes(status)) return { ...verified, is_paid: true, is_trial: false };
+		if (plan === 'free' || (!hasPaidPlan && account.admin_override?.plan)) return { ...verified, is_paid: false, is_trial: false };
+		return context;
+	}
+
 	static trialText(account, now = new Date()) {
 		const ends = account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at) : null;
 		if (!ends || !Number.isFinite(ends.getTime())) return 'Trial';

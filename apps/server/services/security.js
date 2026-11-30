@@ -200,7 +200,7 @@ export class Security {
 				if (account.sso.enforce && !req.session.user) return res.redirect(ssoLogin);
 			}
 		}
-		return res.render('login', { ssoLogin, returnTo, regionLinks: showRegions && Auth.regionLinks(req, '/login') });
+		return res.render('login', { ssoLogin, returnTo, regionLinks: showRegions && Auth.regionLinks(req) });
 	}
 	static ssoUrls(account) {
 		const branded = WhiteLabel.enabled() && Billing.entitlements(account).capabilities.white_label && account.white_label?.state === 'active' && account.white_label?.hostname;
@@ -439,7 +439,7 @@ export class Security {
 				const attribution = Auth.attribution(req.query);
 				if (Object.keys(attribution).length) req.session.signupAttribution = { ...attribution, captured_at: Date.now() };
 			}
-			res.render('auth', { kind: 'signup', regionLinks: Auth.regionLinks(req, '/signup') });
+			res.render('auth', { kind: 'signup' });
 		});
 		app.post('/auth/signup', limit, async (req, res) => {
 			Support.assert(Security.signupEnabled(), 'Signup is disabled', 403); Support.assert(!req.boundAccount, 'Create accounts at ' + new URL(Auth.origin).hostname, 403);

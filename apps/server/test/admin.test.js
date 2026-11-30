@@ -171,6 +171,25 @@ test('settings encrypt and mask secrets; custom code only enters authenticated a
 	const token = Support.token(); await M.Ticket.create({ hash: Support.hash(token), kind: 'login', email: 'owner@example.test', expires: new Date(Date.now() + 60000) });
 	Fixture.cookie = '';
 	await Fixture.request('/auth/callback?token=' + token); const application = await Fixture.request('/'); const applicationHtml = await application.text(); assert.match(applicationHtml, /window.adminFixture/); assert.match(applicationHtml, /managani.js/); assert.equal((await Fixture.request('/admin/api/accounts')).status, 401);
+	const signed = new JSDOM(applicationHtml);
+	const { document } = signed.window;
+	const workspace = document.querySelector('#workspace').dataset.account;
+	assert.equal(document.body.dataset.managaniSurface, 'in_app');
+	assert.equal(document.body.dataset.managaniWorkspace, workspace);
+	assert.equal(document.querySelector('#managani-widget').previousElementSibling.textContent.includes('window.Managani._queue'), true);
+	for (const [selector, feature, section] of [
+		['#workspace', 'workspace', 'workspace'],
+		['#libraries', 'libraries', 'libraries'],
+		['#editor', 'snippets', 'library_editor'],
+		['#search-modal', 'search', 'search'],
+		['#statistics-modal', 'statistics', 'statistics'],
+		['#settings-pane-team', 'settings', 'team'],
+	]) {
+		const element = document.querySelector(selector);
+		assert.equal(element.closest('[data-managani-feature]').dataset.managaniFeature, feature);
+		assert.equal(element.closest('[data-managani-section]').dataset.managaniSection, section);
+	}
+	signed.window.close();
 	Fixture.cookie = adminCookie; Fixture.csrf = adminCsrf;
 	const factory = AdminSettings.client; AdminSettings.client = () => { throw new Error('Integration unavailable'); };
 	try { await AdminSettings.application({}, response, { _id: new M.User()._id }, { account: 'account', role: 'owner', entitlements: { plan: 'team' } }); await AdminSettings.track({ user: (await M.User.findOne({ email: 'owner@example.test' }).lean())._id }, 'test', {}); } finally { AdminSettings.client = factory; }

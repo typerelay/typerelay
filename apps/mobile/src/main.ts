@@ -95,6 +95,7 @@ export class MobileApp {
   return MobileApp.syncJob;
  }
  static reconcile(state: State) {
+  if (!Auth.tokens && MobileApp.$('login').hidden) MobileApp.restoreLoginServer();
   MobileApp.$('login').hidden = !!Auth.tokens; MobileApp.$('signed-in').hidden = !Auth.tokens;
   MobileApp.$('sync-status').textContent = `${state.pending} pending · ${state.conflicts.length} conflicts`;
   MobileApp.$('restore-draft').hidden = !state.draft;
@@ -315,6 +316,18 @@ export class MobileApp {
   if (MobileApp.editorDirty) await MobileApp.persistDraft(); else MobileApp.editing = null;
   MobileApp.richView?.destroy(); MobileApp.richView = null; MobileApp.selectObserver?.disconnect(); await MobileApp.load();
  }
+ static restoreLoginServer() {
+  const advanced = MobileApp.$('advanced-server') as HTMLDetailsElement;
+  const custom = MobileApp.input('server');
+  const regions = (MobileApp.$('login-form') as HTMLFormElement).elements.namedItem('region') as RadioNodeList;
+  const savedServer = Auth.server || Auth.lastServer;
+  if (Preview.enabled) { custom.value = Preview.origin; custom.readOnly = true; MobileApp.$('preview-notice').hidden = false; }
+  else {
+   regions.value = savedServer === hostedServers.eu ? 'eu' : 'us';
+   advanced.open = !!savedServer && !Object.values(hostedServers).includes(savedServer);
+   if (advanced.open) custom.value = savedServer;
+  }
+ }
  static async start() {
   (globalThis as any).Swal = Swal;
   MobileApp.$('app').replaceChildren(...new DOMParser().parseFromString(shell(), 'text/html').body.childNodes);
@@ -326,10 +339,17 @@ export class MobileApp {
   const selectedServer = () => advanced.open ? custom.value.trim() : Preview.enabled ? Preview.origin : hostedServers[regions.value as 'us' | 'eu'];
   advanced.ontoggle = () => { custom.disabled = !advanced.open; custom.required = advanced.open; };
   for (const radio of form.querySelectorAll<HTMLInputElement>('[name="region"]')) radio.onclick = () => { advanced.open = false; };
-  form.onsubmit = event => { event.preventDefault(); void MobileApp.busy(form.querySelector<HTMLButtonElement>('[type=submit]')!, () => Auth.begin(selectedServer())); };
+  const actions = [form.querySelector<HTMLButtonElement>('[type=submit]')!, ...document.querySelectorAll<HTMLButtonElement>('.signup-regions button')];
+  const begin = async (server: string, signup = false) => {
+   if (actions[0].disabled) return;
+   for (const action of actions) action.disabled = true;
+   try { await Auth.begin(server, signup); }
+   catch (error) { MobileApp.error(error); }
+   finally { for (const action of actions) action.disabled = false; }
+  };
+  form.onsubmit = event => { event.preventDefault(); void begin(selectedServer()); };
   for (const region of ['us', 'eu'] as const) {
-   const button = MobileApp.$('signup-' + region) as HTMLButtonElement;
-   button.onclick = () => { void MobileApp.busy(button, () => Auth.begin(Preview.enabled ? Preview.origin : hostedServers[region], true)); };
+   MobileApp.$('signup-' + region).onclick = () => { void begin(Preview.enabled ? Preview.origin : hostedServers[region], true); };
   }
   MobileApp.$('settings-sync').onclick = () => { void MobileApp.busy(MobileApp.$('settings-sync') as HTMLButtonElement, MobileApp.sync); };
   MobileApp.$('profile').onclick = MobileApp.showSettings;
@@ -347,12 +367,12 @@ export class MobileApp {
   MobileApp.$('settings-screen').addEventListener('click', event => { const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('[data-external]'); if (!link) return; event.preventDefault(); void Browser.open({ url: link.href }); });
   MobileApp.$('snippets').onclick = event => { const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-use]'); if (!button) return; const article = button.closest<HTMLElement>('[data-record]')!; const library = MobileApp.library(article.dataset.library!); const snippet = library.records.find(snippet => snippet.id === article.dataset.record)!; void MobileApp.use(library, snippet).catch(MobileApp.error); };
   createRoot(MobileApp.$('controller')).render(createElement(Controller));
+  const cancelSignIn = MobileApp.$('cancel-sign-in') as HTMLButtonElement;
+  Auth.onAndroidCancelAvailable = available => { cancelSignIn.hidden = !available; };
+  cancelSignIn.onclick = () => { void MobileApp.busy(cancelSignIn, () => Auth.cancelAndroidSignIn()); };
   Auth.onError = MobileApp.error;
   await Auth.initialize(async () => { await MobileApp.load(); void MobileApp.refreshEmailConfirmation().catch(() => undefined); await MobileApp.sync(); });
-  const savedServer = Auth.server || Auth.lastServer;
-  if (Preview.enabled) { custom.value = Preview.origin; custom.readOnly = true; MobileApp.$('preview-notice').hidden = false; }
-  else if (savedServer === hostedServers.eu) regions.value = 'eu';
-  else if (savedServer && savedServer !== hostedServers.us) { custom.value = savedServer; advanced.open = true; }
+  MobileApp.restoreLoginServer();
   await MobileApp.load();
   await Network.addListener('networkStatusChange', status => { if (status.connected) void MobileApp.sync().catch(MobileApp.error); });
   if (!Preview.enabled) await App.addListener('appStateChange', event => { MobileApp.active = event.isActive; if (event.isActive) { void MobileApp.sync().catch(MobileApp.error); void MobileApp.refreshEmailConfirmation().catch(() => undefined); } else void MobileApp.persistDraft().catch(MobileApp.error); });

@@ -416,7 +416,11 @@ export class PanelRelease {
 					const legacyPanel = path.join(bundle, 'typerelay-panel'); await fs.writeFile(legacyPanel, PanelRelease.legacyPanel(await fs.readFile(legacyPanel)));
 					archive = path.join(release, 'bundle', `TypeRelay-Linux-legacy-${config.version}-x86_64.tar.gz`); await PanelRelease.run('tar', ['-czf', archive, '-C', bundle, 'typerelay', 'typerelay-tui', 'typerelay-panel', 'typerelay-ai']); await PanelRelease.run('pnpm', ['tauri', 'signer', 'sign', archive], { cwd: working, environment: linuxSigningEnvironment });
 				}
-				const appImages = await PanelRelease.files(path.join(release, 'bundle/appimage'), '.AppImage'); const debs = options.appimageOnly ? [] : await PanelRelease.files(path.join(release, 'bundle/deb'), '.deb'); const rpms = options.appimageOnly ? [] : await PanelRelease.files(path.join(release, 'bundle/rpm'), '.rpm');
+				const packagesIn = async (format, extension) => {
+					const directory = path.join(release, 'bundle', format);
+					return (await fs.readdir(directory, { withFileTypes: true })).filter(entry => entry.isFile() && entry.name.endsWith(extension)).map(entry => path.join(directory, entry.name));
+				};
+				const appImages = await packagesIn('appimage', '.AppImage'); const debs = options.appimageOnly ? [] : await packagesIn('deb', '.deb'); const rpms = options.appimageOnly ? [] : await packagesIn('rpm', '.rpm');
 				if (appImages.length !== 1 || (!options.appimageOnly && (debs.length !== 1 || rpms.length !== 1))) throw new Error(options.appimageOnly ? 'Expected one Linux AppImage' : 'Expected one Linux AppImage, DEB and RPM');
 				if (!options.appimageOnly) {
 					const rpmMetadata = await PanelRelease.run('rpm', ['-qp', '--queryformat', '%{VERSION} %{ARCH}', rpms[0]], { capture: true });

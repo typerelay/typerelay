@@ -163,6 +163,11 @@ for (const appimageOnly of [true, false]) test(`Linux release artifacts and veri
 			const release = path.join(options.environment.CARGO_TARGET_DIR, triple, 'release'); await fs.mkdir(release, { recursive: true });
 			for (const name of ['typerelay', 'typerelay-tui', 'typerelay-panel', 'typerelay-ai']) await fs.writeFile(path.join(release, name), 'fixture');
 			for (const [format, extension] of appimageOnly ? [['appimage', 'AppImage']] : [['appimage', 'AppImage'], ['deb', 'deb'], ['rpm', 'rpm']]) { const directory = path.join(release, 'bundle', format); await fs.mkdir(directory, { recursive: true }); await fs.writeFile(path.join(directory, `TypeRelay.${extension}`), 'fixture package'); }
+			const appimage = path.join(release, 'bundle', 'appimage');
+			await fs.mkdir(path.join(appimage, 'AppDir'));
+			await fs.writeFile(path.join(appimage, 'AppDir', 'linuxdeploy-x86_64.AppImage'), 'fixture build tool');
+			await fs.mkdir(path.join(appimage, 'staging.AppImage'));
+			await fs.symlink('TypeRelay.AppImage', path.join(appimage, 'linked.AppImage'));
 		}
 		if (command === 'tar') await fs.writeFile(args[1], 'fixture archive');
 		if (command === 'pnpm' && args[1] === 'signer') { assert.equal(options.environment.TAURI_SIGNING_PRIVATE_KEY, 'fixture'); await fs.writeFile(`${args[3]}.sig`, 'fixture signature'); }

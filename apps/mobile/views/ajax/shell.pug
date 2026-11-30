@@ -20,6 +20,7 @@ main.mobile-app#workspace
 						input#server(type="url" autocomplete="url" autocapitalize="none" spellcheck="false" disabled)
 				button.primary-button.wide(type="submit")
 					span Sign in
+			button#cancel-sign-in.secondary-button(type="button" hidden) Cancel sign-in
 			p#preview-notice.preview-notice(hidden) Browser preview uses your development account. Native keyboard behavior requires the installed app.
 		div.mobile-regions.signup-regions(role="group" aria-label="Create account")
 			each label, region in { us: "Create account in US", eu: "Create account in EU" }

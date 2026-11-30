@@ -22,13 +22,13 @@ html(lang="en")
 		script(src='/assets/' + assetVersion + '/auth.js' type="module")
 		script(src='/assets/' + assetVersion + '/app.js' type="module")
 		link(rel="stylesheet" href='/assets/' + assetVersion + '/ai.css')
-	body
-		header.app-navbar.container-fluid.py-3.mb-5.d-flex.align-items-center(class=newsEnabled ? 'has-product-updates' : '')
+	body(data-managani-surface=profile ? "in_app" : null data-managani-workspace=profile ? ctx.account : null)
+		header.app-navbar.container-fluid.py-3.mb-5.d-flex.align-items-center(class=newsEnabled ? 'has-product-updates' : '' data-managani-feature='workspace' data-managani-section='navigation' data-managani-label='Navigation')
 			a.brand-link.pe-3.pe-md-5(href="/")
 				- const brandAsset = whiteLabel && (profile ? whiteLabel.logo_url : (whiteLabel.login_logo_url || whiteLabel.logo_url))
 				img.brand(src=brandAsset || '/assets/typerelay-logo.svg' alt=brandAsset ? 'Logo' : 'TypeRelay')
 			if profile
-				button#search-trigger.btn.global-search(type="button" aria-haspopup="dialog" aria-controls="search-modal")
+				button#search-trigger.btn.global-search(type="button" aria-haspopup="dialog" aria-controls="search-modal" data-managani-feature="search" data-managani-section="search")
 					svg.me-2(width="1.1rem" height="1.1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true")
 						circle(cx="10.5" cy="10.5" r="7.5")
 						path(d="m16 16 5 5")
@@ -37,7 +37,7 @@ html(lang="en")
 					span to search
 					kbd.ms-auto#search-shortcut Ctrl K
 				.d-flex.align-items-center.gap-3.ms-auto
-					button.btn.btn-sm.btn-link.d-none.d-md-inline-flex.align-items-center.text-nowrap.me-3(type="button" data-bs-toggle="modal" data-bs-target="#mobile-apps-modal" data-track="mobile_beta_open")
+					button.btn.btn-sm.btn-link.d-none.d-md-inline-flex.align-items-center.text-nowrap.me-3(type="button" data-bs-toggle="modal" data-bs-target="#mobile-apps-modal" data-track="mobile_beta_open" data-managani-feature="mobile_apps" data-managani-section="mobile_apps")
 						//- Tabler device-mobile icon (MIT).
 						svg.me-1(width="1.25rem" height="1.25rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true")
 							path(d="M6 5a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-14")
@@ -45,7 +45,7 @@ html(lang="en")
 							path(d="M12 17v.01")
 						span Get the mobile app
 					if newsEnabled
-						a.btn.btn-sm.btn-link.d-inline-flex.align-items-center.text-nowrap.position-relative.me-2.product-updates-nav-link(href='/news?account=' + account._id title="What's new" aria-label="What's new" data-product-updates-nav)
+						a.btn.btn-sm.btn-link.d-inline-flex.align-items-center.text-nowrap.position-relative.me-2.product-updates-nav-link(href='/news?account=' + account._id title="What's new" aria-label="What's new" data-product-updates-nav data-managani-feature="news" data-managani-section="news")
 							//- Mailtwine's Tabler speakerphone icon (MIT).
 							svg.me-1(width="1.25rem" height="1.25rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true")
 								path(d="M18 8a3 3 0 0 1 0 6")
@@ -58,11 +58,11 @@ html(lang="en")
 						include ajax/avatar
 						ul.dropdown-menu.dropdown-menu-end
 							li
-								button.dropdown-item(type="button" data-bs-toggle="modal" data-bs-target="#settings") Settings
+								button.dropdown-item(type="button" data-bs-toggle="modal" data-bs-target="#settings" data-managani-feature="settings" data-managani-section="settings") Settings
 							li
 								hr.dropdown-divider
 							li
-								button.dropdown-item(type="button" data-bs-toggle="modal" data-bs-target="#trash") Trash
+								button.dropdown-item(type="button" data-bs-toggle="modal" data-bs-target="#trash" data-managani-feature="trash" data-managani-section="trash") Trash
 							li
 								hr.dropdown-divider
 							li
@@ -76,8 +76,8 @@ html(lang="en")
 		main.container
 			block content
 		if newsEnabled
-			#product-updates-modal-root
-			#product-updates-drawer.offcanvas.offcanvas-end(tabindex="-1" aria-labelledby="productUpdatesDrawerLabel")
+			#product-updates-modal-root(data-managani-feature="news" data-managani-section="announcement" data-managani-label="Product announcement")
+			#product-updates-drawer.offcanvas.offcanvas-end(tabindex="-1" aria-labelledby="productUpdatesDrawerLabel" data-managani-feature="news" data-managani-section="news" data-managani-label="Product news")
 				.offcanvas-header
 					h2#productUpdatesDrawerLabel.offcanvas-title.h5.mb-0 What's new
 					button.btn-close.cursor-pointer(type="button" data-bs-dismiss="offcanvas" aria-label="Close")
@@ -96,4 +96,8 @@ html(lang="en")
 			if customCode.js
 				script(nonce=styleNonce)!= customCode.js
 		if typeof managani !== 'undefined' && profile
-			script(async src=managani.url data-site-key=managani.key data-user-token=managani.token)
+			//- The widget drains this queue after its configuration loads.
+			script(nonce=styleNonce).
+				window.Managani ||= {};
+				window.Managani._queue ||= [];
+			script#managani-widget(async src=managani.url data-site-key=managani.key data-user-token=managani.token)
