@@ -78,6 +78,15 @@ export class AdminSettings {
 		Support.assert(Array.isArray(body.origins) && body.origins.length <= 20, 'Enter at most 20 external origins');
 		return AdminSettings.set('custom_code', { js: body.js, css: body.css, origins: [...new Set(body.origins.map(AdminSettings.origin))] });
 	}
+	static trackingUser(profile, ctx) {
+		const metadata = { host_id: ctx.account, workspace_id: ctx.account };
+		if (ctx.billing_context) {
+			const { plan, is_paid, is_trial, billing_account_id, billing_verified_at } = ctx.billing_context;
+			metadata.billing_context = ctx.billing_context;
+			if (billing_verified_at) Object.assign(metadata, { account_plan: plan, is_paid, is_trial, billing_account_id, billing_verified_at });
+		}
+		return { id: String(profile._id), name: profile.name, email: profile.email, role: Support.admin(ctx) ? 'admin' : 'user', metadata };
+	}
 	static async application(req, res, profile, ctx) {
 		res.locals.customCode = await AdminSettings.customCode();
 		const origins = [...res.locals.customCode.origins];
@@ -85,7 +94,7 @@ export class AdminSettings {
 			const settings = await AdminSettings.managani(false);
 			if (settings.enabled) {
 				const client = AdminSettings.client(settings);
-				const user = { id: String(profile._id), name: profile.name, email: profile.email, role: ['owner', 'admin'].includes(ctx.role) ? 'admin' : 'user', metadata: { host_id: ctx.account, is_paid: ctx.entitlements.plan !== 'free' } };
+				const user = AdminSettings.trackingUser(profile, ctx);
 				res.locals.managani = { url: settings.base_url + '/managani.js', key: settings.site_key, token: client.signUser(user).token };
 				origins.push(settings.base_url);
 			}
@@ -102,7 +111,13 @@ export class AdminSettings {
 	static middleware(req, res, next) {
 		res.once('finish', () => {
 			// Track browser activity only; device sync polls and API credentials are not page views.
-			if (!req.ctx || req.ctx.device || req.ctx.credential || res.statusCode >= 400 || !(req.path === '/' || /^\/api\/v[23]\//.test(req.originalUrl))) return;
+			if (!req.ctx || req.ctx.device || req.ctx.credential || res.statusCode >= 400) return;
+			if (req.method === 'GET' && res.statusCode === 200 && res.locals.managani && ['/', '/news'].includes(req.path)) {
+				const feature = req.path === '/news' ? 'news' : 'workspace';
+				void AdminSettings.track(req.ctx, 'pageview', { page: req.path, method: req.method, status_code: res.statusCode, feature, section: feature, surface: 'in_app', workspace_id: req.ctx.account });
+				return;
+			}
+			if (!/^\/api\/v[23]\//.test(req.originalUrl)) return;
 			AdminSettings.track(req.ctx, req.method === 'GET' ? 'pageview' : 'user_action', { page: req.route?.path || '/api', method: req.method, status_code: res.statusCode }).catch(() => console.error('Managani tracking unavailable'));
 		});
 		next();
@@ -112,7 +127,7 @@ export class AdminSettings {
 			const settings = await AdminSettings.managani(false); if (!settings.enabled) return;
 			const user = await User.findById(ctx.user).select('email name').lean(); if (!user) return;
 			const client = AdminSettings.client(settings);
-			await client.track({ id: ctx.user, email: user.email, name: user.name, metadata: { host_id: ctx.account } }, event, { app_instance: 'typerelay', metadata });
+			await client.track(AdminSettings.trackingUser(user, ctx), event, { app_instance: 'typerelay', metadata });
 		} catch { console.error('Managani tracking unavailable'); }
 	}
 	static status() { return { smtp: !!process.env.SMTP_SERVERS, stripe: !!process.env.STRIPE_SECRET_KEY, stripe_webhook: !!process.env.STRIPE_WEBHOOK_SECRET, cloudflare: !!(process.env.CLOUDFLARE_API_TOKEN && process.env.CLOUDFLARE_ZONE_ID), helpmonks: !!(process.env.HELPMONKS_SIGNUP_API_URL || process.env.HELPMONKS_API_URL), secret_encryption: !!process.env.GIT_ENCRYPTION_KEY }; }

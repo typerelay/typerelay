@@ -93,9 +93,17 @@ export class ProductNews {
 		finally { this.dismissing = false; this.busy(button, false); modal.querySelectorAll('button').forEach(action => { action.disabled = false; }); }
 	}
 	setActive(active) {
+		const changed = this.active !== active;
 		this.active = active;
 		document.querySelector('[data-product-updates-nav]').classList.toggle('active', active);
 		document.title = active ? "What's new · TypeRelay" : 'TypeRelay';
+		const widget = window.Managani;
+		if (changed && widget && document.querySelector('#managani-widget')) {
+			const feature = active ? 'news' : 'workspace';
+			const metadata = { page: active ? '/news' : '/', feature, section: feature, surface: 'in_app', workspace_id: this.app.account, app_instance: 'typerelay' };
+			if (widget.track) Promise.resolve(widget.track('pageview', metadata)).catch(() => {});
+			else widget._queue?.push({ method: 'track', args: ['pageview', metadata] });
+		}
 	}
 	async navigate(active, push, button) {
 		const navigation = ++this.navigation;
