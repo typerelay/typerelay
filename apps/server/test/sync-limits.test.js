@@ -227,6 +227,7 @@ test('bundle imports commit image ownership, library and receipt together', asyn
 	create.mock.restore();
 	const { library } = await Bundles.import(ctx, operation, input);
 	assert.deepEqual((await Assets.get(ctx, id)).source_urls, sources);
+	assert.deepEqual((await Libraries.download(ctx, 0)).assets[0].library_source_urls, { [library._id]: sources });
 	assert.deepEqual((await Bundles.parse((await Bundles.export(ctx, library._id)).bytes)).assets.get(id).sources, sources);
 	const parse = t.mock.method(Bundles, 'parse', async () => assert.fail('replay prepared the bundle again'));
 	assert.equal((await Bundles.import(ctx, operation, input)).library._id, library._id);

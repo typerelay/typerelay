@@ -87,7 +87,11 @@ export class PublicApi {
 		app.post('/api/v3/assets/remote', async (req, res) => { Auth.requireScope(req.ctx, 'content:write'); res.json(await Assets.remote(req.ctx, req.body.url)); });
 		app.post('/api/v3/assets/:id/refresh', async (req, res) => { Auth.requireScope(req.ctx, 'content:write'); const asset = await Assets.get(req.ctx, req.params.id); Support.assert(asset.source_urls?.length, 'Asset has no remote source', 409); res.json(await Assets.remote(req.ctx, asset.source_urls.at(-1))); });
 		app.get('/api/v3/libraries/:id/export-bundle', async (req, res) => { Auth.requireScope(req.ctx, 'content:read'); const bundle = await Bundles.export(req.ctx, req.params.id); res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="${bundle.name}"`, 'Content-Length': String(bundle.bytes.length) }).send(bundle.bytes); });
-		app.post('/api/v3/imports/bundle', express.raw({ type: ['application/zip', 'application/octet-stream'], limit: '16mb' }), async (req, res) => { Auth.requireScope(req.ctx, 'content:write'); res.json(PublicApi.clean(await Bundles.import(req.ctx, String(req.headers['x-operation-id'] || ''), req.body, 'content:write'))); });
+		app.post('/api/v3/imports/bundle', express.raw({ type: ['application/zip', 'application/octet-stream'], limit: '16mb' }), async (req, res) => {
+			const apiScope = 'content:write';
+			Auth.requireScope(req.ctx, apiScope);
+			res.json(PublicApi.clean(await Bundles.import(req.ctx, String(req.headers['x-operation-id'] || ''), req.body, { apiScope, authorize: (ctx, session) => PublicApi.assertMutationGrant(req.ctx, ctx, apiScope, session) })));
+		});
 		for (const operation of operations) app[operation.method]('/api/v3' + operation.path, async (req, res) => {
 			// Plain TTL insert: fencing would bump activity_sequence on every read and conflict with real edits.
 			res.on('finish', () => ApiAudit.create({ account: req.ctx.account, user: req.ctx.user, credential: req.ctx.credential, operation: operation.id, status: res.statusCode, expires: new Date(Date.now() + 90 * 86400000) }).catch(error => console.error('API audit write failed: ' + error.message)));
@@ -96,14 +100,13 @@ export class PublicApi {
 			if (operation.scope === 'sharing:write') Billing.assertTeam(req.ctx, 'sharing');
 			const validate = validators.get(operation.id);
 			Support.assert(!validate || validate(req.body), 'Invalid request: ' + (validate?.errors?.map(error => error.instancePath + " " + error.message).join('; ') || 'body required'));
-			const result = operation.mutation ? await Libraries.mutate(req.ctx, req.body.operation_id, { operation: operation.id, params: req.params, body: req.body }, async (ctx, session) => {
-				// Recheck grant revocation/scopes inside the same write transaction.
-				const grant = await Integration.findOne({ _id: req.ctx.credential, revoked: false, $or: [{ expires: { $gt: new Date() } }, { kind: 'pat', expires: { $type: 'null' } }] }).session(session).read('primary').lean();
-				Support.assert(grant?.scopes.includes(operation.scope), 'Integration revoked or scope removed', 403);
-				return { ...await PublicApi.run(operation.id, ctx, req.params, req.body, req.query, session), api_scope: operation.scope };
-			}) : await PublicApi.run(operation.id, req.ctx, req.params, req.body, req.query);
+			const result = operation.mutation ? await Libraries.mutate(req.ctx, req.body.operation_id, { operation: operation.id, params: req.params, body: req.body }, async (ctx, session) => ({ ...await PublicApi.run(operation.id, ctx, req.params, req.body, req.query, session), api_scope: operation.scope }), { authorize: (ctx, session) => PublicApi.assertMutationGrant(req.ctx, ctx, operation.scope, session) }) : await PublicApi.run(operation.id, req.ctx, req.params, req.body, req.query);
 			res.json(PublicApi.clean(result));
 		});
+	}
+	static async assertMutationGrant(requested, ctx, scope, session) {
+		const grant = await Integration.findOne({ _id: requested.credential, account: ctx.account, user: ctx.user, revoked: false, $or: [{ expires: { $gt: new Date() } }, { kind: 'pat', expires: { $type: 'null' } }] }).session(session).read('primary').select('scopes').lean();
+		Support.assert(grant?.scopes?.includes(scope), 'Integration revoked or scope removed', 403);
 	}
 	static mountSettings(app) {
 		app.use(['/api/v2/access-tokens', '/api/v2/oauth'], async (req, res, next) => { if (req.method !== 'GET') await Security.assertConfirmed(req.ctx.user, 'creating API credentials'); res.set('Cache-Control', 'no-store'); next(); });
