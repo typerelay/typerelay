@@ -30,7 +30,7 @@ Set `TYPERELAY_GHOST_CONTENT_API_KEY` to enable the What's new drawer and synchr
 
 Working SMTP is required for account creation, Magic Link sign-in, password recovery, email changes and team invitations. Configure at least one server in `SMTP_SERVERS` before enabling sign-up or inviting users. Multiple entries are used round-robin; if a server fails, TypeRelay tries each remaining server once before reporting the failure. Each entry may override `from`, otherwise `SMTP_FROM` is used. Port 465 defaults to TLS; other ports default to STARTTLS-style non-implicit TLS unless `secure` is set explicitly.
 
-TypeRelay does not provide a production mail catcher or silently treat an SMTP failure as delivery. Verify a real sign-up, Magic Link, reset and invitation after deployment. If invitation delivery fails, retry the invitation request with the same email address after fixing SMTP. Resending an active invitation uses its existing seat.
+TypeRelay does not provide a production mail catcher or silently treat an SMTP failure as delivery. Verify a real sign-up, Magic Link, reset and invitation after deployment. If invitation delivery fails, retry the invitation request with the same email address after fixing SMTP. If all delivery attempts report failure, a new invitation releases its seat. Resending a previously delivered invitation keeps its existing reservation.
 
 ## Rate limits and MCP connectivity
 
