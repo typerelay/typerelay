@@ -20,16 +20,19 @@ export class Team {
 		Support.assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Invalid email');
 		const { token, invitation, pending } = await AccountAccess.write(ctx.account, async session => {
 			const filter = { account: ctx.account, kind: 'invite', email };
-			const active = await Support.transactionRead(Ticket.findOne({ ...filter, expires: { $gt: new Date() } }).sort({ _id: -1 }).select('hash data').lean(), session);
-			const invitation = active?._id || new Ticket()._id;
+			const now = new Date();
+			const active = await Support.transactionRead(Ticket.find({ ...filter, expires: { $gt: now } }).sort({ _id: -1 }).select('hash data expires').lean(), session);
+			const invitation = active[0]?._id || new Ticket()._id;
 			// Concurrent resends deliver the same link while the reservation is active.
 			const token = createHmac('sha256', process.env.JWT_SECRET).update('team-invite:' + invitation).digest('base64url');
 			await Ticket.deleteMany({ ...filter, _id: { $ne: invitation } }, { session });
 			const hash = Support.hash(token);
-			const fields = { ...filter, hash, expires: new Date(Date.now() + 7 * 86400000) };
-			const pending = !active || active.data?.pending_sends != null;
-			if (pending) fields['data.pending_sends'] = (active?.data?.pending_sends || 0) + 1;
-			if (active && active.hash !== hash) fields['data.previous_hash'] = active.hash;
+			// Keep every unexpired legacy link on the one revocable seat reservation.
+			const previous = active.flatMap(ticket => [{ hash: ticket.hash, expires: ticket.expires }, ...(ticket.data?.previous_links || [])]).filter(link => link.hash !== hash && link.expires > now);
+			const data = { previous_links: previous };
+			const pending = active.every(ticket => ticket.data?.pending_sends != null);
+			if (pending) data.pending_sends = (active[0]?.data?.pending_sends || 0) + 1;
+			const fields = { ...filter, hash, data, expires: new Date(+now + 7 * 86400000) };
 			await Ticket.updateOne({ _id: invitation }, { $set: fields }, { session, upsert: true });
 			await Billing.assertSeatCapacity(ctx, 0, session);
 			return { token, invitation, pending };
@@ -79,7 +82,8 @@ export class Team {
 		const user = await User.findById(ctx.user).session(session).read('primary').lean();
 		Support.assert(user && !user.deletion?.requested_at, 'Account deletion requested', 409);
 		const hash = Support.hash(Support.text(token, 256));
-		const ticket = await Ticket.findOneAndDelete({ $or: [{ hash }, { 'data.previous_hash': hash }], kind: 'invite', email: user.email, expires: { $gt: new Date() } }, { session }).lean();
+		const now = new Date();
+		const ticket = await Ticket.findOneAndDelete({ $or: [{ hash }, { 'data.previous_links': { $elemMatch: { hash, expires: { $gt: now } } } }], kind: 'invite', email: user.email, expires: { $gt: now } }, { session }).lean();
 		Support.assert(ticket, 'Invitation invalid, expired, or for another email');
 		const account = await Account.findById(ticket.account).session(session).read('primary').lean();
 		AccountAccess.assert(account);

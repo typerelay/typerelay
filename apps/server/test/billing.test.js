@@ -656,6 +656,34 @@ test('a failed invitation and concurrent resends share one usable seat reservati
 	assert.equal(await Member.countDocuments({ account: account._id }), 2);
 });
 
+for (const action of ['first', 'last', 'revoke']) test(`failed resend preserves each legacy link and its expiry: ${action}`, async t => {
+	const account = await Account.create({ name: 'Legacy invitations', plan: 'pro', billing: { status: 'active', seat_quantity: 2 } });
+	await Member.create({ account: account._id, user: Fixture.owner._id, role: 'owner' });
+	const ctx = await Fixture.context(account);
+	const email = randomUUID() + '@example.test';
+	const user = await User.create({ email });
+	const tokens = [Support.token(), Support.token()];
+	const links = tokens.map((token, index) => ({ hash: Support.hash(token), expires: new Date(Date.now() + (index + 1) * 3600000) }));
+	await Ticket.create(links.map(link => ({ account: account._id, kind: 'invite', email, ...link })));
+	t.mock.method(AdminSettings, 'send', async () => { throw new Error('SMTP unavailable'); });
+	await assert.rejects(Team.invite(ctx, email), /SMTP unavailable/);
+	await assert.rejects(Team.invite(ctx, email), /SMTP unavailable/);
+	const [ticket] = await Ticket.find({ account: account._id, email }).lean();
+	assert.deepEqual(ticket.data.previous_links.sort((a, b) => a.expires - b.expires), links);
+	assert.equal((await Billing.usage(account._id)).invitations, 1);
+	const accept = token => mongoose.connection.transaction(session => Team.accept({ user: user._id }, token, session));
+	if (action === 'revoke') {
+		await Ticket.deleteOne({ _id: ticket._id, account: account._id, kind: 'invite' });
+	} else {
+		const index = action === 'first' ? 0 : 1;
+		await Ticket.updateOne({ _id: ticket._id, 'data.previous_links.hash': links[1 - index].hash }, { $set: { 'data.previous_links.$.expires': new Date(0) } });
+		await assert.rejects(accept(tokens[1 - index]), /Invitation invalid/);
+		await accept(tokens[index]);
+		assert.equal(await Member.countDocuments({ account: account._id }), 2);
+	}
+	for (const token of tokens) await assert.rejects(accept(token), /Invitation invalid/);
+});
+
 test('canceled paid subscriptions retry a lost Stripe response across concurrent workers', async t => {
 	const account = await Account.create({ name: 'Retry Free', plan: 'pro', billing: { stripe_customer_id: 'cus_retry_free', stripe_subscription_id: 'sub_paid_retry', status: 'active' } });
 	const paid = { id: 'sub_paid_retry', customer: 'cus_retry_free', metadata: Billing.metadata(account, 'pro'), items: { data: [{ price: { id: 'price_pro' } }] } };

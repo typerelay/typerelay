@@ -96,7 +96,7 @@ membership.index({ user: 1 });
 const Member = mongoose.model('Member', membership);
 const Group = mongoose.model('Group', new mongoose.Schema({ account: objectid, name: String, users: [objectid] }, { 'read': 'secondaryPreferred' }));
 const ticketSchema = new mongoose.Schema({ hash: { type: String, unique: true }, kind: String, email: String, account: objectid, data: mixed, expires: Date }, { 'read': 'secondaryPreferred' });
-ticketSchema.index({ 'data.previous_hash': 1 }, { sparse: true });
+ticketSchema.index({ 'data.previous_links.hash': 1 }, { sparse: true });
 const Ticket = mongoose.model('Ticket', ticketSchema);
 const signupNotificationSchema = new mongoose.Schema({ account: { type: objectid, required: true, unique: true, index: true }, user: { type: objectid, required: true, index: true }, email: { type: String, required: true }, name: { type: String, default: '' }, status: { type: String, enum: ['pending', 'sent', 'failed'], default: 'pending', index: true }, attempts: { type: Number, default: 0 }, next_attempt_at: { type: Date, default: null }, last_attempt_at: { type: Date, default: null }, sent_at: { type: Date, default: null }, failed_at: { type: Date, default: null }, last_error: { type: String, default: '' }, message_id: { type: String, required: true } }, { timestamps: true, 'read': 'secondaryPreferred' });
 signupNotificationSchema.index({ status: 1, next_attempt_at: 1 });
