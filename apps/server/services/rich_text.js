@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Parser } from 'htmlparser2';
+import { ImageSources } from '../browser/image-sources.js';
 import { Assets } from './assets.js';
 import { Support } from './support.js';
 
@@ -37,23 +37,11 @@ export class RichText {
 	}
 	static async prepare(ctx, content, session = null, budget = Assets.budget()) {
 		if (content?.version !== 2 || content?.type !== 'rich_text') return content;
-		const markdown = String(content.markdown || ''); const parts = []; const sources = new Map();
-		for (const part of RichText.call('rich_text_images', markdown)) { const previous = parts.at(-1); if (previous && part.block != null && previous.block === part.block) { previous.end = part.end; previous.html += part.html; previous.pieces.push(part); } else parts.push({ ...part, pieces: [part] }); }
-		const input = Buffer.from(markdown);
-		// Parsed HTML omits Markdown container prefixes; map each line back to the original source.
-		const sourcePosition = (part, index) => { let offset = 0; for (const piece of part.pieces) { if (index < offset + piece.html.length) { const before = piece.html.slice(0, index - offset).split('\n'); const line = before.length - 1; const logical = piece.html.split('\n')[line].replace(/\r$/, ''); const raw = input.subarray(piece.start, piece.end).toString().split('\n'); const physical = raw[line].replace(/\r$/, ''); Support.assert(physical.endsWith(logical), 'Invalid image source position', 422); return piece.start + Buffer.byteLength(raw.slice(0, line).map(value => value + '\n').join('') + physical.slice(0, physical.length - logical.length + before.at(-1).length)); } offset += piece.html.length; } throw new Error('Invalid image source position'); };
-		for (const part of parts) {
-			part.images = [];
-			const parser = new Parser({ onopentag: (name, attributes) => {
-				const source = attributes.src;
-				if (name !== 'img' || !source) return;
-				let url; try { url = new URL(source.trim().startsWith('//') ? 'https:' + source.trim() : source); } catch {}
-				const remote = ['http:', 'https:'].includes(url?.protocol) ? url.href : null;
-				if (!remote && !/^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(source.trim())) return;
-				part.images.push({ start: part.label !== undefined ? part.start : sourcePosition(part, parser.startIndex), end: part.label !== undefined ? part.end : sourcePosition(part, parser.endIndex) + 1, attributes, source }); sources.set(source, remote);
-			} }, { decodeEntities: true });
-			parser.end(part.html);
-		}
+		const markdown = String(content.markdown || '');
+		const parsed = RichText.call('rich_text_images', markdown);
+		let images;
+		try { images = new ImageSources(markdown, parsed); } catch (error) { Support.assert(false, error.message, 422); }
+		const sources = images.sources;
 		Support.assert(!session || !sources.size, 'Prepare snippet images before starting the transaction', 422);
 		Support.assert([...sources.values()].filter(Boolean).length <= 16, 'Rich text supports at most 16 remote images', 422);
 		const cached = new Map();
@@ -67,16 +55,7 @@ export class RichText {
 			}
 			cached.set(source, `typerelay-asset:${asset.id}`);
 		}
-		const edits = [];
-		for (const part of parts) {
-			if (!part.images.length) continue;
-			if (part.label !== undefined) { const image = part.images[0]; const title = image.attributes.title; const value = `![${part.label}](${cached.get(image.source)}${part.title ? ' ' + part.title : title ? ' "' + title.replaceAll('&', '&amp;').replaceAll('\n', '&#10;').replaceAll('\r', '&#13;').replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"' : ''})`; edits.push({ start: part.start, end: part.end, value }); }
-			else for (const image of part.images) { const attributes = { ...image.attributes, src: cached.get(image.source) }; const value = '<img' + Object.entries(attributes).map(([key, value]) => ` ${key}="${value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')}"`).join('') + '>'; edits.push({ start: image.start, end: image.end, value }); }
-		}
-		const output = []; let position = 0;
-		for (const edit of edits.sort((a, b) => a.start - b.start)) { output.push(input.subarray(position, edit.start), Buffer.from(edit.value)); position = edit.end; }
-		output.push(input.subarray(position));
-		return { ...content, markdown: Buffer.concat(output).toString() };
+		return { ...content, markdown: images.rewrite(cached) };
 	}
 	static async styled(value) {
 		let bytes;

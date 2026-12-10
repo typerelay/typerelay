@@ -19,10 +19,10 @@ test('popup stays empty until search and Enter copies the arrow-selected snippet
 	const dom = page('popup');
 	const copied = [];
 	Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: async text => copied.push(text) } });
-	const items = [...Array.from({ length: 101 }, (_, index) => ({ id: 'generic-' + index, title: 'Snippet ' + index, trigger: 'snip' + index, library: 'Mine' })), { id: 'alpha', title: 'Alpha', trigger: 'al', library: 'Mine' }, { id: 'alpine', title: 'Alpine', trigger: 'alp', library: 'Mine' }];
+	const items = [...Array.from({ length: 101 }, (_, index) => ({ id: 'generic-' + index, title: 'Snippet ' + index, trigger: 'snip' + index, library: 'Mine', library_id: 'mine', revision: 1 })), { id: 'alpha', title: 'Alpha', trigger: 'al', library: 'Mine', library_id: 'mine', revision: 1 }, { id: 'alpine', title: 'Alpine', trigger: 'alp', library: 'Mine', library_id: 'mine', revision: 1 }];
 	let closed = 0;
 	dom.window.close = () => { closed++; };
-	globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { sendMessage: async message => ({ ok: true, value: message.type === 'status' ? { connected: true, bridgeVerified: true } : message.type === 'snapshot' ? { items } : message.type === 'prepare' ? { item: { content: { type: 'plain_text' } }, rendered: { text: message.id, fields: [] } } : message.type === 'ai-request' ? { status: { enabled: false, effective: {} } } : message.type === 'usage' ? {} : assert.fail('Unexpected request: ' + message.type) }), openOptionsPage: async () => {} } };
+	globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { sendMessage: async message => ({ ok: true, value: message.type === 'status' ? { connected: true, bridgeVerified: true } : message.type === 'snapshot' ? { items } : message.type === 'prepare' ? { item: { library_id: 'mine', revision: 1, content: { type: 'plain_text' } }, rendered: { text: message.id, fields: [] } } : message.type === 'ai-request' ? { status: { enabled: false, effective: {} } } : message.type === 'usage' ? {} : assert.fail('Unexpected request: ' + message.type) }), openOptionsPage: async () => {} } };
 	await import('../dist/popup.js?ui=' + randomUUID());
 	await tick();
 	const search = document.querySelector('#search');
@@ -211,7 +211,7 @@ for (const url of ['https://docs.google.com/document/d/example/edit', 'about:bla
 	} finally { dom.window.close(); }
 });
 
-async function copyPopup(rendered, type = 'plain_text', write = async () => {}) {
+async function copyPopup(rendered, type = 'plain_text', write = async () => {}, revision = () => 1) {
 	const dom = page('popup');
 	const messages = [];
 	const writes = [];
@@ -222,11 +222,11 @@ async function copyPopup(rendered, type = 'plain_text', write = async () => {}) 
 	globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { sendMessage: async message => {
 		messages.push(message);
 		if (message.type === 'status') return { ok: true, value: { connected: true, bridgeVerified: false } };
-		if (message.type === 'snapshot') return { ok: true, value: { items: [{ id: 'copy', title: 'Copy', library: 'Mine' }] } };
+		if (message.type === 'snapshot') return { ok: true, value: { items: [{ id: 'copy', title: 'Copy', library: 'Mine', library_id: 'mine', revision: 1 }] } };
 		if (message.type === 'ai-request') { assert.equal(message.path, '/settings'); return { ok: true, value: { status: { enabled: false, effective: {} } } }; }
 		if (message.type === 'usage') return { ok: true, value: {} };
 		assert.equal(message.type, 'prepare', 'copy must never send page insertion messages');
-		return { ok: true, value: { item: { content: { type } }, rendered: typeof rendered === 'function' ? rendered(message) : rendered } };
+		return { ok: true, value: { item: { library_id: 'mine', revision: revision(message), content: { type } }, rendered: typeof rendered === 'function' ? rendered(message) : rendered } };
 	} } };
 	await import('../dist/popup.js?ui=' + randomUUID());
 	await tick();
@@ -366,4 +366,13 @@ test('AI results use library IDs and refresh old cached revisions before copying
 	assert.deepEqual(copied, ['copied']);
 	assert.match(document.querySelector('#status').textContent, /changed/);
 	dom.window.close();
+});
+
+test('copy stops when the selected revision changes after preview', async () => {
+ const fixture = await copyPopup({ text: 'Changed', fields: [] }, 'plain_text', undefined, message => message.preview ? 1 : 2);
+ fixture.click();
+ await tick();
+ assert.deepEqual(fixture.writes, []);
+ assert.equal(fixture.closed(), 0);
+ assert.match(document.querySelector('#status').textContent, /snippet changed/);
 });

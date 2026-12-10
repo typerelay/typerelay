@@ -32,7 +32,7 @@ async function clear() {
 	const version = ++connection.version;
 	refreshJob = null; syncJob = null;
 	await connection.write(version, async () => {
-		await chrome.storage.local.remove(['tokens', 'items', 'cursor', 'account', 'lastSync', 'statisticsIdentity']);
+		await chrome.storage.local.remove(['tokens', 'items', 'cursor', 'prunedAssetCursor', 'account', 'lastSync', 'statisticsIdentity']);
 		await usage.retain(null);
 		await caches.delete('typerelay-assets-v1');
 	});
@@ -124,7 +124,7 @@ async function sync() {
 	if (syncJob) return syncJob;
 	const version = connection.version;
 	syncJob = (async () => {
-		const stored = await chrome.storage.local.get(['items', 'cursor']);
+		const stored = await chrome.storage.local.get(['items', 'cursor', 'prunedAssetCursor']);
 		const cursor = resolveCursor(stored);
 		const response = await request(`/api/v2/sync?cursor=${cursor}`);
 		const snapshot = await response.json();
@@ -138,9 +138,14 @@ async function sync() {
 		}
 		const items = mergeItems(Array.isArray(stored.items) ? stored.items : [], snapshot);
 		const statisticsIdentity = snapshot.statistics_identity ? { server: origin, account: snapshot.statistics_identity.account, user: snapshot.statistics_identity.user } : null;
-		await connection.write(version, async () => { await chrome.storage.local.set({ items, cursor: snapshot.cursor, lastSync: Date.now(), statisticsIdentity }); await usage.retain(statisticsIdentity); });
+		const prune = cursor === 0 || snapshot.resync || snapshot.cursor !== stored.prunedAssetCursor || items.length !== stored.items?.length || snapshot.libraries.length > 0;
+		await connection.write(version, async () => { await chrome.storage.local.set({ items, cursor: snapshot.cursor, lastSync: Date.now(), statisticsIdentity, ...(prune && { prunedAssetCursor: null }) }); await usage.retain(statisticsIdentity); });
+		if (prune) {
+			const referenced = new Set(items.flatMap(item => item.content?.assets || []));
+			for (const key of await cache.keys()) if (!referenced.has(key.url.split('/').at(-1))) await connection.write(version, () => cache.delete(key));
+			await connection.write(version, () => chrome.storage.local.set({ prunedAssetCursor: snapshot.cursor }));
+		}
 		await usage.flush().catch(() => undefined);
-		if (cursor === 0 || snapshot.resync === true) for (const key of await cache.keys()) if (!ids.has(key.url.split('/').at(-1))) await connection.write(version, () => cache.delete(key));
 		await connection.write(version, () => chrome.storage.session.remove('browserAuthError'));
 		return { count: items.length, cursor: snapshot.cursor };
 	})().finally(() => { if (version === connection.version) syncJob = null; });

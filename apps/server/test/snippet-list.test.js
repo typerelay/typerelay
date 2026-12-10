@@ -241,3 +241,33 @@ test('reused form and Save carry the active Managani feature and section', async
 
 	} finally { dom.window.close(); }
 });
+
+test('a poll preserves concurrently updated libraries and refreshes personal rows only on cursor changes', async () => {
+ const dom = new JSDOM('<div id="libraries"></div>', { runScripts: 'outside-only' });
+ try {
+  const source = (await readFile('./public/app.js', 'utf8')).replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;');
+  dom.window.eval(source);
+  const client = Object.create(dom.window.TypeRelay.prototype);
+  const libraries = new Map(['updated', 'revoked'].map(_id => [_id, { _id, revision: 1 }]));
+  Object.assign(client, { libraries, tombstones: new Map(), cursor: 0, syncSelection() {} });
+  let presentationCalls = 0;
+  let cursor = 0;
+  client.request = async path => {
+   if (path === 'personal-abbreviations') {
+    presentationCalls++;
+    return { personal_fragments: [], personal_sequence: cursor };
+   }
+   return { libraries: [], conflicts: [], accessible: [...libraries.keys()].filter(id => id === 'created' || cursor > 0), cursor, capabilities: { personal_abbreviations: true } };
+  };
+  const polling = client.poll();
+  libraries.set('created', { _id: 'created', revision: 1 });
+  libraries.set('updated', { _id: 'updated', revision: 2 });
+  await polling;
+  assert.deepEqual([...libraries.keys()], ['updated', 'created']);
+  assert.equal(presentationCalls, 1);
+  cursor++;
+  await client.poll();
+  await client.poll();
+  assert.equal(presentationCalls, 2);
+ } finally { dom.window.close(); }
+});

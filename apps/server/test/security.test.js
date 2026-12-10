@@ -353,9 +353,14 @@ test('signup cleanup retains a solo owner with a paid subscription or an outstan
 		await Member.create({ account: account._id, user: user._id, role: 'owner' });
 		await AdminAccounts.expireUnconfirmed();
 		const retained = await User.findById(user._id).lean();
-		assert.equal(retained.email_confirmation_retained, true);
+		assert.equal(retained.email_confirmation_retained, billing.stripe_subscription_id ? true : undefined);
 		assert.equal(retained.deletion?.requested_at, undefined);
 		assert.equal((await Account.findById(account._id).lean()).deletion?.requested_at, undefined);
+		if (billing.checkout) {
+			await Account.updateOne({ _id: account._id }, { $unset: { 'billing.checkout': '' } });
+			await AdminAccounts.expireUnconfirmed(new Date(retained.email_confirm_by.getTime() + 1));
+			assert.ok((await User.findById(user._id).lean()).deletion?.requested_at);
+		}
 	}
 });
 

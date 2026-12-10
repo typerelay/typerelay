@@ -11,9 +11,13 @@ If a billing action reports that billing changed, refresh Subscription and retry
 
 Free includes one person, 250 active snippets, one active library, and one connected machine. API and MCP access require Pro or Team. Pro costs $4 USD or €4 EUR per user per month for 1–5 users, including the owner. Team costs $8 USD or €8 EUR per user per month with no plan user cap. The US app bills in USD and the EU app bills in EUR. Both paid plans include sharing, team management, team statistics and private web AI; local AI is available on all plans. Team accounts in the US can add brand assets and custom domains. Trashed content does not count until restored; existing data is retained after a downgrade.
 
+If you are over the Free snippet limit after a downgrade, you can edit existing snippets and move them to Trash. Add or restore snippets once you have room.
+
 Both paid plans start at one purchased seat. Pending invitations reserve seats. Purchase enough seats in Subscription before inviting or adding people. An active Pro trial allows up to five users. Seat reductions and Team-to-Pro changes take effect at renewal after current members and invitations fit the target.
 
 Scheduled reductions reserve the future capacity immediately. Cancel a scheduled change in Subscription before choosing another plan or seat count. Stripe confirms upgrades using the exact plan and seat count selected in TypeRelay. The general customer portal manages invoices, payment details, billing details, and cancellation; plan and seat selection starts in TypeRelay.
+
+Confirm your email address before opening paid Checkout. If payment is incomplete, your existing no-card trial continues until its original expiry.
 
 Opening Checkout reserves its selected capacity during a trial. Finish the existing checkout or cancel it in Subscription before choosing another quantity. The reservation also clears if checkout expires or its subscription is canceled or expires before activation. You can then start a new checkout.
 

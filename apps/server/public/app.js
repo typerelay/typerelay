@@ -767,6 +767,7 @@ class TypeRelay {
 		if (this.polling) return;
 		this.polling = true;
 		try {
+		const atStart = new Map(this.libraries);
 		const result = await this.request('sync?cursor=' + this.cursor);
 		for (const library of result.libraries) {
 			if (library.state !== "active") { await this.apply({ library }); continue; }
@@ -776,12 +777,13 @@ class TypeRelay {
 			const detail = await this.request('library-view/' + library._id);
 			await this.apply(detail);
 		}
-		for (const id of this.libraries.keys()) if (!result.accessible.includes(id)) await this.apply({ library: { ...this.libraries.get(id), deleted: true } });
+		const accessible = new Set(result.accessible);
+		for (const [id, prior] of atStart) if (!accessible.has(id) && this.libraries.get(id) === prior) await this.apply({ library: { ...prior, deleted: true } });
 		const conflicts = new Set(result.conflicts.map(conflict => conflict._id));
 		document.querySelectorAll('[data-conflict]').forEach(node => { if (!conflicts.has(node.dataset.conflict)) node.remove(); });
 		for (const conflict of result.conflicts) if (!document.querySelector('[data-conflict="' + conflict._id + '"]')) this.update('[data-conflict="' + conflict._id + '"]', '#conflicts', await this.request('fragments/conflict/' + conflict._id, 'GET', null, true));
 		if (document.querySelector('#trash')?.classList.contains('show')) await this.loadTrash();
-		if (result.capabilities?.personal_abbreviations) await this.apply(await this.request('personal-abbreviations'));
+		if (result.capabilities?.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence)) await this.apply(await this.request('personal-abbreviations'));
 		this.cursor = result.cursor;
 		} finally { this.polling = false; }
 	}

@@ -5,3 +5,10 @@ declare module '@server/public/template-editor.js' { export const TemplateEditor
 declare module '@server/public/server-region.js' {
  export const hostedServers: Readonly<Record<"us" | "eu", string>>;
 }
+declare module '@server/browser/image-sources.js' {
+ export class ImageSources {
+  constructor(markdown: string, parsed: unknown[]);
+  sources: Map<string, string | null>;
+  rewrite(replacements: Map<string, string>): string;
+ }
+}

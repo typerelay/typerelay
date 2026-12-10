@@ -6,6 +6,7 @@ import { App } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import { Network } from '@capacitor/network';
 import { hostedServers } from '@server/public/server-region.js';
+import { ImageSources } from '@server/browser/image-sources.js';
 import { RichEditor } from '@server/browser/rich-editor.js';
 import { TemplateRuntime } from '@server/public/template-runtime.js';
 import { TemplateEditor } from '@server/public/template-editor.js';
@@ -206,9 +207,13 @@ export class MobileApp {
    const storedKind = selectedKind === 'plain_text' && dynamic ? 'template' : selectedKind;
    const entry = { trigger: MobileApp.input('trigger').value, title: MobileApp.input('title').value, type: storedKind, language: MobileApp.input('language').value, replace, variables };
    if (selectedKind === 'rich_text') {
-    const preview = await Native.call('render', { content: { type: selectedKind, version: 2, markdown: entry.replace, variables: entry.variables }, preview: true });
-    const images = new DOMParser().parseFromString(preview.html, 'text/html').querySelectorAll('img[src]');
-    for (const url of new Set([...images].map(image => image.getAttribute('src')!).filter(url => /^(https?:|data:image\/(png|jpeg|webp|gif);base64,)/i.test(url)))) { const asset = /^https?:/i.test(url) ? await MobileApp.remoteImage('assets/remote', { url }) : await Native.call('asset_import', { base64: url.slice(url.indexOf(',') + 1) }); entry.replace = entry.replace.replaceAll(url, `typerelay-asset:${asset.id}`).replaceAll(url.replaceAll('&', '&amp;'), `typerelay-asset:${asset.id}`); }
+    const images = new ImageSources(entry.replace, await TemplateRuntime.call('rich_text_images', entry.replace));
+    const replacements = new Map<string, string>();
+    for (const [source, remote] of images.sources) {
+     const asset = remote ? await MobileApp.remoteImage('assets/remote', { url: remote }) : await Native.call('asset_import', { base64: source.slice(source.indexOf(',') + 1) });
+     replacements.set(source, `typerelay-asset:${asset.id}`);
+    }
+    entry.replace = images.rewrite(replacements);
     if (MobileApp.richView && entry.replace !== MobileApp.richView.content()) { MobileApp.richView.editor.commands.setContent(entry.replace, { contentType: 'markdown' }); await MobileApp.persistDraft(); }
    }
    await Native.call('save', { ...MobileApp.editing, entry }); MobileApp.editing = null; MobileApp.editorDirty = false; await Native.call('draft', { draft: null });

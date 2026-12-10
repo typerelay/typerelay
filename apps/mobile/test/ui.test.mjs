@@ -204,3 +204,30 @@ test('saving locks the editor and dismissal until completion or failure', async 
   assert.equal(editor.inert, false); assert.equal(modal.dispatchEvent(new dom.window.Event('hide.bs.modal', { cancelable: true })), true);
  } finally { dom.window.close(); }
 });
+
+test('saving a mobile rich snippet caches the image and preserves the same URL in text and links', async () => {
+ const dom = new JSDOM('<div id="editor-content"></div>', { runScripts: 'outside-only' });
+ try {
+  const url = 'https://example.test/picture';
+  const prefix = '🌲 ' + url + '\n\n[Original](' + url + ') ';
+  const markdown = prefix + '![Tree](' + url + ')';
+  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const save = source.slice(source.indexOf(' static save ='), source.indexOf(' static async use('));
+  const calls = [];
+  dom.window.ImageSources = (await import('../../server/browser/image-sources.js')).ImageSources;
+  dom.window.TemplateRuntime = { call: async (operation, input) => {
+   assert.equal(operation, 'rich_text_images');
+   assert.equal(input, markdown);
+   return [{ html: '<img src="' + url + '" alt="Tree">', label: 'Tree', start: Buffer.byteLength(prefix), end: Buffer.byteLength(markdown) }];
+  } };
+  dom.window.Native = { call: async (action, request) => { if (action === 'save') calls.push(request.entry.replace); } };
+  dom.window.Modal = { getInstance: () => null };
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return { value: id === "snippet-type" ? "rich_text" : "" }; } static async persistDraft() {} static async load() {} static switchScreen() {} static toast() {} static async sync() {} ' + save + '}'));
+  const app = dom.window.MobileApp;
+  app.template = { content: async () => ({}) };
+  app.richView = { pending: [], content: () => markdown, editor: { commands: { setContent() {} } } };
+  app.remoteImage = async (path, request) => { assert.equal(request.url, url); return { id: 'asset' }; };
+  await app.save();
+  assert.deepEqual(calls, [prefix + '![Tree](typerelay-asset:asset)']);
+ } finally { dom.window.close(); }
+});

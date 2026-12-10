@@ -18,6 +18,8 @@ The trigger prefix, panel shortcut and launch-at-login setting are local to each
 
 Downloaded libraries receive an available local name when their server name is already in use. Existing local libraries are retained.
 
+A synchronized library can hold up to 1 MiB of serialized snippet data. If an import or move exceeds this limit, split the snippets between libraries. Resolve pending conflicts before moving a snippet to a library with additional editors.
+
 ## Connect a machine
 
 In the desktop panel, open **Settings → Sync**, select [your US, EU, or Custom server](/guide/accounts#choose-your-server) and choose **Authenticate**. Sign in in the browser, select an account and approve the device. The connection uses short-lived access tokens and a rotating refresh token stored in the private local sync directory.

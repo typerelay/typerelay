@@ -11,7 +11,7 @@ class Fixture {
 		fixture.snapshot = { protocol: 6, cursor: 1, libraries: [{ _id: 'library', name: 'Private', state: 'active', snippets: [{ id: 'snippet', state: 'active', title: 'Private', content: { type: 'plain_text', text: 'Private text' } }] }] };
 		const storage = data => ({ get: async keys => keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
 		globalThis.chrome = { storage: { local: storage(fixture.data), session: storage(fixture.session) }, runtime: { onMessage: { addListener: listener => { fixture.listener = listener; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }, getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { onUpdated: { addListener: listener => { fixture.update = listener; } }, remove: async () => {}, query: async () => [] }, alarms: { onAlarm: { addListener() {} } } };
-		globalThis.caches = { delete: async () => { fixture.cache.clear(); }, open: async () => ({ match: async key => fixture.cache.get(key), put: async (key, value) => { await fixture.beforeCache?.(); fixture.cache.set(key, value); }, keys: async () => [...fixture.cache.keys()].map(url => ({ url })), delete: async key => fixture.cache.delete(key) }) };
+		globalThis.caches = { delete: async () => { fixture.cache.clear(); }, open: async () => ({ match: async key => fixture.cache.get(key), put: async (key, value) => { await fixture.beforeCache?.(); fixture.cache.set(key, value); }, keys: async () => [...fixture.cache.keys()].map(url => ({ url })), delete: async key => fixture.cache.delete(key.url ?? key) }) };
 		globalThis.fetch = async url => {
 			fixture.requests.push(url);
 			if (url.endsWith('/oauth/token')) return fixture.tokens ? fixture.tokens() : Response.json({ access_token: 'renewed', refresh_token: 'renewed-refresh', expires_in: 900 });
@@ -137,4 +137,19 @@ test('disconnect drains an in-flight usage write before deleting the old queue',
  const recording=f.send('usage',{event:{event_id:'late',identity,library:'library'}});await reached.promise;
  const disconnecting=f.send('disconnect');await new Promise(resolve=>setImmediate(resolve));release.resolve();
  await recording;assert.equal((await disconnecting).ok,true);assert.equal(f.data['usage-late'],undefined);
+});
+
+test('an incremental permission change prunes only unreferenced cached images', async () => {
+ const f = await Fixture.start();
+ const [privateId, sharedId] = ['a'.repeat(64), 'b'.repeat(64)];
+ const library = f.snapshot.libraries[0];
+ Object.assign(library.snippets[0], { revision: 1 });
+ library.snippets[0].content.assets = [privateId, sharedId];
+ f.snapshot.libraries.push({ ...library, _id: 'remaining', snippets: [{ ...library.snippets[0], id: 'other', content: { assets: [sharedId] } }] });
+ assert.equal((await f.send('sync')).ok, true);
+ assert.equal(f.cache.size, 2);
+ f.snapshot = { protocol: 6, cursor: 2, libraries: [], accessible: ['remaining'] };
+ assert.equal((await f.send('sync')).ok, true);
+ assert.ok(f.requests.some(url => url.endsWith('/sync?cursor=1')));
+ assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [sharedId]);
 });
