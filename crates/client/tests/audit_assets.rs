@@ -60,7 +60,7 @@ fn sync_only_transfers_pending_references_and_checks_each_account() {
     let root = tempfile::tempdir().unwrap(); let directory = root.path().join("data"); let db = Database::open(&directory).unwrap(); let id = image(&db, 1); let private_id = image(&db, 2);
     db.import("Private", &json!({"matches":[{"trigger":"private","type":"rich_text","replace":format!("![](typerelay-asset:{private_id})")}]}).to_string()).unwrap();
     db.import("Selected", &json!({"matches":[{"trigger":"selected","type":"rich_text","replace":format!("![](typerelay-asset:{id})")}]}).to_string()).unwrap();
-    assert!(db.pending_asset_ids().unwrap().is_empty()); db.enroll("Selected").unwrap(); assert_eq!(db.pending_asset_ids().unwrap(), vec![id.clone()]);
+    assert!(db.pending_asset_ids(db.latest_pending_seq().unwrap()).unwrap().is_empty()); db.enroll("Selected").unwrap(); assert_eq!(db.pending_asset_ids(db.latest_pending_seq().unwrap()).unwrap(), vec![id.clone()]);
     // An earlier account's uploaded flag must never suppress the current account's presence check.
     for account in ["first", "second", "present", "complete"] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let server = format!("http://{}", listener.local_addr().unwrap()); let expected = id.clone();

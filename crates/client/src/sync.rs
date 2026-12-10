@@ -119,8 +119,8 @@ impl Sync {
     }
     fn download_assets(&self, credentials: &Credentials, db: &Database, response: &Value) -> Result<()> { for metadata in response["assets"].as_array().into_iter().flatten() { self.download_asset(credentials, db, metadata)?; } Ok(()) }
 
-    fn upload_assets(&self, credentials: &mut Credentials, db: &Database) -> Result<()> {
-        for ids in db.pending_asset_ids()?.chunks(1000) {
+    fn upload_assets(&self, credentials: &mut Credentials, db: &Database, last_seq: i64) -> Result<()> {
+        for ids in db.pending_asset_ids(last_seq)?.chunks(1000) {
             let presence = self.request(credentials, reqwest::Method::POST, "assets/presence", Some(&json!({"ids":ids})))?;
             let missing = presence["missing"].as_array().context("Missing asset presence result")?;
             for id in ids {
@@ -241,8 +241,10 @@ impl Sync {
 		self.download_assets(credentials,&db,&response)?;
         db.apply(&response, None)?;
         db.set_meta("sync_protocol", &json!(6))?;
-		self.upload_assets(credentials,&db)?;
-        while let Some((seq, mut operation)) = db.next_pending()? {
+        // Operations queued during network I/O may reference assets that have not been staged.
+        let last_seq = db.latest_pending_seq()?;
+        self.upload_assets(credentials, &db, last_seq)?;
+        while let Some((seq, mut operation)) = db.next_pending()? && seq <= last_seq {
             let id = operation["library"].as_str().context("Missing library")?;
 			let result=if operation["kind"]=="merge_synced"{(||->Result<Value>{if operation.get("trash_body").is_none(){let moved=self.request(credentials,reqwest::Method::POST,"snippets/batch",Some(&operation["move_body"]))?;db.apply(&moved,None)?;let source=operation["source"].as_str().context("Missing merge source")?;let library=moved["libraries"].as_array().and_then(|rows|rows.iter().find(|library|library["_id"]==source)).context("Merge response omitted source library")?;operation["trash_body"]=json!({"operation_id":operation["trash_operation_id"],"target":{"type":"library","id":source,"library":source,"revision":library["revision"]},"action":"trash"});db.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1",rusqlite::params![seq,operation.to_string()])?;}self.request(credentials,reqwest::Method::POST,"trash/action",Some(&operation["trash_body"]))})()}else{let path=match operation["kind"].as_str(){Some("personal")=>format!("snippets/{}/personal-abbreviation",operation["snippet"].as_str().context("Missing snippet")?),Some("create")=>"libraries".to_owned(),Some("edit"|"merge_local")=>format!("libraries/{id}/snippets"),Some("trash")=>"trash/action".into(),Some("batch")=>"snippets/batch".into(),Some("resolve")=>format!("conflicts/{}",operation["conflict"].as_str().context("Missing conflict")?),_=>anyhow::bail!("Unknown pending operation")};self.request(credentials,reqwest::Method::POST,&path,Some(&operation["body"]))};
             match result {
@@ -336,6 +338,67 @@ impl Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assets_for_edits_queued_during_sync_are_staged_next_cycle() {
+        use crate::config::Match;
+        let root = tempfile::tempdir().unwrap(); let directory = root.path().join("snippets");
+        let db = Database::open(&directory).unwrap();
+        let id = "0123456789abcdef01234567";
+        let mut remote = json!({"_id":id,"name":"Mine","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","trigger":"one","content":{"version":1,"type":"plain_text","text":"Original"},"revision":1,"state":"active","position":0}]});
+        db.apply(&json!({"libraries":[remote]}), None).unwrap();
+        db.edit(&db.editor_id(id).unwrap(), Some(0), Some(Match { trigger:"one".into(), replace:"Edited".into(), ..Default::default() })).unwrap();
+        let bytes = b"local asset bytes"; let asset = format!("{:x}", Sha256::digest(bytes));
+        db.put_asset(&json!({"id":asset,"mime_type":"image/png","source_urls":[]}), bytes, false).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let server = format!("http://{}", listener.local_addr().unwrap());
+        let worker_directory = directory.clone();
+        let worker = std::thread::spawn(move || {
+            for index in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut line = String::new(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                let path = line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                let mut length = 0; loop {
+                    line.clear(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") { length = value.trim().parse().unwrap(); }
+                }
+                let mut body = vec![0;length]; reader.read_exact(&mut body).unwrap();
+                let result = match index {
+                    0 | 2 | 3 | 7 => { assert!(path.starts_with("GET /api/v2/sync?")); json!({"protocol":6,"cursor":remote["revision"],"libraries":[remote],"accessible":[id],"assets":[],"conflicts":[]}) },
+                    1 | 6 => {
+                        assert_eq!(path, format!("POST /api/v2/libraries/{id}/snippets"));
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        let change = &body["changes"][0];
+                        if index == 1 {
+                            let db = Database::open(&worker_directory).unwrap();
+                            db.edit(&db.editor_id(id).unwrap(), None, Some(Match { trigger:"image".into(), kind:"rich_text".into(), replace:format!("New ![](typerelay-asset:{asset})"), ..Default::default() })).unwrap();
+                            remote["records"][0]["content"] = change["value"]["content"].clone();
+                            remote["records"][0]["revision"] = json!(2);
+                            remote["revision"] = json!(2);
+                        } else {
+                            assert_eq!(change["value"]["content"]["assets"], json!([asset]));
+                            remote["records"].as_array_mut().unwrap().push(json!({"id":change["id"],"trigger":"image","content":change["value"]["content"],"revision":1,"state":"active","position":1}));
+                            remote["revision"] = json!(3);
+                        }
+                        json!({"library":remote,"conflicts":[]})
+                    },
+                    4 => { assert_eq!(path,"POST /api/v2/assets/presence"); assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ids"], json!([asset])); json!({"missing":[asset],"assets":[]}) },
+                    5 => { assert_eq!(path,format!("PUT /api/v2/assets/{asset}")); assert_eq!(body, bytes); json!({}) },
+                    _ => unreachable!(),
+                };
+                let body = result.to_string(); write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let sync = Sync::new(root.path().into(), directory).unwrap();
+        let mut credentials = Credentials { server, access_token:"access".into(), refresh_token:String::new(), account:None, device:None };
+        sync.cycle_authenticated(&mut credentials).unwrap();
+        assert_eq!(db.pending_count().unwrap(), 1);
+        sync.cycle_authenticated(&mut credentials).unwrap();
+        worker.join().unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert!(db.recovery().unwrap().is_empty());
+        assert_eq!(db.editor_id(id).unwrap().entries.len(), 2);
+    }
     #[test]
     fn rejected_edit_is_recovered_and_fresh_assets_download_before_apply() {
         let root=tempfile::tempdir().unwrap(); let directory=root.path().join("snippets"); let db=Database::open(&directory).unwrap();

@@ -182,6 +182,35 @@ impl Database {
 	fn sync_value(record:&Value)->Option<Value>{(record["state"]=="active").then(||json!({"trigger":record["trigger"],"title":record.get("title").cloned().unwrap_or(Value::Null),"content":record["content"]}))}
 	fn preserve_collision(&self,id:&str)->Result<()> {let replacement=Uuid::new_v4().to_string();self.remap(id,&replacement)?;let mut library=self.library(&replacement)?;library["_id"]=json!(replacement);self.connection.execute("UPDATE libraries SET data=?2,synced=0,version=version+1 WHERE id=?1",params![replacement,library.to_string()])?;Ok(())}
 	fn finish_local_merge(&self,id:&str)->Result<()> {let mut library=self.library(id)?;if library["state"]!="active"{return Ok(());}Self::mark_trash(&mut library,true);library["revision"]=json!(library["revision"].as_i64().unwrap_or(0)+1);self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1",params![id,library.to_string()])?;Ok(())}
+    fn rekey_detached_move(&self, snippet: &str, destination: &str) -> Result<String> {
+        // The server keeps the original ID. Preserve the independent local move before applying its record.
+        let replacement = Uuid::new_v4().to_string();
+        self.connection.execute("UPDATE snippets SET id=?2,data=json_set(data,'$.id',?2) WHERE id=?1", params![snippet,replacement])?;
+        self.connection.execute("UPDATE snippet_assets SET snippet=?2 WHERE snippet=?1", params![snippet,replacement])?;
+        self.connection.execute("UPDATE tui_drafts SET data=json_set(data,'$.file.ids[0]',?2) WHERE json_extract(data,'$.file.id')=?3 AND json_extract(data,'$.file.ids[0]')=?1", params![snippet,replacement,destination])?;
+        self.connection.execute("UPDATE tui_drafts SET data=json_set(data,'$.origin_snippet',?2) WHERE json_extract(data,'$.origin_library')=?3 AND json_extract(data,'$.origin_snippet')=?1", params![snippet,replacement,destination])?;
+        self.connection.execute("UPDATE recovery SET snippet=?2 WHERE snippet=?1 AND library=?3", params![snippet,replacement,destination])?;
+        Ok(replacement)
+    }
+    fn remap_pending_snippets(&self, last_seq: i64, replacements: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        if replacements.is_empty() { return Ok(()); }
+        for (seq, mut operation) in self.pending()?.into_iter().take_while(|(seq, _)| *seq <= last_seq) {
+            let mut changed = false;
+            for path in ["/body/snippets", "/body/changes", "/body/items", "/move_body/items", "/records"] {
+                for row in operation.pointer_mut(path).and_then(Value::as_array_mut).into_iter().flatten() {
+                    let Some(replacement) = row["id"].as_str().and_then(|id| replacements.get(id)) else { continue; };
+                    if row["base"]["id"] == row["id"] { row["base"]["id"] = json!(replacement); }
+                    row["id"] = json!(replacement);
+                    changed = true;
+                }
+            }
+            for path in ["/body/target/id", "/snippet"] {
+                if let Some(value) = operation.pointer_mut(path) && let Some(replacement) = value.as_str().and_then(|id| replacements.get(id)) { *value = json!(replacement); changed = true; }
+            }
+            if changed { self.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", params![seq,operation.to_string()])?; }
+        }
+        Ok(())
+    }
 	pub fn reconcile_detached(&self,response:&Value,server:&str,account:Option<&str>)->Result<()> {
 		let Some(mut detached)=self.meta("detached")? else{return Ok(());};
 		let provenance=detached["server"]==server&&!detached["account"].as_str().is_some_and(|stored|account!=Some(stored));
@@ -192,6 +221,11 @@ impl Database {
 		let backup=self.directory.parent().context("Missing configuration directory")?.join("backups").join(format!("reconnect-{}",Uuid::new_v4()));
 		fs::create_dir_all(&backup)?;self.connection.backup(rusqlite::MAIN_DB,backup.join("typerelay.sqlite"),rusqlite::backup::NO_PROGRESS)?;
 		let transaction=rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
+		let purged: std::collections::BTreeSet<_> = response["tombstones"].as_array().into_iter().flatten().filter_map(|record| record["id"].as_str()).collect();
+        let last_seq = self.latest_pending_seq()?;
+        let mut statement = self.connection.prepare("SELECT DISTINCT json_extract(entry.value,'$.id') FROM outbox, json_each(operation,'$.body.snippets') entry WHERE json_extract(operation,'$.kind')='create' AND json_type(entry.value,'$.id')='text'")?;
+        let enrolling = statement.query_map([], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+        let mut replacements = std::collections::BTreeMap::new();
 		let mut moved=std::collections::BTreeSet::new();
 		if provenance {let mut bases=std::collections::BTreeMap::new();let mut locals=std::collections::BTreeMap::new();for library in &matched{let exists:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM base_libraries WHERE id=?1)",[library],|row|row.get(0))?;if !exists{continue;}let mut statement=self.connection.prepare("SELECT data FROM base_snippets WHERE library=?1")?;for text in statement.query_map([library],|row|row.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?{let record:Value=serde_json::from_str(&text)?;if let Some(id)=record["id"].as_str(){bases.insert(id.to_owned(),(library.clone(),record));}}for record in self.records(library)?{if let Some(id)=record["id"].as_str(){locals.insert(id.to_owned(),(library.clone(),record));}}}for (id,(source,base)) in &bases{let Some((destination,local))=locals.get(id).filter(|(_,record)|Self::sync_value(record).is_some())else{continue;};if source==destination{continue;}let mut item=json!({"id":id,"base_revision":base["revision"]});if Self::sync_value(base)!=Self::sync_value(local){item["value"]=Self::sync_value(local).unwrap();}self.queue(&json!({"kind":"batch","library":source,"records":[base],"body":{"operation_id":Uuid::new_v4().to_string(),"action":"move","source_library":source,"destination_library":destination,"items":[item]}}))?;moved.insert(id.clone());}}
 		for id in &matched {
@@ -199,12 +233,21 @@ impl Database {
 			if !provenance||base_library.is_none(){self.preserve_collision(id)?;continue;}let base_library:Value=serde_json::from_str(base_library.as_ref().unwrap())?;
 			let mut statement=self.connection.prepare("SELECT data FROM base_snippets WHERE library=?1")?;
 			let bases=statement.query_map([id],|row|row.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?.into_iter().map(|text|serde_json::from_str::<Value>(&text)).collect::<std::result::Result<Vec<_>,_>>()?;
+            for base in &bases {
+                let snippet = base["id"].as_str().context("Missing detached snippet ID")?;
+                if moved.contains(snippet) || purged.contains(snippet) { continue; }
+                let destination: Option<(String, bool)> = self.connection.query_row("SELECT snippets.library,libraries.synced FROM snippets JOIN libraries ON libraries.id=snippets.library WHERE snippets.id=?1", [snippet], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+                if let Some((destination, synced)) = destination && !matched.contains(&destination) && (!synced || enrolling.contains(snippet)) {
+                    replacements.insert(snippet.to_owned(), self.rekey_detached_move(snippet, &destination)?);
+                }
+            }
 			let locals=self.records(id)?;let mut record_ids=std::collections::BTreeSet::new();
 			for record in bases.iter().chain(locals.iter()){if let Some(record_id)=record["id"].as_str(){record_ids.insert(record_id.to_owned());}}
 			let mut changes=Vec::new();
-			for record_id in record_ids {if moved.contains(&record_id){continue;}let base=bases.iter().find(|record|record["id"]==record_id);let local=locals.iter().find(|record|record["id"]==record_id);let base_value=base.and_then(Self::sync_value);let local_value=local.and_then(Self::sync_value);if base_value==local_value{continue;}changes.push(json!({"id":record_id,"base_revision":base.and_then(|record|record["revision"].as_i64()),"base":base.cloned().unwrap_or(Value::Null),"value":local_value}));}
+			for record_id in record_ids {if moved.contains(&record_id)||purged.contains(record_id.as_str()){continue;}let base=bases.iter().find(|record|record["id"]==record_id);let local=locals.iter().find(|record|record["id"]==record_id);let base_value=base.and_then(Self::sync_value);let local_value=local.and_then(Self::sync_value);if base_value==local_value{continue;}changes.push(json!({"id":record_id,"base_revision":base.and_then(|record|record["revision"].as_i64()),"base":base.cloned().unwrap_or(Value::Null),"value":local_value}));}
 			if !changes.is_empty(){self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":base_library["revision"],"changes":changes}}))?;}
 		}
+        self.remap_pending_snippets(last_seq, &replacements)?;
 		detached["libraries"]=Value::Array(ids.into_iter().filter(|id|!matched.iter().any(|matched|id==matched)).collect());self.set_meta("detached",&detached)?;self.set_meta("last_reconnect_backup",&json!(backup))?;
 		transaction.commit()?;Ok(())
 	}
@@ -351,6 +394,9 @@ impl Database {
         let Some((seq, text)) = self.connection.query_row("SELECT seq,operation FROM outbox ORDER BY seq LIMIT 1", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).optional()? else { return Ok(None); };
         Ok(Some((seq, serde_json::from_str(&text)?)))
     }
+    pub fn latest_pending_seq(&self) -> Result<i64> {
+        Ok(self.connection.query_row("SELECT COALESCE(MAX(seq),0) FROM outbox", [], |row| row.get(0))?)
+    }
     pub fn has_pending(&self) -> Result<bool> {
         Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM outbox)", [], |row| row.get(0))?)
     }
@@ -360,7 +406,7 @@ impl Database {
 	pub fn put_asset(&self,metadata:&Value,data:&[u8],uploaded:bool)->Result<()> {let id=metadata["id"].as_str().context("Missing asset ID")?;ensure!(id.len()==64&&id.bytes().all(|byte|byte.is_ascii_hexdigit()),"Invalid asset ID");ensure!(data.len()<=2*1048576,"Asset exceeds 2 MiB");self.connection.execute("INSERT INTO assets(id,mime_type,size,width,height,animated,source_urls,data,uploaded,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET mime_type=excluded.mime_type,size=excluded.size,width=excluded.width,height=excluded.height,animated=excluded.animated,source_urls=(SELECT json_group_array(value) FROM (SELECT value FROM json_each(assets.source_urls) WHERE type='text' UNION ALL SELECT DISTINCT value FROM json_each(excluded.source_urls) WHERE type='text' AND value NOT IN (SELECT value FROM json_each(assets.source_urls) WHERE type='text'))),data=excluded.data,uploaded=MAX(assets.uploaded,excluded.uploaded)",params![id,metadata["mime_type"].as_str().context("Missing asset MIME")?,data.len() as i64,metadata["width"].as_i64().unwrap_or(0),metadata["height"].as_i64().unwrap_or(0),metadata["animated"].as_bool().unwrap_or(false),metadata["source_urls"].to_string(),data,uploaded,Utc::now().timestamp()])?;Ok(())}
 	pub fn asset(&self,id:&str)->Result<Option<(Value,Vec<u8>)>> {self.connection.query_row("SELECT mime_type,size,width,height,animated,source_urls,data,uploaded FROM assets WHERE id=?1",[id],|row|{let sources:String=row.get(5)?;Ok((json!({"id":id,"mime_type":row.get::<_,String>(0)?,"size":row.get::<_,i64>(1)?,"width":row.get::<_,i64>(2)?,"height":row.get::<_,i64>(3)?,"animated":row.get::<_,bool>(4)?,"source_urls":serde_json::from_str::<Value>(&sources).unwrap_or(json!([])),"uploaded":row.get::<_,bool>(7)?}),row.get(6)?))}).optional().map_err(Into::into)}
 	pub fn delete_asset(&self,id:&str)->Result<()> {self.connection.execute("DELETE FROM assets WHERE id=?1",[id])?;Ok(())}
-	pub fn pending_asset_ids(&self)->Result<Vec<String>> {let mut statement=self.connection.prepare("SELECT DISTINCT asset.value FROM outbox, json_tree(outbox.operation, '$.body') content, json_each(content.value, '$.assets') asset WHERE content.key='content' AND content.type='object' ORDER BY asset.value")?;Ok(statement.query_map([],|row|row.get(0))?.collect::<std::result::Result<Vec<_>,_>>()?)}
+	pub fn pending_asset_ids(&self, last_seq: i64)->Result<Vec<String>> {let mut statement=self.connection.prepare("SELECT DISTINCT asset.value FROM outbox, json_tree(outbox.operation, '$.body') content, json_each(content.value, '$.assets') asset WHERE outbox.seq<=?1 AND content.key='content' AND content.type='object' ORDER BY asset.value")?;Ok(statement.query_map([last_seq],|row|row.get(0))?.collect::<std::result::Result<Vec<_>,_>>()?)}
     pub fn edit(&self, file: &OpenFile, index: Option<usize>, entry: Option<Match>) -> Result<OpenFile> {
         let transaction = if self.connection.is_autocommit() { Some(rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?) } else { None };
         self.editable(&file.id)?;
@@ -549,14 +595,25 @@ impl Database {
         ensure!(record["state"] == if action == "trash" { "active" } else { "trashed" }, "Item is no longer in the expected state");
         if action == "restore" { ensure!(!Self::expired(&record), "Trash retention expired"); ensure!(whole || library["state"] == "active", "Restore the library first"); }
         let synced = self.synced(id)?;
-        if synced { self.queue(&json!({"kind":"trash","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"target":target,"action":action}}))?; }
+        let local_trash = !whole && record["local_trash"] == true;
+        if synced && !local_trash { self.queue(&json!({"kind":"trash","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"target":target,"action":action}}))?; }
         let mut next = record;
         next["revision"] = json!(next["revision"].as_i64().unwrap_or(0)+1);
         if action == "trash" { Self::mark_trash(&mut next, !synced); }
-        else if action == "restore" { next["state"] = json!("active"); for key in ["trashed_at","trashed_by","expires_at"] { next.as_object_mut().unwrap().remove(key); } }
-        else if synced { next["state"] = json!("purge_pending"); }
+        else if action == "restore" {
+            next["state"] = json!("active"); for key in ["trashed_at","trashed_by","expires_at","local_trash"] { next.as_object_mut().unwrap().remove(key); }
+            if synced && local_trash {
+                // This snippet was in local Trash when the library was enrolled, so the server has no revision for it.
+                next["revision"] = json!(1);
+                self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":1,"changes":[{"id":next["id"],"base_revision":null,"base":null,"value":Self::sync_value(&next)}]}}))?;
+            }
+        }
+        else if synced && !local_trash { next["state"] = json!("purge_pending"); }
         else { self.scrub(id, if whole { None } else { target["id"].as_str() })?; next = json!({"_id":id,"id":target["id"],"state":"purged","revision":next["revision"],"permissions":library["permissions"]}); }
-        if whole { library = next; } else { self.put_record(id, &next)?; library["revision"] = json!(library["revision"].as_i64().unwrap_or(0)+1); }
+        if whole { library = next; } else {
+            self.put_record(id, &next)?;
+            if !(synced && local_trash && action == "purge") { library["revision"] = json!(library["revision"].as_i64().unwrap_or(0)+1); }
+        }
         let name: String = self.connection.query_row("SELECT name FROM libraries WHERE id=?1", [id], |row| row.get(0))?;
         let name = if whole && action == "purge" && !synced { format!("purged-{id}") } else { name };
         self.put_library(&library, &name, synced)?;
@@ -570,6 +627,9 @@ impl Database {
     }
     pub fn cleanup(&self) -> Result<()> {
         let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
+        let mut statement = self.connection.prepare("SELECT library,id FROM snippets WHERE json_extract(data,'$.local_trash')=1 AND julianday(json_extract(data,'$.expires_at'))<=julianday('now')")?;
+        let expired = statement.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (library, id) in expired { self.scrub(&library, Some(&id))?; }
         for mut library in self.libraries()? {
             let id = library["_id"].as_str().unwrap().to_owned();
             if self.synced(&id)? { continue; }
@@ -668,8 +728,9 @@ impl Database {
         let file = self.editor(name)?;
 		ensure!(!self.pending_merge(&file.id)?,"Library merge is pending");
         ensure!(!self.synced(&file.id)?, "Library already enrolled");
+        self.connection.execute("UPDATE snippets SET data=json_set(data,'$.local_trash',json('true')) WHERE library=?1 AND json_extract(data,'$.state')='trashed'", [&file.id])?;
         let records: Vec<Value> = self.records(&file.id)?.into_iter().filter(|record| record["state"] == "active").collect();
-        self.queue(&json!({"kind":"create","library":file.id,"body":{"operation_id":Uuid::new_v4().to_string(),"name":name,"snippets":records}}))?;
+        self.queue(&json!({"kind":"create","library":file.id,"keeps_local_trash":true,"body":{"operation_id":Uuid::new_v4().to_string(),"name":name,"snippets":records}}))?;
         self.connection.execute("UPDATE libraries SET synced=1 WHERE id=?1", [&file.id])?;
         transaction.commit()?;
         Ok(())
@@ -699,10 +760,30 @@ impl Database {
     }
     pub fn record_failed_operation(&self, operation: &Value, reason: &str) -> Result<()> {
         let transaction = if self.connection.is_autocommit() { Some(rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?) } else { None };
-        let recovery_ids = if matches!(operation["kind"].as_str(), Some("merge_local" | "merge_synced")) { Vec::new() } else { self.recover_operation(operation, reason)? };
+        let recovery_ids = match operation["kind"].as_str() {
+            Some("create") => self.cancel_enrollment(operation["library"].as_str().context("Missing local library")?, reason)?,
+            Some("merge_local" | "merge_synced") => Vec::new(),
+            _ => self.recover_operation(operation, reason)?,
+        };
         self.write_last_failure(reason, &recovery_ids)?;
         if let Some(transaction) = transaction { transaction.commit()?; }
         Ok(())
+    }
+    fn cancel_enrollment(&self, library: &str, reason: &str) -> Result<Vec<String>> {
+        // The temporary ID never became a server library. Keep its current local records and pending edits.
+        self.connection.execute("UPDATE libraries SET synced=0,version=version+1 WHERE id=?1", [library])?;
+        let expires = (Utc::now() + Duration::days(30)).to_rfc3339();
+        self.connection.execute("UPDATE libraries SET data=json_set(data,'$.state','trashed','$.expires_at',COALESCE(json_extract(data,'$.expires_at'),?2)) WHERE id=?1 AND json_extract(data,'$.state') IN ('trashed','purge_pending')", params![library,expires])?;
+        self.connection.execute("UPDATE snippets SET data=json_set(data,'$.state','trashed','$.expires_at',COALESCE(json_extract(data,'$.expires_at'),?2)) WHERE library=?1 AND json_extract(data,'$.state') IN ('trashed','purge_pending')", params![library,expires])?;
+        let mut recovered = Vec::new();
+        for (seq, pending) in self.pending()? {
+            if pending["kind"] == "create" { continue; }
+            if pending["library"] != library && pending["body"]["destination_library"] != library && pending["source"] != library && pending["destination"] != library { continue; }
+            // A cross-library move needs review because the other library retains its server baseline.
+            if pending["kind"] == "batch" && pending["body"]["action"] == "move" { recovered.extend(self.recover_operation(&pending, reason)?); }
+            self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
+        }
+        Ok(recovered)
     }
     pub fn recover_operation(&self, operation: &Value, reason: &str) -> Result<Vec<String>> {
         let mut recovery_ids = Vec::new();
@@ -739,6 +820,10 @@ impl Database {
         }
         Ok(())
     }
+    fn clear_server_projection(&self, id: &str) -> Result<()> {
+        self.connection.execute("DELETE FROM snippets WHERE library=?1 AND json_extract(data,'$.state')<>'purged' AND COALESCE(json_extract(data,'$.local_trash'),0)=0", [id])?;
+        Ok(())
+    }
     fn accept_library(&self, remote: &Value) -> Result<()> {
         let id = remote["_id"].as_str().context("Missing library ID")?;
         ensure!(id.len() <= 128 && !id.is_empty(), "Invalid library ID");
@@ -754,8 +839,7 @@ impl Database {
             self.connection.execute("INSERT INTO base_snippets(id,library,data) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET library=excluded.library,data=excluded.data", params![record["id"].as_str().context("Missing snippet ID")?,id,record.to_string()])?;
         }
         self.put_library(&library, &name, true)?;
-        // Keep purged tombstones, replacing only content-bearing records.
-        self.connection.execute("DELETE FROM snippets WHERE library=?1 AND json_extract(data,'$.state')<>'purged'", [id])?;
+        self.clear_server_projection(id)?;
         for record in remote["records"].as_array().context("Missing structured snippet records")? {
             let old: Option<String> = self.connection.query_row("SELECT data FROM snippets WHERE id=?1", [record["id"].as_str().context("Missing snippet ID")?], |row|row.get(0)).optional()?;
             if old.is_some_and(|text| serde_json::from_str::<Value>(&text).is_ok_and(|old| old["state"] == "purged")) { continue; }
@@ -780,7 +864,7 @@ impl Database {
             if let Some(base) = base {
                 let data: Value = serde_json::from_str(&base)?;
                 if data["state"] != "purged" {
-                    self.connection.execute("DELETE FROM snippets WHERE library=?1 AND json_extract(data,'$.state')<>'purged'", [id])?;
+                    self.clear_server_projection(id)?;
                     bases.push((id.clone(), data));
                 }
             }
@@ -806,9 +890,18 @@ impl Database {
                 self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; continue;
             }
             if operation["kind"] == "create" {
+                if operation["keeps_local_trash"] != true {
+                    // An older pending enrollment can still have untouched local Trash at its first sync.
+                    self.connection.execute("UPDATE snippets AS local SET data=json_set(data,'$.local_trash',json('true')) WHERE library=?1 AND json_extract(data,'$.state')='trashed'
+                        AND NOT EXISTS (SELECT 1 FROM json_each(?2) entry WHERE json_extract(entry.value,'$.id')=local.id)
+                        AND NOT EXISTS (SELECT 1 FROM outbox, json_each(operation,'$.body.changes') change WHERE seq>?3 AND json_extract(operation,'$.library')=?1 AND json_extract(change.value,'$.id')=local.id)
+                        AND NOT EXISTS (SELECT 1 FROM outbox, json_each(operation,'$.body.items') item WHERE seq>?3 AND json_extract(operation,'$.body.destination_library')=?1 AND json_extract(item.value,'$.id')=local.id)",
+                        params![id,operation["body"]["snippets"].to_string(),seq])?;
+                    self.connection.execute("UPDATE outbox SET operation=json_set(operation,'$.keeps_local_trash',json('true')) WHERE seq=?1", [seq])?;
+                }
                 library["revision"] = json!(1);
                 self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1", params![id,library.to_string()])?;
-                self.connection.execute("DELETE FROM snippets WHERE library=?1", [id])?;
+                self.clear_server_projection(id)?;
                 if let Some(records) = operation["body"]["snippets"].as_array() { for record in records { self.put_record(id, record)?; } }
                 continue;
             }
@@ -857,6 +950,37 @@ impl Database {
         }
         Ok(())
     }
+    fn apply_snippet_tombstone(&self, library: &str, id: &str, revision: &Value) -> Result<()> {
+        let local: Option<String> = self.connection.query_row("SELECT library FROM snippets WHERE id=?1", [id], |row| row.get(0)).optional()?;
+        self.scrub(local.as_deref().unwrap_or(library), Some(id))?;
+        self.put_record(library, &json!({"id":id,"revision":revision,"state":"purged"}))?;
+        for (seq, mut operation) in self.pending()? {
+            if operation["kind"] == "batch" && operation["body"]["items"].as_array().is_some_and(|items| items.iter().any(|item| item["id"] == id)) {
+                let recovery_ids = self.recover_operation(&operation, "A selected snippet was permanently removed")?;
+                self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
+                self.write_last_failure("A selected snippet was permanently removed; the bulk action was cancelled", &recovery_ids)?;
+                continue;
+            }
+            let merge_removed = operation["kind"] == "merge_synced" && operation["move_body"]["items"].as_array().is_some_and(|items| items.iter().any(|item| item["id"] == id));
+            let target_removed = operation["body"]["target"]["type"] == "snippet" && operation["body"]["target"]["id"] == id;
+            if merge_removed || target_removed {
+                self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
+                continue;
+            }
+            let list = if operation["kind"] == "create" { "snippets" } else { "changes" };
+            let Some(rows) = operation["body"][list].as_array_mut() else { continue; };
+            let before = rows.len();
+            rows.retain(|row| row["id"] != id);
+            if rows.len() == before { continue; }
+            if list == "changes" && rows.is_empty() { self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
+            else {
+                if let Some(records) = operation["records"].as_array_mut() { records.retain(|record| record["id"] != id); }
+                operation["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
+                self.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", params![seq,operation.to_string()])?;
+            }
+        }
+        Ok(())
+    }
     pub fn apply(&self, response: &Value, ack: Option<(i64, &Value)>) -> Result<()> {
         let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
 		let mut merged_source=None;
@@ -877,11 +1001,21 @@ impl Database {
         if let Some(remote) = response.get("library") { self.accept_library(remote)?; }
         if let Some(remotes) = response["libraries"].as_array() { for remote in remotes { self.accept_library(remote)?; } }
 		if let Some(source)=merged_source{self.finish_local_merge(&source)?;}
+        if let Some(ids) = response["purged"].as_array() {
+            for id in ids.iter().filter_map(Value::as_str) {
+                // A library purge supplies no snippet tombstones. The saved baseline identifies copies moved offline.
+                let mut statement = self.connection.prepare("SELECT base_snippets.id,COALESCE(json_extract(snippets.data,'$.revision'),0)+1 FROM base_snippets JOIN snippets USING(id) WHERE base_snippets.library=?1 AND snippets.library<>?1")?;
+                let moved = statement.query_map([id], |row| Ok((row.get::<_,String>(0)?, row.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                for (snippet, revision) in moved { self.apply_snippet_tombstone(id, &snippet, &json!(revision))?; }
+                self.scrub(id, None)?;
+                self.connection.execute("UPDATE libraries SET data=?2,name='purged-'||id,version=version+1 WHERE id=?1", params![id,json!({"_id":id,"state":"purged","permissions":{}}).to_string()])?;
+            }
+        }
         if let Some(accessible) = response["accessible"].as_array() {
             for mut library in self.libraries()? {
                 let id = library["_id"].as_str().unwrap().to_owned();
                 let pending_create = self.pending()?.iter().any(|(_, operation)| operation["kind"] == "create" && operation["library"] == id);
-                if self.synced(&id)? && !pending_create && !accessible.iter().any(|value| value == &id) {
+                if library["state"] != "purged" && self.synced(&id)? && !pending_create && !accessible.iter().any(|value| value == &id) {
                     for (seq, operation) in self.pending()? {
                         if operation["library"] == id || operation["body"]["destination_library"] == id { self.recover_operation(&operation, "Library access was removed")?; self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
                     }
@@ -893,33 +1027,11 @@ impl Database {
                 }
             }
         }
-        if let Some(ids) = response["purged"].as_array() {
-            for id in ids {
-                if let Some(id) = id.as_str() {
-                    self.scrub(id, None)?;
-                    self.connection.execute("UPDATE libraries SET data=?2,name='purged-'||id,version=version+1 WHERE id=?1", params![id,json!({"_id":id,"state":"purged","permissions":{}}).to_string()])?;
-                }
-            }
-        }
         if let Some(records) = response["tombstones"].as_array() {
             for record in records {
                 let library = record["library"].as_str().context("Missing tombstone library")?;
                 let id = record["id"].as_str().context("Missing tombstone ID")?;
-                self.scrub(library, Some(id))?;
-                self.put_record(library, &json!({"id":id,"revision":record["revision"],"state":"purged"}))?;
-                for (seq, operation) in self.pending()? {
-                    if operation["kind"] == "batch" && operation["body"]["items"].as_array().is_some_and(|items|items.iter().any(|item|item["id"] == id)) {
-                        let recovery_ids = self.recover_operation(&operation, "A selected snippet was permanently removed")?;
-                        self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
-                        self.write_last_failure("A selected snippet was permanently removed; the bulk action was cancelled", &recovery_ids)?;
-                    }
-                    if operation["library"] == library && operation["body"]["changes"].as_array().is_some_and(|changes| changes.iter().any(|change| change["id"] == id)) {
-                        let mut remaining = operation.clone();
-                        remaining["body"]["changes"].as_array_mut().unwrap().retain(|change| change["id"] != id);
-                        if remaining["body"]["changes"].as_array().unwrap().is_empty() { self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
-                        else { remaining["body"]["operation_id"] = json!(Uuid::new_v4().to_string()); self.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", params![seq,remaining.to_string()])?; }
-                    }
-                }
+                self.apply_snippet_tombstone(library, id, &record["revision"])?;
             }
         }
         if let Some(departures) = response["departures"].as_array() { for item in departures {
@@ -1381,6 +1493,73 @@ mod tests {
         assert_eq!(db.editor("Offline").unwrap().entries[0].replace, "Offline edit");
         assert_eq!(db.pending().unwrap().len(), 1);
     }
+    #[test]
+    fn enrollment_keeps_old_trash_in_the_original_library() {
+        for legacy in [false, true] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let file = db.import("Offline", "matches: [{trigger: keep, replace: Active}, {trigger: restore, replace: Restore me}, {trigger: purge, replace: Purge me}, {trigger: expired, replace: Expire me}]").unwrap();
+            for index in (1..4).rev() { db.edit(&db.editor_id(&file.id).unwrap(), Some(index), None).unwrap(); }
+            db.enroll("Offline").unwrap();
+            if legacy {
+                db.connection.execute("UPDATE outbox SET operation=json_remove(operation,'$.keeps_local_trash')", []).unwrap();
+                db.connection.execute("UPDATE snippets SET data=json_remove(data,'$.local_trash')", []).unwrap();
+            }
+            db.apply(&json!({"accessible":[]}), None).unwrap();
+            let (seq, operation) = db.next_pending().unwrap().unwrap();
+            let id = "0123456789abcdef01234567";
+            let remote = json!({"_id":id,"name":"Offline","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":operation["body"]["snippets"]});
+            db.apply(&json!({"library":remote}), Some((seq, &operation))).unwrap();
+            db.apply(&json!({"libraries":[remote],"accessible":[id]}), None).unwrap();
+
+            let trash = db.trash().unwrap();
+            assert_eq!(trash.len(), 3);
+            assert!(trash.iter().all(|target| target["library"] == id));
+            assert_eq!(db.names().unwrap(), ["Offline"]);
+            let target = |name: &str| trash.iter().find(|target| target["name"] == name).unwrap();
+            db.trash_action(target("purge"), "purge").unwrap();
+            assert!(!db.has_pending().unwrap());
+            assert!(db.record(id, target("purge")["id"].as_str().unwrap()).unwrap().unwrap().get("content").is_none());
+            db.connection.execute("UPDATE snippets SET data=json_set(data,'$.expires_at','2000-01-01T00:00:00+00:00') WHERE id=?1", [target("expired")["id"].as_str().unwrap()]).unwrap();
+            db.cleanup().unwrap();
+            assert!(db.record(id, target("expired")["id"].as_str().unwrap()).unwrap().unwrap().get("content").is_none());
+
+            db.trash_action(target("restore"), "restore").unwrap();
+            let (_, restored) = db.next_pending().unwrap().unwrap();
+            assert_eq!(restored["kind"], "edit");
+            assert_eq!(restored["body"]["changes"][0]["id"], target("restore")["id"]);
+            assert_eq!(restored["body"]["changes"][0]["base_revision"], Value::Null);
+            db.apply(&json!({"libraries":[remote],"accessible":[id]}), None).unwrap();
+            assert_eq!(db.editor_id(id).unwrap().entries.iter().map(|entry| entry.replace.as_str()).collect::<Vec<_>>(), ["Active", "Restore me"]);
+            assert!(db.trash().unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn rejected_enrollment_keeps_current_local_records_and_trash() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let file = db.import("Offline", "matches: [{trigger: keep, replace: Active}, {trigger: restore, replace: Restore me}]").unwrap();
+        db.edit(&file, Some(1), None).unwrap();
+        db.enroll("Offline").unwrap();
+        db.apply(&json!({"accessible":[]}), None).unwrap();
+        db.edit(&db.editor_id(&file.id).unwrap(), Some(0), Some(Fixture::entry("keep", "Edited after enrolling"))).unwrap();
+        let (seq, operation) = db.next_pending().unwrap().unwrap();
+        let transaction = db.connection.unchecked_transaction().unwrap();
+        db.record_failed_operation(&operation, "Server 409: Account allows 3 libraries").unwrap();
+        db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq]).unwrap();
+        transaction.commit().unwrap();
+
+        db.apply(&json!({"accessible":[]}), None).unwrap();
+        assert!(!db.synced(&file.id).unwrap());
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.editor_id(&file.id).unwrap().entries[0].replace, "Edited after enrolling");
+        let trash = db.trash().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0]["library"], file.id);
+        db.trash_action(&trash[0], "restore").unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.editor_id(&file.id).unwrap().entries.len(), 2);
+        db.enroll("Offline").unwrap();
+        assert_eq!(db.next_pending().unwrap().unwrap().1["body"]["snippets"].as_array().unwrap().len(), 2);
+    }
 	#[test]
 	fn detached_reconnect_backs_up_and_overlays_local_edits_on_new_server_base() {
 		let fixture=Fixture::new();let db=fixture.db();let id="0123456789abcdef01234567";
@@ -1406,6 +1585,90 @@ mod tests {
 	fn detached_reconnect_replays_a_local_move_as_one_revisioned_batch() {
 		let fixture=Fixture::new();let db=fixture.db();let source="0123456789abcdef01234567";let destination="1123456789abcdef01234567";let record=json!({"id":"snippet-0000000001","trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"One"},"revision":1,"state":"active","position":0});let source_remote=json!({"_id":source,"name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record]});let destination_remote=json!({"_id":destination,"name":"Destination","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]});db.apply(&json!({"libraries":[source_remote,destination_remote],"accessible":[source,destination]}),None).unwrap();db.connection.execute("UPDATE libraries SET synced=0",[]).unwrap();db.set_meta("detached",&json!({"server":"https://app.example.test","account":"account-one","libraries":[source,destination]})).unwrap();let file=db.editor("Source").unwrap();let items=db.batch_items(&file,&file.ids).unwrap();db.batch(source,Some(destination),&items).unwrap();let response=json!({"libraries":[source_remote,destination_remote],"accessible":[source,destination]});db.reconcile_detached(&response,"https://app.example.test",Some("account-one")).unwrap();let pending=db.pending().unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0].1["kind"],"batch");assert_eq!(pending[0].1["body"]["destination_library"],destination);db.apply(&response,None).unwrap();assert!(db.editor("Source").unwrap().entries.is_empty());assert_eq!(db.editor("Destination").unwrap().entries[0].trigger,"one");
 	}
+    #[test]
+    fn detached_reconnect_preserves_edited_moves_into_local_libraries() {
+        for enroll in [false, true] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let source = "0123456789abcdef01234567"; let snippet = "snippet-0000000001";
+            let record = json!({"id":snippet,"trigger":"one","content":{"version":1,"type":"plain_text","text":"Original"},"revision":1,"state":"active","position":0});
+            let remote = json!({"_id":source,"name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record]});
+            let response = json!({"libraries":[remote],"accessible":[source]});
+            db.apply(&response, None).unwrap();
+            db.connection.execute("UPDATE libraries SET synced=0", []).unwrap();
+            db.set_meta("detached", &json!({"server":"https://app.example.test","account":"one","libraries":[source]})).unwrap();
+            let local = db.create("Private").unwrap();
+            let asset = "a".repeat(64);
+            db.put_asset(&json!({"id":asset,"mime_type":"image/png","source_urls":[]}), b"image", false).unwrap();
+            let entry = Match { kind:"rich_text".into(), replace:format!("Edited ![](typerelay-asset:{asset})"), ..Fixture::entry("one", "") };
+            db.edit_move(&db.editor_id(source).unwrap(), 0, entry.clone(), &local.id).unwrap();
+            let mut local = db.editor_id(&local.id).unwrap();
+            if enroll {
+                db.enroll(&local.name).unwrap();
+                local = db.edit(&local, Some(0), Some(entry.clone())).unwrap();
+            }
+            let draft = crate::drafts::Draft::new(&local, Some(0), entry.clone(), None);
+            db.put_draft(&Value::Null, &draft, None).unwrap();
+            db.reconcile_detached(&response, "https://app.example.test", Some("one")).unwrap();
+            db.apply(&response, None).unwrap();
+
+            let local = db.editor_id(&local.id).unwrap();
+            assert_eq!(local.entries, vec![entry]);
+            assert_ne!(local.ids[0], snippet);
+            let draft = db.drafts(&Value::Null).unwrap().remove(0);
+            assert_eq!(draft.file.ids, local.ids);
+            assert_eq!(draft.origin_snippet.as_ref(), local.ids.first());
+            let tracked: String = db.connection.query_row("SELECT asset FROM snippet_assets WHERE snippet=?1", [&local.ids[0]], |row| row.get(0)).unwrap();
+            assert_eq!(tracked, asset);
+            let mut pending = db.pending().unwrap();
+            if enroll {
+                let (_, create) = pending.remove(0);
+                assert_eq!(create["body"]["snippets"][0]["id"], local.ids[0]);
+                let (_, edit) = pending.remove(0);
+                assert_eq!(edit["body"]["changes"][0]["id"], local.ids[0]);
+                assert_eq!(edit["body"]["changes"][0]["base"]["id"], local.ids[0]);
+            }
+            assert_eq!(pending.len(), 1);
+            let op = pending.remove(0).1;
+            assert_eq!(op["library"], source);
+            assert_eq!(op["body"]["changes"][0]["id"], snippet);
+            assert_eq!(op["body"]["changes"][0]["value"], Value::Null);
+            assert!(db.recovery().unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn known_server_purges_scrub_offline_moves_and_pending_enrollment() {
+        for whole in [false, true] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let source = "0123456789abcdef01234567"; let snippet = "snippet-0000000001";
+            let record = json!({"id":snippet,"trigger":"one","content":{"version":1,"type":"plain_text","text":"Original"},"revision":1,"state":"active","position":0});
+            let mut remote = json!({"_id":source,"name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record]});
+            db.apply(&json!({"libraries":[remote],"accessible":[source]}), None).unwrap();
+            db.connection.execute("UPDATE libraries SET synced=0", []).unwrap();
+            db.set_meta("detached", &json!({"server":"https://app.example.test","account":"one","libraries":[source]})).unwrap();
+            let mut local = db.import("Private", "matches: [{trigger: safe, replace: Keep me}]").unwrap();
+            let edited = Fixture::entry("one", "Purged content must not return");
+            db.edit_move(&db.editor_id(source).unwrap(), 0, edited.clone(), &local.id).unwrap();
+            local = db.editor_id(&local.id).unwrap();
+            db.enroll(&local.name).unwrap();
+            local = db.edit(&local, Some(1), Some(edited.clone())).unwrap();
+            let draft = crate::drafts::Draft::new(&local, Some(1), edited, None);
+            db.put_draft(&Value::Null, &draft, None).unwrap();
+
+            remote["records"] = json!([]);
+            let response = if whole { json!({"libraries":[],"accessible":[],"purged":[source]}) }
+                else { json!({"libraries":[remote],"accessible":[source],"tombstones":[{"id":snippet,"library":source,"revision":2}]}) };
+            db.reconcile_detached(&response, "https://app.example.test", Some("one")).unwrap();
+            db.apply(&response, None).unwrap();
+            assert_eq!(db.editor_id(&local.id).unwrap().entries, [Fixture::entry("safe", "Keep me")]);
+            let pending = db.pending().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].1["body"]["snippets"].as_array().unwrap().len(), 1);
+            assert!(!pending[0].1.to_string().contains("Purged content"));
+            assert_eq!(db.record(source, snippet).unwrap().unwrap()["state"], "purged");
+            assert!(db.drafts(&Value::Null).unwrap().is_empty());
+            assert!(db.recovery().unwrap().is_empty());
+        }
+    }
 	#[test]
 	fn local_library_merge_moves_ordered_records_and_trashes_source() {
 		let fixture=Fixture::new();let db=fixture.db();let destination=db.import("Destination","matches: [{trigger: first, replace: First}]").unwrap();let source=db.import("Recovered","matches: [{trigger: second, replace: Second}, {trigger: third, replace: Third}]").unwrap();assert!(!db.merge(&source.id,&destination.id).unwrap());let merged=db.editor("Destination").unwrap();assert_eq!(merged.entries.iter().map(|entry|entry.trigger.as_str()).collect::<Vec<_>>(),vec!["first","second","third"]);assert_eq!(db.library(&source.id).unwrap()["state"],"trashed");assert!(db.pending().unwrap().is_empty());assert!(db.trash().unwrap().iter().any(|row|row["id"]==source.id));
