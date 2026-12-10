@@ -25,16 +25,11 @@ The initial account creator is its owner. The owner cannot be removed. Only the 
 
 ## Invite someone
 
-Enter the person’s email address under **Invite by email**. Invitations:
+Under **Settings → My team → Add teammate**, enter the person’s name and email to add them directly. Use **Send email notification** to send a welcome message.
 
-- expire after seven days;
-- are bound to the invited email address;
-- use a Team seat while pending;
-- can be revoked by an owner or admin.
+For invitations that require acceptance, a signed-in owner or admin can send the email address to `POST /api/v2/team/invitations`. Repeat the request with the same address to resend. A pending invitation reserves one seat and expires after seven days. Owners and admins can revoke it under **Settings → My team**.
 
-To resend an invitation, invite the same email address again. It still uses one seat.
-
-The recipient opens the link, signs in with the same email address, and confirms **Join this TypeRelay team?**. A new user may complete account creation through the same verified email flow. If the team is already at its purchased capacity, increase seats under **Settings → Subscription** before inviting or accepting.
+The recipient opens the link, signs in with the invited email address, and confirms **Join this TypeRelay team?**. Acceptance uses the reserved seat.
 
 ## Remove or change a member
 
