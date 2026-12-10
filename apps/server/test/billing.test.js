@@ -29,8 +29,8 @@ class Fixture {
 }
 
 before(async () => {
-	for (const key of ['TYPERELAY_HOSTED_EDITION', 'BILLING_ENABLED', 'STRIPE_SECRET_KEY', 'STRIPE_FREE_PRICE_ID', 'STRIPE_PRO_PRICE_ID', 'STRIPE_TEAM_PRICE_ID', 'STRIPE_PORTAL_CONFIG_ID', 'WHITE_LABEL_ENABLED', 'WHITE_LABEL_CNAME_TARGET', 'WHITE_LABEL_ASSETS_DIR', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ZONE_ID', 'HELPMONKS_API_URL', 'HELPMONKS_SIGNUP_API_URL', 'HELPMONKS_SIGNUP_HOST_ID', 'HELPMONKS_SIGNUP_SEQUENCE_ID']) Fixture.environment[key] = process.env[key];
-	Object.assign(process.env, { TYPERELAY_HOSTED_EDITION: 'true', BILLING_ENABLED: 'true', STRIPE_SECRET_KEY: 'sk_test_fixture', STRIPE_FREE_PRICE_ID: 'price_free', STRIPE_PRO_PRICE_ID: 'price_pro', STRIPE_TEAM_PRICE_ID: 'price_team', STRIPE_PORTAL_CONFIG_ID: 'portal_account', WHITE_LABEL_ENABLED: 'true', WHITE_LABEL_CNAME_TARGET: 'custom.typerelay.com', CLOUDFLARE_API_TOKEN: 'cloudflare-fixture', CLOUDFLARE_ZONE_ID: 'zone-fixture', HELPMONKS_API_URL: 'http://helpmonks-general.test', HELPMONKS_SIGNUP_API_URL: 'http://helpmonks-signup.test', HELPMONKS_SIGNUP_HOST_ID: '53837271b7b1cbce6da6ce06', HELPMONKS_SIGNUP_SEQUENCE_ID: '6a8694a0e4e1989c9dafdbf2' });
+	for (const key of ['JWT_SECRET', 'TYPERELAY_HOSTED_EDITION', 'BILLING_ENABLED', 'STRIPE_SECRET_KEY', 'STRIPE_FREE_PRICE_ID', 'STRIPE_PRO_PRICE_ID', 'STRIPE_TEAM_PRICE_ID', 'STRIPE_PORTAL_CONFIG_ID', 'WHITE_LABEL_ENABLED', 'WHITE_LABEL_CNAME_TARGET', 'WHITE_LABEL_ASSETS_DIR', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ZONE_ID', 'HELPMONKS_API_URL', 'HELPMONKS_SIGNUP_API_URL', 'HELPMONKS_SIGNUP_HOST_ID', 'HELPMONKS_SIGNUP_SEQUENCE_ID']) Fixture.environment[key] = process.env[key];
+	Object.assign(process.env, { JWT_SECRET: Support.token(), TYPERELAY_HOSTED_EDITION: 'true', BILLING_ENABLED: 'true', STRIPE_SECRET_KEY: 'sk_test_fixture', STRIPE_FREE_PRICE_ID: 'price_free', STRIPE_PRO_PRICE_ID: 'price_pro', STRIPE_TEAM_PRICE_ID: 'price_team', STRIPE_PORTAL_CONFIG_ID: 'portal_account', WHITE_LABEL_ENABLED: 'true', WHITE_LABEL_CNAME_TARGET: 'custom.typerelay.com', CLOUDFLARE_API_TOKEN: 'cloudflare-fixture', CLOUDFLARE_ZONE_ID: 'zone-fixture', HELPMONKS_API_URL: 'http://helpmonks-general.test', HELPMONKS_SIGNUP_API_URL: 'http://helpmonks-signup.test', HELPMONKS_SIGNUP_HOST_ID: '53837271b7b1cbce6da6ce06', HELPMONKS_SIGNUP_SEQUENCE_ID: '6a8694a0e4e1989c9dafdbf2' });
 	const uri = TestDatabase.uri(process.env.MONGO_URI, 'typerelay_billing_test');
 	await mongoose.connect(uri);
 	await TestDatabase.drop(mongoose.connection, 'typerelay_billing_test');
@@ -624,6 +624,87 @@ test('Pro collaboration admits paid members but reserves seats atomically for in
 		await assert.rejects(Billing.validateChangeUsage(account, 'pro', 1), error => error.code === 'plan_limit');
 		await Billing.validateChangeUsage(account, 'pro', 2);
 	} finally { AdminSettings.send = send; }
+});
+
+test('a failed invitation and concurrent resends share one usable seat reservation', async t => {
+	const account = await Account.create({ name: 'Resend', plan: 'pro', billing: { status: 'active', seat_quantity: 2 } });
+	await Member.create({ account: account._id, user: Fixture.owner._id, role: 'owner' });
+	const ctx = await Fixture.context(account);
+	const email = randomUUID() + '@example.test';
+	const tokens = [];
+	const waiting = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	t.mock.method(AdminSettings, 'send', async (kind, to, variables) => {
+		assert.equal(to, email);
+		tokens.push(new URL(variables.url).searchParams.get('invite'));
+		if (tokens.length === 2) { waiting.resolve(); await release.promise; throw new Error('delayed failure'); }
+		if (tokens.length !== 3) throw new Error('mail unavailable');
+	});
+	await assert.rejects(Team.invite(ctx, email), /mail unavailable/);
+	assert.equal((await Billing.usage(account._id)).invitations, 0);
+	const failed = assert.rejects(Team.invite(ctx, email.toUpperCase()), /delayed failure/);
+	await waiting.promise;
+	assert.equal((await Billing.usage(account._id)).invitations, 1);
+	try { await Team.invite(ctx, ' ' + email + ' '); } finally { release.resolve(); }
+	await failed;
+	await assert.rejects(Team.invite(ctx, email), /mail unavailable/);
+	assert.equal((await Billing.usage(account._id)).invitations, 1);
+	assert.equal(new Set(tokens).size, 1);
+	assert.equal(await Ticket.countDocuments({ account: account._id, kind: 'invite' }), 1);
+	const member = await User.create({ email, name: 'Invited member' });
+	await mongoose.connection.transaction(session => Team.accept({ user: member._id }, tokens[1], session));
+	assert.equal(await Member.countDocuments({ account: account._id }), 2);
+});
+
+test('canceled paid subscriptions retry a lost Stripe response across concurrent workers', async t => {
+	const account = await Account.create({ name: 'Retry Free', plan: 'pro', billing: { stripe_customer_id: 'cus_retry_free', stripe_subscription_id: 'sub_paid_retry', status: 'active' } });
+	const paid = { id: 'sub_paid_retry', customer: 'cus_retry_free', metadata: Billing.metadata(account, 'pro'), items: { data: [{ price: { id: 'price_pro' } }] } };
+	const canceled = { type: 'customer.subscription.deleted', data: { object: paid } };
+	let created;
+	let creates = 0;
+	const stripe = { prices: Fixture.prices, subscriptions: {
+		list: async () => ({ data: created ? [created] : [] }),
+		create: async (params, options) => {
+			assert.equal(options.idempotencyKey, 'typerelay-free-' + account._id + '-sub_paid_retry');
+			creates++;
+			created = { id: 'sub_restored', ...params };
+			throw new Error('response lost');
+		},
+	} };
+	t.mock.method(WhiteLabel, 'disable', async () => {});
+	await Billing.handleWebhook(null, null, { event: canceled, stripe });
+	const pending = await Billing.account(account._id, null, true);
+	assert.equal(pending.plan, 'free');
+	assert.ok(pending.billing.free_restore_at instanceof Date);
+	assert.equal(pending.billing.stripe_free_subscription_id, undefined);
+	await Promise.all([Billing.restoreFreeSubscription(account._id, pending.billing.free_restore_at, { stripe }), Billing.restoreFreeSubscription(account._id, pending.billing.free_restore_at, { stripe })]);
+	const restored = await Billing.account(account._id, null, true);
+	assert.equal(restored.billing.stripe_free_subscription_id, created.id);
+	assert.equal(restored.billing.free_restore_at, undefined);
+	assert.equal(creates, 1);
+	assert.equal(await Billing.settleFreeRestore(restored, created.id, paid.id, stripe), created.id);
+	assert.equal((await Billing.account(account._id)).billing.revision, restored.billing.revision);
+});
+
+test('an expired replacement checkout keeps its Free restore while paid activation supersedes it', async t => {
+	const account = await Account.create({ name: 'Incomplete checkout', plan: 'pro', billing: { stripe_customer_id: 'cus_incomplete', stripe_subscription_id: 'sub_original', status: 'active' } });
+	const subscription = { id: 'sub_original', customer: 'cus_incomplete', metadata: Billing.metadata(account, 'pro'), items: { data: [{ price: { id: 'price_pro' }, quantity: 1 }] } };
+	const cancel = t.mock.method(Billing, 'restoreFreeSubscription', async () => {});
+	t.mock.method(WhiteLabel, 'disable', async () => {});
+	const stripe = { prices: Fixture.prices, subscriptions: { list: async () => ({ data: [] }), create: async () => ({ id: 'sub_tracking' }), cancel: async id => assert.equal(id, 'sub_tracking') } };
+	await Billing.handleWebhook(null, null, { stripe, event: { type: 'customer.subscription.deleted', data: { object: subscription } } });
+	cancel.mock.restore();
+	for (const status of ['incomplete', 'incomplete_expired']) {
+		await Billing.applySubscription(await Billing.account(account._id, null, true), { ...subscription, id: 'sub_replacement', status }, { stripe });
+		assert.ok((await Billing.account(account._id)).billing.free_restore_at instanceof Date);
+	}
+	await Billing.restoreFreeSubscription(account._id, new Date(), { stripe });
+	assert.equal((await Billing.account(account._id, null, true)).billing.stripe_free_subscription_id, 'sub_tracking');
+	await Billing.applySubscription(await Billing.account(account._id, null, true), { ...subscription, id: 'sub_new', status: 'active' }, { stripe });
+	const active = await Billing.account(account._id, null, true);
+	assert.equal(active.plan, 'pro');
+	assert.equal(active.billing.stripe_free_subscription_id, undefined);
+	assert.equal(active.billing.free_restore_at, null);
 });
 
 test('capacity honors purchased seats, Pro cap, scheduled reductions, trials and self-hosting', () => {

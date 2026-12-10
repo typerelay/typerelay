@@ -153,6 +153,33 @@ test('confirmed hosted signups notify Type Relay through a durable retrying outb
 	await assert.rejects(SignupNotifications.deliver(failedRecord._id, async () => { throw new Error('permanent SMTP failure'); }), /permanent SMTP failure/);
 	const exhausted = await SignupNotification.findById(failedRecord._id).lean(); assert.equal(exhausted.status, 'failed'); assert.equal(exhausted.attempts, SignupNotifications.maxAttempts);
 });
+test('an expired last notification claim records an unknown outcome until that send confirms', async () => {
+	const user = await User.create({ email: randomUUID() + '@example.test' });
+	const account = await Account.create({ name: 'Interrupted attempt' });
+	const record = await SignupNotification.create({ account: account._id, user: user._id, email: user.email, attempts: SignupNotifications.maxAttempts - 1, message_id: SignupNotifications.messageId(account._id) });
+	const now = new Date();
+	const noSend = () => assert.fail('An exhausted claim must not send again');
+	await SignupNotifications.deliver(record._id, async () => {
+		assert.equal((await SignupNotifications.reconcile(noSend, now)).failed, 0);
+		assert.equal((await SignupNotifications.reconcile(noSend, new Date(+now + SignupNotifications.retryDelay))).failed, 1);
+		const interrupted = await SignupNotification.findById(record._id).lean();
+		assert.equal(interrupted.status, 'failed');
+		assert.match(interrupted.last_error, /outcome unknown/);
+	}, now);
+	assert.equal((await SignupNotification.findById(record._id).lean()).status, 'sent');
+	assert.equal((await SignupNotifications.reconcile(noSend, new Date(+now + SignupNotifications.retryDelay))).failed, 0);
+});
+test('confirmed delivery from an earlier attempt wins over a newer failed attempt', async () => {
+	const user = await User.create({ email: randomUUID() + '@example.test' });
+	const account = await Account.create({ name: 'Overlapping attempts' });
+	const record = await SignupNotification.create({ account: account._id, user: user._id, email: user.email, attempts: SignupNotifications.maxAttempts - 2, message_id: SignupNotifications.messageId(account._id) });
+	const now = new Date();
+	await SignupNotifications.deliver(record._id, async () => {
+		await assert.rejects(SignupNotifications.deliver(record._id, async () => { throw new Error('last attempt failed'); }, new Date(+now + SignupNotifications.retryDelay)), /last attempt failed/);
+		assert.equal((await SignupNotification.findById(record._id).lean()).status, 'failed');
+	}, now);
+	assert.equal((await SignupNotification.findById(record._id).lean()).status, 'sent');
+});
 test('self-hosted signup confirmation creates no operational notification', async () => {
 	const email = randomUUID() + '@example.test'; await Auth.login(email, 'Self-hosted Owner');
 	const confirmation = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === email));

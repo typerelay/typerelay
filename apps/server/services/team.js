@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { AdminSettings } from './admin_settings.js';
 import { AccountAccess } from './account_access.js';
 import { Member, Group, User, Ticket, Account, Device, Integration, IntegrationToken } from '../model/index.js';
@@ -17,15 +18,32 @@ export class Team {
 		await Security.assertConfirmed(ctx.user, 'adding team members');
 		email = Support.text(email, 254).toLowerCase();
 		Support.assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Invalid email');
-		const token = Support.token();
-		let invitation;
-		await AccountAccess.write(ctx.account, async session => {
-			await Billing.assertSeatCapacity(ctx, 1, session);
-			[invitation] = await Ticket.create([{ hash: Support.hash(token), kind: 'invite', email, account: ctx.account, expires: new Date(Date.now() + 7 * 86400000) }], { session });
+		const { token, invitation, pending } = await AccountAccess.write(ctx.account, async session => {
+			const filter = { account: ctx.account, kind: 'invite', email };
+			const active = await Support.transactionRead(Ticket.findOne({ ...filter, expires: { $gt: new Date() } }).sort({ _id: -1 }).select('hash data').lean(), session);
+			const invitation = active?._id || new Ticket()._id;
+			// Concurrent resends deliver the same link while the reservation is active.
+			const token = createHmac('sha256', process.env.JWT_SECRET).update('team-invite:' + invitation).digest('base64url');
+			await Ticket.deleteMany({ ...filter, _id: { $ne: invitation } }, { session });
+			const hash = Support.hash(token);
+			const fields = { ...filter, hash, expires: new Date(Date.now() + 7 * 86400000) };
+			const pending = !active || active.data?.pending_sends != null;
+			if (pending) fields['data.pending_sends'] = (active?.data?.pending_sends || 0) + 1;
+			if (active && active.hash !== hash) fields['data.previous_hash'] = active.hash;
+			await Ticket.updateOne({ _id: invitation }, { $set: fields }, { session, upsert: true });
+			await Billing.assertSeatCapacity(ctx, 0, session);
+			return { token, invitation, pending };
 		});
-		const [inviter, account] = await Promise.all([User.findById(ctx.user).select('name').lean(), Account.findById(ctx.account).select('name').lean()]);
-		await AdminSettings.send('invite', email, { url: Auth.origin + '/?invite=' + token, inviterName: inviter?.name || 'Your team', tenantName: account?.name || 'your team' });
-		return { invited: email, invitation: String(invitation._id) };
+		try {
+			const [inviter, account] = await Promise.all([User.findById(ctx.user).select('name').lean(), Account.findById(ctx.account).select('name').lean()]);
+			await AdminSettings.send('invite', email, { url: Auth.origin + '/?invite=' + token, inviterName: inviter?.name || 'Your team', tenantName: account?.name || 'your team' });
+		} catch (error) {
+			// Zero releases the seat. Keep the link usable in case SMTP lost the delivery acknowledgement.
+			if (pending) await Ticket.updateOne({ _id: invitation, 'data.pending_sends': { $gt: 0 } }, { $inc: { 'data.pending_sends': -1 } });
+			throw error;
+		}
+		if (pending) await Ticket.updateOne({ _id: invitation }, { $unset: { 'data.pending_sends': '' } });
+		return { invited: email, invitation: String(invitation) };
 	}
 	static async add(ctx, body) {
 		Support.assert(Support.admin(ctx), 'Admin required', 403);
@@ -60,7 +78,8 @@ export class Team {
 	static async accept(ctx, token, session) {
 		const user = await User.findById(ctx.user).session(session).read('primary').lean();
 		Support.assert(user && !user.deletion?.requested_at, 'Account deletion requested', 409);
-		const ticket = await Ticket.findOneAndDelete({ hash: Support.hash(Support.text(token, 256)), kind: 'invite', email: user.email, expires: { $gt: new Date() } }, { session }).lean();
+		const hash = Support.hash(Support.text(token, 256));
+		const ticket = await Ticket.findOneAndDelete({ $or: [{ hash }, { 'data.previous_hash': hash }], kind: 'invite', email: user.email, expires: { $gt: new Date() } }, { session }).lean();
 		Support.assert(ticket, 'Invitation invalid, expired, or for another email');
 		const account = await Account.findById(ticket.account).session(session).read('primary').lean();
 		AccountAccess.assert(account);

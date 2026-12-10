@@ -29,6 +29,8 @@ const accountSchema = new mongoose.Schema({
 		stripe_customer_id: { type: String, select: false },
 		stripe_subscription_id: { type: String, select: false },
 		stripe_free_subscription_id: { type: String, select: false },
+		free_restore_from: { type: String, select: false },
+		free_restore_at: Date,
 		price_id: { type: String, default: '' },
 		seat_quantity: { type: Number, default: 1 },
 		included_seats: Number,
@@ -83,6 +85,7 @@ const accountSchema = new mongoose.Schema({
 accountSchema.index({ 'white_label.hostname': 1 }, { name: 'white_label_verified_hostname', unique: true, partialFilterExpression: { 'white_label.hostname': { $type: 'string', $gt: '' }, 'white_label.dns_verified_at': { $type: 'date' } } });
 accountSchema.index({ 'billing.helpmonks_sequence.status': 1, 'billing.helpmonks_sequence.next_attempt_at': 1 });
 accountSchema.index({ 'deletion.requested_at': 1, 'deletion.stage': 1 });
+accountSchema.index({ 'billing.free_restore_at': 1, 'billing.status': 1 });
 accountSchema.index({ 'billing.trial_ends_at': 1 }, { name: 'trial_expiry', partialFilterExpression: { 'billing.status': 'trialing' } });
 accountSchema.index({ 'white_label.next_check_at': 1 }, { name: 'white_label_reconcile', partialFilterExpression: { 'white_label.hostname': { $gt: '' } } });
 for (const field of ['stripe_customer_id', 'stripe_subscription_id']) accountSchema.index({ ['billing.' + field]: 1 }, { sparse: true });
@@ -92,7 +95,9 @@ membership.index({ account: 1, user: 1 }, { unique: true });
 membership.index({ user: 1 });
 const Member = mongoose.model('Member', membership);
 const Group = mongoose.model('Group', new mongoose.Schema({ account: objectid, name: String, users: [objectid] }, { 'read': 'secondaryPreferred' }));
-const Ticket = mongoose.model('Ticket', new mongoose.Schema({ hash: { type: String, unique: true }, kind: String, email: String, account: objectid, data: mixed, expires: Date }, { 'read': 'secondaryPreferred' }));
+const ticketSchema = new mongoose.Schema({ hash: { type: String, unique: true }, kind: String, email: String, account: objectid, data: mixed, expires: Date }, { 'read': 'secondaryPreferred' });
+ticketSchema.index({ 'data.previous_hash': 1 }, { sparse: true });
+const Ticket = mongoose.model('Ticket', ticketSchema);
 const signupNotificationSchema = new mongoose.Schema({ account: { type: objectid, required: true, unique: true, index: true }, user: { type: objectid, required: true, index: true }, email: { type: String, required: true }, name: { type: String, default: '' }, status: { type: String, enum: ['pending', 'sent', 'failed'], default: 'pending', index: true }, attempts: { type: Number, default: 0 }, next_attempt_at: { type: Date, default: null }, last_attempt_at: { type: Date, default: null }, sent_at: { type: Date, default: null }, failed_at: { type: Date, default: null }, last_error: { type: String, default: '' }, message_id: { type: String, required: true } }, { timestamps: true, 'read': 'secondaryPreferred' });
 signupNotificationSchema.index({ status: 1, next_attempt_at: 1 });
 const SignupNotification = mongoose.model('SignupNotification', signupNotificationSchema);

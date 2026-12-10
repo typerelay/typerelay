@@ -103,6 +103,45 @@ test('EU validates Free tracking, renewal reductions, and legacy USD subscriptio
 	assert.equal(phases.length, 2);
 });
 
+test('a newer paid checkout discards a Free restoration created while it was completing', async t => {
+	Fixture.env(t, 'us');
+	const account = { _id: 'account', billing: { stripe_customer_id: 'customer' } };
+	let attached = null;
+	const canceled = [];
+	t.mock.method(Account, 'exists', async () => null);
+	t.mock.method(Account, 'updateOne', async (filter, update) => {
+		if (update.$set) {
+			assert.equal(filter.plan, 'free');
+			assert.equal(filter['billing.free_restore_from'], 'sub_old_paid');
+			assert.equal(filter['deletion.requested_at'], null);
+			if (account.plan === 'pro') return { matchedCount: 0 };
+			attached = update.$set['billing.stripe_free_subscription_id'];
+			return { matchedCount: 1 };
+		}
+		assert.equal(filter['billing.stripe_free_subscription_id'], 'sub_free_retry');
+		return { matchedCount: 0 };
+	});
+	const restored = { id: 'sub_free_retry', customer: 'customer', status: 'active', items: { data: [{ price: { id: 'price_free' } }] }, metadata: { ...Billing.metadata(account, 'free'), restored_from: 'sub_old_paid' } };
+	const stripe = { prices: { retrieve: async () => Fixture.price('free', 'usd') }, subscriptions: {
+		list: async () => ({ data: [] }),
+		create: async (params, options) => {
+			assert.deepEqual(params.metadata, restored.metadata);
+			assert.equal(options.idempotencyKey, 'typerelay-free-account-sub_old_paid');
+			account.plan = 'pro';
+			account.billing.stripe_subscription_id = 'sub_new_paid';
+			return restored;
+		},
+		cancel: async id => canceled.push(id),
+		retrieve: async () => restored,
+	} };
+	assert.equal(await Billing.ensureFreeSubscription(account, null, { stripe, restoredFrom: 'sub_old_paid' }), null);
+	assert.equal(attached, null);
+	assert.deepEqual(canceled, ['sub_free_retry']);
+	await Billing.processWebhook(account, { type: 'customer.subscription.created', data: { object: restored } }, stripe);
+	assert.equal(attached, null);
+	assert.deepEqual(canceled, ['sub_free_retry', 'sub_free_retry']);
+});
+
 test('the EU provisioner adds only missing EUR Prices to the existing products', async t => {
 	Fixture.env(t, 'eu');
 	const createdPrices = [];
