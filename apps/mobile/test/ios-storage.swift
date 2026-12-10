@@ -174,6 +174,18 @@ func check(_ condition: Bool, line: Int = #line) { assert(condition, "Check fail
             _ = try TypeRelayCore.execute(["action": "state"], directory: privateURL, shared: sharedURL)
             check(try privateURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
         }
+        // A durable sign-out suppresses recursive preparation until the next bind.
+        let marker = retryShared.appendingPathComponent("keyboard.signed-out")
+        try Data().write(to: marker)
+        try manager.removeItem(at: retryAssets)
+        try Data().write(to: retryAssets)
+        let beforeSignedOut = nativeCalls
+        _ = try TypeRelayCore.execute(["action": "state"], directory: retryDirectory, shared: retryShared)
+        check(nativeCalls == beforeSignedOut + 1)
+        try manager.removeItem(at: retryAssets)
+        try manager.removeItem(at: marker)
+        _ = try TypeRelayCore.execute(["action": "state"], directory: retryDirectory, shared: retryShared)
+        check(try retryAssets.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
         print("iOS storage policy checks passed (macOS filesystem; device protection still needs iOS verification)")
     }
 }

@@ -25,17 +25,37 @@ impl Mobile {
         db.connection.execute("DELETE FROM meta WHERE (key LIKE 'mobile-save-%' OR key LIKE 'mobile-delete-%' OR key LIKE 'mobile-trash-%') AND CAST(json_extract(value,'$.at') AS INTEGER) < ?1", [cutoff])?;
         Ok(())
     }
+    fn signed_out_snapshot() -> Value { json!({"generation":"signed-out","libraries":[]}) }
+    fn keyboard_snapshot(shared: &Path) -> Result<Value> {
+        if shared.join("keyboard.signed-out").try_exists()? { return Ok(Self::signed_out_snapshot()); }
+        Ok(serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?)
+    }
+    fn clear_storage(directory: &Path, shared: &Path) -> Result<()> {
+        let mut errors = Vec::new();
+        let snapshot = Paths::atomic_write(&shared.join("keyboard.json"), &serde_json::to_vec(&Self::signed_out_snapshot())?, false);
+        if let Err(error) = snapshot { errors.push(format!("keyboard snapshot: {error}")); }
+        for path in [directory.to_path_buf(), shared.join("usage"), shared.join("assets")] {
+            let result = fs::symlink_metadata(&path).and_then(|metadata| {
+                if metadata.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) }
+            });
+            if let Err(error) = result && error.kind() != std::io::ErrorKind::NotFound {
+                errors.push(format!("{}: {error}", path.file_name().unwrap_or_default().to_string_lossy()));
+            }
+        }
+        ensure!(errors.is_empty(), "Could not clear mobile storage: {}", errors.join(", "));
+        Ok(())
+    }
     pub fn dispatch(directory: &Path, shared: &Path, request: &Value) -> Result<Value> {
         let action = Self::text(request, "action")?;
         // Extensions use only these read-only operations, without opening the SQLite database.
-        if action == "keyboard" { return Ok(serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?); }
+        if action == "keyboard" { return Self::keyboard_snapshot(shared); }
         if action == "keyboard_matches" {
-            let snapshot: Value = serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?;
+            let snapshot = Self::keyboard_snapshot(shared)?;
             ensure!(snapshot["generation"] == request["generation"], StaleKeyboardSnapshot);
             return Self::keyboard_matches(&snapshot, request);
         }
         if action == "keyboard_usage" {
-            let snapshot: Value = serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?;
+            let snapshot = Self::keyboard_snapshot(shared)?;
             ensure!(snapshot["generation"] == request["generation"], "Snippets changed");
             let identity = &snapshot["statistics_identity"];
             if !identity["user"].is_string() { return Ok(json!({})); }
@@ -52,7 +72,7 @@ impl Mobile {
             return Ok(json!({}));
         }
         if action == "keyboard_render" {
-            let snapshot: Value = serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?;
+            let snapshot = Self::keyboard_snapshot(shared)?;
             ensure!(snapshot["generation"] == request["generation"], StaleKeyboardSnapshot);
             let record = snapshot["libraries"].as_array().context("Invalid snapshot")?.iter().filter(|library| library["_id"] == request["library"]).flat_map(|library| library["records"].as_array().into_iter().flatten()).find(|record| record["id"] == request["id"]).context("Snippet is no longer available")?;
             let content = &record["content"];
@@ -65,13 +85,22 @@ impl Mobile {
             } }
             return Self::render(content, request, assets);
         }
+        let marker = shared.join("keyboard.signed-out");
         if action == "reset" {
-            // Revoke keyboard visibility first, even if private-data removal subsequently fails.
-            Paths::atomic_write(&shared.join("keyboard.json"), br#"{"generation":"signed-out","libraries":[]}"#, false)?;
-            if shared.join("usage").exists() { fs::remove_dir_all(shared.join("usage"))?; }
-            if shared.join("assets").exists() { fs::remove_dir_all(shared.join("assets"))?; }
-            if directory.exists() { fs::remove_dir_all(directory)?; }
+            let blocked = Paths::atomic_write(&marker, b"signed out", false);
+            let cleaned = Self::clear_storage(directory, shared);
+            blocked?;
+            cleaned?;
             return Ok(json!({}));
+        }
+        let signed_out = marker.try_exists()?;
+        if signed_out {
+            if action == "state" {
+                return Ok(json!({"mobile_bridge_version":2,"generation":"signed-out","libraries":[],"pending":0,"conflicts":[],"draft":null,"last_failure":null}));
+            }
+            ensure!(action == "bind", "Sign in again to connect this device.");
+            // Finish any incomplete sign-out before accepting a new account.
+            Self::clear_storage(directory, shared)?;
         }
         let db = Database::open(directory)?;
         let _ = Self::prune_receipts(&db);
@@ -86,6 +115,7 @@ impl Mobile {
                     db.set_meta("mobile_identity", &identity)?;
                 }
                 transaction.commit()?;
+                if signed_out { fs::remove_file(marker)?; }
                 json!({})
             }
             "resolve" => {
@@ -108,10 +138,17 @@ impl Mobile {
                 ensure!(matches!(trash_action, "restore" | "purge"), "Unknown Trash action");
                 let key = format!("mobile-trash-{operation}");
                 let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
-                if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This Trash action already completed for another item."); return Ok(receipt["result"].clone()); }
+                let transaction = db.connection.unchecked_transaction()?;
+                if let Some(receipt) = db.meta(&key)? {
+                    ensure!(receipt["signature"] == signature, "This Trash action already completed for another item.");
+                    transaction.commit()?;
+                    Self::publish(&db, shared)?;
+                    return Ok(receipt["result"].clone());
+                }
                 db.trash_action(&request["target"], trash_action)?;
                 let result = json!({"completed":true,"items":db.trash()?});
                 db.set_meta(&key, &json!({"signature":signature,"result":result,"at":Self::receipt_time()}))?;
+                transaction.commit()?;
                 result
             }
             "suspend" => { db.set_meta("keyboard_blocked", &json!(true))?; Self::publish(&db, shared)?; json!({}) },

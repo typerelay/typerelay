@@ -147,5 +147,9 @@ export class Auth {
   let response = await send(false); Auth.assert(version); if (response.status === 401) response = await send(true); Auth.assert(version);
   if (response.status < 200 || response.status >= 300) throw new Error(response.data?.error || 'Request failed'); return response.data;
  }
- static async clear() { const version = ++Auth.version; Auth.tokens = null; Auth.server = ''; Auth.refresh = null; Auth.completing = null; await Auth.write(version, async () => { await SecureStorage.remove('tokens'); await SecureStorage.remove('pending'); if (Auth.lastServer) await SecureStorage.set('lastServer', Auth.lastServer); await SecureStorage.remove('server'); }); }
+ static async clear() { const version = ++Auth.version; Auth.tokens = null; Auth.server = ''; Auth.refresh = null; Auth.completing = null; await Auth.write(version, async () => {
+  const cleanup = await Promise.allSettled([SecureStorage.remove('tokens'), SecureStorage.remove('pending'), SecureStorage.remove('server'), ...(Auth.lastServer ? [SecureStorage.set('lastServer', Auth.lastServer)] : [])]);
+  const failure = cleanup.find(result => result.status === 'rejected');
+  if (failure?.status === 'rejected') throw failure.reason;
+ }); }
 }

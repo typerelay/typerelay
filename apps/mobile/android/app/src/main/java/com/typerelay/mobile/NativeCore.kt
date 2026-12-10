@@ -3,17 +3,32 @@ package com.typerelay.mobile
 import android.content.Context
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 object NativeCore {
     init { System.loadLibrary("typerelay_mobile") }
     @JvmStatic external fun call(directory: String, shared: String, request: String): String
     private val publishesKeyboard = setOf("state", "save", "delete", "trash_action", "sync", "suspend", "reset")
     fun shared(context: Context) = File(context.noBackupFilesDir, "keyboard")
-    @Synchronized fun execute(context: Context, request: JSONObject, keyboard: Boolean = false): JSONObject {
+    private val writer = Any()
+    internal val keyboardCacheLock = Any()
+    private val snapshotReads = setOf("keyboard", "keyboard_matches", "keyboard_render")
+    private val usageQueue = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(64), ThreadPoolExecutor.DiscardPolicy())
+    fun recordUsage(context: Context, request: JSONObject) {
+        val app = context.applicationContext
+        usageQueue.execute { runCatching { execute(app, request, keyboard = true) } }
+    }
+    fun execute(context: Context, request: JSONObject, keyboard: Boolean = false): JSONObject {
+        if (keyboard && request.optString("action") in snapshotReads) return invoke(context, request, keyboard)
+        return synchronized(writer) { invoke(context, request, keyboard) }
+    }
+    private fun invoke(context: Context, request: JSONObject, keyboard: Boolean = false): JSONObject {
         val directory = if (keyboard) shared(context) else File(context.noBackupFilesDir, "typerelay")
         val action = request.optString("action")
         val response = try { JSONObject(call(directory.path, shared(context).path, request.toString())) }
-        finally { if (!keyboard && action in publishesKeyboard) pruneKeyboardCache(context, action == "reset") }
+        finally { if (!keyboard && action in publishesKeyboard) synchronized(keyboardCacheLock) { pruneKeyboardCache(context, action == "reset") } }
         if (response.has("error")) throw CoreException(response.getString("error"), response.optInt("status", 0))
         return response
     }
@@ -21,7 +36,7 @@ object NativeCore {
         val files = File(context.cacheDir, "keyboard").listFiles().orEmpty()
         if (files.isEmpty()) return
         // Sync can publish a changed snapshot even when a later operation reports an error.
-        val retained = if (reset) emptySet() else runCatching {
+        val retained = if (reset || File(shared(context), "keyboard.signed-out").exists()) emptySet() else runCatching {
             val libraries = JSONObject(File(shared(context), "keyboard.json").readText()).getJSONArray("libraries")
             buildSet {
                 for (i in 0 until libraries.length()) {

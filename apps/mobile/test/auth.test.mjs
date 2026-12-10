@@ -35,6 +35,18 @@ for (const boundary of ['bind', 'tokens']) test('sign-out drains an in-flight ' 
  assert.equal(f.Auth.tokens, null); assert.equal(f.storage.has('tokens'), false); assert.equal(f.storage.has('server'), false); assert.equal(f.actions.at(-1), 'reset');
 });
 
+test('credential cleanup still clears pending auth and the server when token deletion fails', async () => {
+ const f = fixture(); f.Auth.tokens = tokens; f.Auth.server = 'https://old.test'; f.Auth.lastServer = f.Auth.server;
+ f.storage.set('tokens', tokens); f.storage.set('server', f.Auth.server);
+ const remove = f.SecureStorage.remove;
+ f.SecureStorage.remove = async key => { if (key === 'tokens') throw new Error('Secure store denied deletion'); return remove(key); };
+ await assert.rejects(f.Auth.clear(), /denied deletion/);
+ assert.equal(f.Auth.tokens, null);
+ assert.equal(f.storage.has('pending'), false);
+ assert.equal(f.storage.has('server'), false);
+ assert.equal(f.storage.get('lastServer'), 'https://old.test');
+});
+
 for (const status of [200, 401]) test('stale refresh ' + status + ' cannot modify the next mobile account', async () => {
  const f = fixture(); f.Auth.tokens = tokens; f.Auth.server = 'https://old.test';
  const pending = assert.rejects(f.Auth.access(), /Connection changed/); await tick(); await f.Auth.clear();

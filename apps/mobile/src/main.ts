@@ -264,9 +264,18 @@ export class MobileApp {
   void MobileApp.refreshTrashCount();
   MobileApp.$('logout').onclick = () => { void MobileApp.busy(MobileApp.$('logout') as HTMLButtonElement, async () => {
    const result = await Swal.fire({ title: 'Sign out?', text: 'Cached snippets, pending edits, and drafts will be removed from this device.', icon: 'warning', showCancelButton: true, confirmButtonText: 'Sign out' }); if (!result.isConfirmed) return;
-   MobileApp.active = false; const server = Auth.server; const tokens = Auth.tokens; const cleared = Auth.clear(); await MobileApp.syncJob?.catch(() => undefined); await MobileApp.draftJob.catch(() => undefined); clearTimeout(MobileApp.draftTimer);
-   await cleared; await Native.call('reset', { access_token: tokens?.access_token }); if (tokens) await Auth.revoke(server, tokens).catch(() => undefined); MobileApp.assetURLs.clear(); MobileApp.editing = null;
-   await MobileApp.load(); MobileApp.switchScreen('snippets'); MobileApp.active = true;
+   MobileApp.active = false; const server = Auth.server; const tokens = Auth.tokens; const cleared = Promise.allSettled([Auth.clear()]); await MobileApp.syncJob?.catch(() => undefined); await MobileApp.draftJob.catch(() => undefined); clearTimeout(MobileApp.draftTimer);
+   try {
+    const credentialCleanup = await cleared;
+    const reset = await Promise.allSettled([Native.call('reset', { access_token: tokens?.access_token })]);
+    MobileApp.assetURLs.clear(); MobileApp.editing = null;
+    MobileApp.state = { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] };
+    for (const listener of MobileApp.listeners) listener();
+    MobileApp.switchScreen('snippets');
+    if (tokens) await Auth.revoke(server, tokens).catch(() => undefined);
+    const failure = [...credentialCleanup, ...reset].find(result => result.status === 'rejected');
+    if (failure?.status === 'rejected') throw failure.reason;
+   } finally { MobileApp.active = true; }
   }); };
  }
  static configureSwipeSettings() {
