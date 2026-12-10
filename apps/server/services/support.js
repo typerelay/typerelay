@@ -60,20 +60,29 @@ export class Yaml {
 	// The helper answers each input line separately: one process validates every entry on its own.
 	static async each(matches) { return matches.length ? Yaml.execute(matches.map(match => ({ matches: [match] })), true) : []; }
 	static async execute(payload, lines = false) {
+		const limit = 16 * 1048576;
 		const input = (lines ? payload : [payload]).map(item => JSON.stringify(item) + '\n').join('');
-		Support.assert(Buffer.byteLength(input) <= 16 * 1048576, 'Validation input too large');
+		Support.assert(Buffer.byteLength(input) <= limit, 'Validation input too large');
 		return new Promise((resolve, reject) => {
 			const child = spawn(process.env.YAML_HELPER || '/usr/local/bin/typerelay-yaml', [], { stdio: ['pipe', 'pipe', 'pipe'] });
-			let output = '';
+			const chunks = [];
+			let size = 0;
 			let error = '';
 			const timer = setTimeout(() => { child.kill(); reject(new Fault(422, 'YAML validation timed out')); }, 10000);
 			child.on('error', reject);
-			child.stdout.on('data', data => { output += data; if (output.length > 16 * 1048576) child.kill(); });
+			child.stdout.on('data', data => {
+				if (size > limit) return;
+				size += data.length;
+				if (size > limit) child.kill(); else chunks.push(data);
+			});
+			child.stderr.setEncoding('utf8');
 			child.stderr.on('data', data => { if (error.length < 2048) error += data; });
 			child.on('close', code => {
 				clearTimeout(timer);
 				try {
+					Support.assert(size <= limit, 'YAML helper output too large', 422);
 					Support.assert(code === 0, error || 'YAML helper failed', 422);
+					const output = Buffer.concat(chunks, size).toString('utf8');
 					if (lines) { const results = output.trim().split('\n').map(line => JSON.parse(line)); Support.assert(results.length === payload.length, 'YAML helper failed', 422); return resolve(results); }
 					const result = JSON.parse(output);
 					Support.assert(!result.error, result.error, 422);

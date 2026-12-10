@@ -33,7 +33,7 @@ for (const active of [undefined, false, true]) test(`optional session reads: tra
 	await method('assets', 'visible', globals)(ctx, ['a'.repeat(64)], session);
 	await method('billing', 'account', globals)('account', session);
 	globals.Member = model({ role: 'owner' });
-	globals.Billing = { entitlements: () => ({ capabilities: { team: true } }), memberAllowed: async () => true };
+	globals.Billing = { entitlements: () => ({ capabilities: { team: true } }), memberAllowed: async () => true, trackingContext: () => ({}) };
 	globals.Support.id = value => value;
 	await method('support', 'context', globals)('user', 'account', session);
 	for (const name of ['Member', 'Ticket', 'Device']) globals[name] = model(0);

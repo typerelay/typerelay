@@ -152,7 +152,7 @@ export class PublicApi {
 			case 'batch_snippets': return Libraries.batch(ctx, body, session);
 			case 'search_snippets': {
 				const text = Support.text(query.q, 200).toLowerCase();
-				const items = (await Libraries.list(ctx)).flatMap(library => library.snippets.filter(snippet => [snippet.trigger, snippet.title, snippet.content.text].some(value => value?.toLowerCase().includes(text))).map(snippet => ({ ...snippet, library_name: library.name })));
+				const items = (await Libraries.list(ctx)).flatMap(library => library.snippets.filter(snippet => [snippet.effective_trigger, snippet.trigger, snippet.title, snippet.content.text].some(value => value?.toLowerCase().includes(text))).map(snippet => ({ ...snippet, library_name: library.name })));
 				return PublicApi.page(items, query);
 			}
 			case 'get_asset_metadata': return Assets.metadata(await Assets.get(ctx, id));
@@ -168,7 +168,7 @@ export class PublicApi {
 				return PublicApi.page(await Conflict.find({ account: ctx.account, library: { $in: libraries.map(library => library._id) }, resolved: false }).lean(), query);
 			}
 			case 'resolve_conflict': return Libraries.resolve(ctx, id, body, session);
-			case 'get_operation': { const prior = await Operation.findOne({ account: ctx.account, user: ctx.user, operation: id }).lean(); if (prior) Auth.requireScope(ctx, prior.result.api_scope || 'internal:receipt'); return prior ? { found: true, ...await Libraries.receipt(ctx, prior.result) } : { found: false }; }
+			case 'get_operation': { const prior = await Operation.findOne({ account: ctx.account, user: ctx.user, operation: id, ...Libraries.live() }).lean(); if (prior) Auth.requireScope(ctx, prior.result.api_scope || 'internal:receipt'); return prior ? { found: true, ...await Libraries.receipt(ctx, prior.result) } : { found: false }; }
 			case 'get_team': return Team.list(ctx);
 			case 'create_group': return Team.group(ctx, null, body, session);
 			case 'update_group': return Team.group(ctx, id, body, session);

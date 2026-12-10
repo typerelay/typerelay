@@ -647,10 +647,16 @@ export class Libraries {
 		}
 		await Library.updateOne({ _id: library._id }, { $inc: { revision: 1 } }, { session });
 	}
+	static trashTarget(target) {
+		Support.assert(['library', 'snippet'].includes(target?.type), 'Invalid Trash action');
+		Support.assert(target.type !== 'library' || target.id === target.library, 'Library Trash target IDs must match');
+		return target.library;
+	}
 	static async trashAction(ctx, target, action, session) {
-		Support.assert(['library', 'snippet'].includes(target.type) && ['trash', 'restore', 'purge'].includes(action), 'Invalid Trash action');
+		Support.assert(['trash', 'restore', 'purge'].includes(action), 'Invalid Trash action');
+		const id = Libraries.trashTarget(target);
 		// Purging needs neither the personalized account-wide view nor the snippets.
-		const library = action === 'purge' ? await Libraries.raw(ctx, target.library, session) : await Libraries.get(ctx, target.library, session, true);
+		const library = action === 'purge' ? await Libraries.raw(ctx, id, session) : await Libraries.get(ctx, id, session, true);
 		const access = Support.access(ctx, library);
 		Support.assert((target.type === 'library' || action === 'purge') ? access.manage : access.edit, 'Not permitted to change this Trash item', 403);
 		const record = target.type === 'library' ? library : await Snippet.findOne({ library: library._id, id: target.id }).session(session).read('primary').lean();
@@ -678,12 +684,11 @@ export class Libraries {
 	// Validates the whole selection against one snapshot, then purges once per library instead of once per target.
 	static async empty(ctx, targets, session) {
 		Support.assert(Array.isArray(targets) && targets.length <= 10000, 'Invalid Trash selection');
-		const libraryIds = [...new Set(targets.map(target => Support.id(target?.library)))];
+		const libraryIds = [...new Set(targets.map(target => Support.id(Libraries.trashTarget(target))))];
 		const libraries = new Map((await Library.find({ _id: { $in: libraryIds }, account: ctx.account }).session(session).read('primary').lean()).map(library => [String(library._id), library]));
 		const records = new Map((await Snippet.find({ account: ctx.account, library: { $in: libraryIds }, id: { $in: targets.filter(target => target.type === 'snippet').map(target => String(target.id)) } }).session(session).read('primary').lean()).map(row => [row.library + ':' + row.id, row]));
 		const batches = new Map(); const seen = new Set();
 		for (const target of targets) {
-			Support.assert(['library', 'snippet'].includes(target.type), 'Invalid Trash action');
 			const library = libraries.get(target.library);
 			Support.assert(library && Support.access(ctx, library).read, 'Library not found', 404);
 			Support.assert(Support.access(ctx, library).manage, 'Not permitted to change this Trash item', 403);
