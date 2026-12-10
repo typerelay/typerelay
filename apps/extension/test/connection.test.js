@@ -11,12 +11,13 @@ class Fixture {
 		fixture.snapshot = { protocol: 6, cursor: 1, libraries: [{ _id: 'library', name: 'Private', state: 'active', snippets: [{ id: 'snippet', state: 'active', title: 'Private', content: { type: 'plain_text', text: 'Private text' } }] }] };
 		const storage = data => ({ get: async keys => keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
 		globalThis.chrome = { storage: { local: storage(fixture.data), session: storage(fixture.session) }, runtime: { onMessage: { addListener: listener => { fixture.listener = listener; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }, getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { onUpdated: { addListener: listener => { fixture.update = listener; } }, remove: async () => {}, query: async () => [] }, alarms: { onAlarm: { addListener() {} } } };
-		globalThis.caches = { delete: async () => { fixture.cache.clear(); }, open: async () => ({ match: async key => fixture.cache.get(key), put: async (key, value) => { await fixture.beforeCache?.(); fixture.cache.set(key, value); }, keys: async () => [...fixture.cache.keys()].map(url => ({ url })), delete: async key => fixture.cache.delete(key.url ?? key) }) };
+		globalThis.caches = { delete: async () => { fixture.cache.clear(); }, open: async () => ({ match: async key => fixture.cache.get(key), put: async (key, value) => { await fixture.beforeCache?.(); fixture.cache.set(key, value); }, keys: async () => [...fixture.cache.keys()].map(url => ({ url })), delete: async key => { await fixture.beforeDelete?.(); return fixture.cache.delete(key.url ?? key); } }) };
 		globalThis.fetch = async url => {
 			fixture.requests.push(url);
 			if (url.endsWith('/oauth/token')) return fixture.tokens ? fixture.tokens() : Response.json({ access_token: 'renewed', refresh_token: 'renewed-refresh', expires_in: 900 });
 			if (url.endsWith('/connection')) return Response.json({ disconnected: true });
 			if (url.includes('/sync?')) return fixture.response ? fixture.response() : Response.json(fixture.snapshot);
+			if (url.includes('/assets/') && fixture.assetError) throw Error('Download failed');
 			if (url.includes('/assets/')) return new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'image/png' } });
 			throw new Error(url);
 		};
@@ -149,7 +150,29 @@ test('an incremental permission change prunes only unreferenced cached images', 
  assert.equal((await f.send('sync')).ok, true);
  assert.equal(f.cache.size, 2);
  f.snapshot = { protocol: 6, cursor: 2, libraries: [], accessible: ['remaining'] };
+ f.beforeDelete = () => { throw Error('Temporary cache failure'); };
+ assert.equal((await f.send('sync')).ok, false);
+ assert.deepEqual(f.data.items.map(item => item.id), ['other']);
+ delete f.beforeDelete;
  assert.equal((await f.send('sync')).ok, true);
  assert.ok(f.requests.some(url => url.endsWith('/sync?cursor=1')));
+ assert.ok(f.requests.some(url => url.endsWith('/sync?cursor=2')));
  assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [sharedId]);
+});
+
+test('a failed image download cannot retain revoked images or prevent a later retry', async () => {
+ const f = await Fixture.start();
+ const entry = f.snapshot.libraries[0].snippets[0];
+ const [oldId, newId] = ['a'.repeat(64), 'b'.repeat(64)];
+ entry.revision = 1; entry.content.assets = [oldId];
+ assert.equal((await f.send('sync')).ok, true);
+ entry.revision++; entry.content.assets = [newId];
+ f.snapshot.cursor++;
+ f.assetError = true;
+ assert.equal((await f.send('sync')).ok, false);
+ assert.equal(f.cache.size, 0);
+ f.assetError = false;
+ f.snapshot.libraries = [];
+ assert.equal((await f.send('sync')).ok, true);
+ assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [newId]);
 });

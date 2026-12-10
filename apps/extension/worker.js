@@ -130,19 +130,22 @@ async function sync() {
 		const snapshot = await response.json();
 		if (snapshot.protocol !== 6) throw new Error('TypeRelay sync protocol mismatch');
 		const cache = await connection.write(version, () => caches.open('typerelay-assets-v1'));
-		const ids = new Set(snapshot.libraries.filter(library => library.state === 'active').flatMap(library => library.snippets.flatMap(snippet => snippet.content?.assets || [])));
-		for (const id of ids) {
-			if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Invalid asset ID');
-			const key = `${origin}${assetPath(id)}`;
-			if (!await cache.match(key)) { connection.assert(version); const image = await request(assetPath(id)); await connection.write(version, () => cache.put(key, image)); }
-		}
 		const items = mergeItems(Array.isArray(stored.items) ? stored.items : [], snapshot);
 		const statisticsIdentity = snapshot.statistics_identity ? { server: origin, account: snapshot.statistics_identity.account, user: snapshot.statistics_identity.user } : null;
 		const prune = cursor === 0 || snapshot.resync || snapshot.cursor !== stored.prunedAssetCursor || items.length !== stored.items?.length || snapshot.libraries.length > 0;
 		await connection.write(version, async () => { await chrome.storage.local.set({ items, cursor: snapshot.cursor, lastSync: Date.now(), statisticsIdentity, ...(prune && { prunedAssetCursor: null }) }); await usage.retain(statisticsIdentity); });
 		if (prune) {
 			const referenced = new Set(items.flatMap(item => item.content?.assets || []));
-			for (const key of await cache.keys()) if (!referenced.has(key.url.split('/').at(-1))) await connection.write(version, () => cache.delete(key));
+			for (const key of await cache.keys()) {
+				const id = key.url.split('/').at(-1);
+				if (key.url !== origin + assetPath(id) || !referenced.delete(id)) await connection.write(version, () => cache.delete(key));
+			}
+			for (const id of referenced) {
+				if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Invalid asset ID');
+				connection.assert(version);
+				const image = await request(assetPath(id));
+				await connection.write(version, () => cache.put(origin + assetPath(id), image));
+			}
 			await connection.write(version, () => chrome.storage.local.set({ prunedAssetCursor: snapshot.cursor }));
 		}
 		await usage.flush().catch(() => undefined);
