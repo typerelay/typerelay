@@ -1196,6 +1196,10 @@ impl Database {
         pending.retain(|(_, operation)| !operation.is_null());
         Ok(())
     }
+    fn operation_mentions_library(operation: &Value, matches: impl Fn(&str) -> bool) -> bool {
+        [&operation["library"], &operation["body"]["destination_library"], &operation["source"], &operation["destination"]]
+            .into_iter().filter_map(Value::as_str).any(matches)
+    }
     fn apply_server_removals(&self, response: &Value, admission_failed: bool) -> Result<Vec<(i64, Value)>> {
         let mut tombstoned = std::collections::BTreeSet::new();
         let purged: std::collections::BTreeSet<_> = response["purged"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -1218,7 +1222,15 @@ impl Database {
                 tombstoned.insert(snippet);
             }
             for record in self.records(id)? {
-                if let Some(snippet) = record["id"].as_str() { tombstoned.insert(snippet.to_owned()); }
+                let Some(snippet) = record["id"].as_str() else { continue; };
+                if record["state"] != "purged" && destinations.contains_key(snippet) {
+                    // The server moved this record before purging its former library. Drop the
+                    // old projection so the destination can install its record on a later pull.
+                    self.connection.execute("DELETE FROM snippets WHERE id=?1", [snippet])?;
+                    self.connection.execute("DELETE FROM snippet_assets WHERE snippet=?1", [snippet])?;
+                } else {
+                    tombstoned.insert(snippet.to_owned());
+                }
             }
             self.scrub(id, None)?;
             self.connection.execute("UPDATE libraries SET data=?2,name='purged-'||id,version=version+1 WHERE id=?1", params![id,json!({"_id":id,"state":"purged","permissions":{}}).to_string()])?;
@@ -1234,8 +1246,7 @@ impl Database {
         self.remove_tombstoned_operations(&tombstoned, &mut pending)?;
         if !purged.is_empty() {
             for (seq, operation) in &mut pending {
-                if [&operation["library"], &operation["body"]["destination_library"], &operation["source"], &operation["destination"]]
-                    .into_iter().any(|value| value.as_str().is_some_and(|id| purged.contains(id))) {
+                if Self::operation_mentions_library(operation, |id| purged.contains(id)) {
                     self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
                     *operation = Value::Null;
                 }
@@ -1267,7 +1278,7 @@ impl Database {
                 revoked.insert(id);
             }
             for (seq, operation) in &mut pending {
-                if [ &operation["library"], &operation["body"]["destination_library"] ].into_iter().any(|value| value.as_str().is_some_and(|id| revoked.contains(id))) {
+                if Self::operation_mentions_library(operation, |id| revoked.contains(id)) {
                     self.recover_operation(operation, "Library access was removed")?;
                     self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
                     *operation = Value::Null;
@@ -1526,7 +1537,7 @@ mod tests {
         let db = fixture.db();
         let remote = |id: &str, records: Value| json!({"_id":id,"name":id,"revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":records});
         let record = |id: &str| json!({"id":id,"revision":1,"state":"active","content":{"version":1,"type":"plain_text","text":id}});
-        db.apply(&json!({"libraries":[remote("revoked",json!([record("revoked-snippet")])), remote("purged",json!([record("purged-snippet")])), remote("retained",json!([record("purged-record")]))],"cursor":10}), None).unwrap();
+        db.apply(&json!({"libraries":[remote("revoked",json!([record("revoked-snippet")])), remote("purged",json!([record("purged-snippet"),record("confirmed-move")])), remote("retained",json!([record("purged-record")]))],"cursor":10}), None).unwrap();
         let source = db.editor("revoked").unwrap();
         db.batch("revoked", Some("retained"), &db.batch_items(&source, &source.ids).unwrap()).unwrap();
         assert!(db.record("retained", "revoked-snippet").unwrap().is_some());
@@ -1539,7 +1550,7 @@ mod tests {
             let id = format!("local-{index}");
             db.put_library(&remote(&id,json!([])),&id,false).unwrap();
         }
-        let response = json!({"protocol":6,"libraries":[remote("new-a",json!([])),remote("new-b",json!([])),remote("new-c",json!([]))],
+        let response = json!({"protocol":6,"libraries":[remote("new-a",json!([record("confirmed-move")])),remote("new-b",json!([])),remote("new-c",json!([]))],
             "accessible":["retained","new-a","new-b","new-c"], "purged":["purged"],
             "tombstones":[{"library":"retained","id":"purged-record","revision":2}],"conflicts":[],"cursor":20});
         for _ in 0..2 {
@@ -1555,6 +1566,25 @@ mod tests {
             assert_eq!(db.meta("cursor").unwrap(), Some(json!(10)));
             db.snapshot().unwrap();
         }
+        db.trash_action(&json!({"type":"library","id":"local-0","library":"local-0","revision":1}), "trash").unwrap();
+        db.apply(&response, None).unwrap();
+        assert_eq!(db.record("new-a","confirmed-move").unwrap().unwrap()["state"], "active");
+        assert!(db.record("purged","confirmed-move").unwrap().is_none());
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(20)));
+    }
+
+    #[test]
+    fn destination_revocation_releases_source_of_queued_merge() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let library = |id: &str| json!({"_id":id,"name":id,"revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":format!("snippet-{id}"),"state":"active","revision":1,"content":{"version":1,"type":"plain_text","text":id}}]});
+        db.apply(&json!({"libraries":[library("source"),library("destination")]}), None).unwrap();
+        assert!(db.merge("source","destination").unwrap());
+        assert!(db.pending_merge("source").unwrap());
+        db.apply(&json!({"accessible":["source"]}),None).unwrap();
+        assert_eq!(db.library("destination").unwrap()["state"], "revoked");
+        assert!(!db.pending_merge("source").unwrap());
+        db.editable("source").unwrap();
     }
 
     #[test]
