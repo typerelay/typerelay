@@ -2,15 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveCursor, mergeItems } from '../merge.js';
 
-const snippet = (id, trigger, extra = {}) => ({ id, trigger, title: id, content: { type: 'plain_text', text: id }, state: 'active', ...extra });
+const snippet = (id, trigger, extra = {}) => ({ id, trigger, title: id, content: { type: 'plain_text', text: id }, state: 'active', revision: 3, ...extra });
 const library = (_id, snippets, extra = {}) => ({ _id, name: _id, shared: false, state: 'active', snippets, ...extra });
 const item = (id, trigger, libraryId, extra = {}) => ({ id, trigger, title: id, library: libraryId, library_id: libraryId, shared: false, content: { type: 'plain_text', text: id }, ...extra });
 
 test('resolveCursor keeps a valid stored cursor and falls back to zero when state is missing', () => {
 	assert.equal(resolveCursor({ items: [], cursor: 5 }), 5);
-	assert.equal(resolveCursor({ items: [{}], cursor: 7 }), 7);
+	assert.equal(resolveCursor({ items: [{ revision: 1 }], cursor: 7 }), 7);
 	assert.equal(resolveCursor({}), 0);
 	assert.equal(resolveCursor({ cursor: 5 }), 0);
+	assert.equal(resolveCursor({ items: [{}], cursor: 5 }), 0);
 	assert.equal(resolveCursor({ items: [{}] }), 0);
 	assert.equal(resolveCursor({ items: [{}], cursor: 0 }), 0);
 	assert.equal(resolveCursor({ items: [{}], cursor: 'stale' }), 0);
@@ -22,6 +23,7 @@ test('incremental merge replaces changed libraries and retains unchanged ones', 
 	const merged = mergeItems(existing, snapshot);
 	assert.deepEqual(merged.map(row => row.id).sort(), ['a1', 'a2', 'b1']);
 	assert.equal(merged.find(row => row.id === 'a1').trigger, 'a1-changed');
+	assert.equal(merged.find(row => row.id === 'a1').revision, 3);
 });
 
 test('tombstones and purged libraries remove their snippets', () => {

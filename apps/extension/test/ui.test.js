@@ -332,3 +332,32 @@ test('copying a cursor snippet strips marker output and explains omitted positio
  assert.deepEqual(fixture.writes, ['Hello world']); assert.match(fixture.dom.window.document.querySelector('#status').textContent, /Cursor positioning was omitted/);
  fixture.dom.window.close();
 });
+
+test('AI results use library IDs and refresh old cached revisions before copying', async () => {
+	const dom = page('popup');
+	globalThis.DOMParser = dom.window.DOMParser;
+	const copied = []; const requests = [];
+	Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: async text => copied.push(text) } });
+	dom.window.close = () => {};
+	const state = { enabled: true, identity: { account: 'account', user: 'user' }, effective: { search: {} }, revisions: {} };
+	let items = [{ id: 'snippet', library: 'Team', library_id: 'library', content: { type: 'plain_text' } }];
+	globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { sendMessage: async message => {
+		requests.push(message);
+		if (message.type === 'status') return { ok: true, value: { connected: true, origin: 'https://server.test' } };
+		if (message.type === 'snapshot') return { ok: true, value: { items } };
+		if (message.type === 'sync') { items = [{ ...items[0], revision: 4 }]; return { ok: true, value: {} }; }
+		if (message.type === 'prepare') return { ok: true, value: { item: items[0], rendered: { text: 'copied', fields: [] } } };
+		if (message.type === 'usage') return { ok: true, value: {} };
+		if (message.type === 'ai-request' && message.path === '/settings') return { ok: true, value: { status: state } };
+		if (message.type === 'ai-request' && message.path === '/search') return { ok: true, value: { status: state, results: [{ id: 'snippet', library: 'library', revision: 4, source: 'server' }], html: '<div><button data-ai-result data-snippet="snippet" data-library="library" data-source="server">Copy</button></div>' } };
+		throw Error('Unexpected request ' + message.type);
+	} } };
+	await import('../dist/popup.js?ai=' + randomUUID()); await tick(); await tick();
+	document.querySelector('[data-ai-query]').value = 'find it';
+	document.querySelector('[data-ai-search-run]').click(); await tick(); await tick();
+	assert.deepEqual(requests.find(message => message.path === '/search').body.libraries, ['library']);
+	document.querySelector('[data-ai-result]').click(); await tick(); await tick();
+	assert.equal(requests.filter(message => message.type === 'sync').length, 1);
+	assert.deepEqual(copied, ['copied']);
+	dom.window.close();
+});
