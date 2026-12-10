@@ -32,7 +32,7 @@ TypeRelay does not execute imported scripts, formulas, macros or vendor commands
 
 ## YAML import and export
 
-The web **New library** form can also validate and import TypeRelay YAML. On a desktop, use:
+The web **New library** form can validate and import TypeRelay YAML. Code and plain text keep their declared type, including snippets that contain literal RTF source. On a desktop, use:
 
 ```fish
 typerelay import yaml ./snippets.yml --name "Imported"

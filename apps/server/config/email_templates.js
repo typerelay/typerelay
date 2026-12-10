@@ -15,7 +15,7 @@ export const emailTemplates = {
 	'email-confirmation': {
 		name: 'Confirm email address',
 		subject: 'Confirm your Type Relay email address',
-		html: '<p>Hi {{name}},</p>\n<p>Thanks for signing up for Type Relay! Please confirm your email address to keep your account:</p>\n<p><a href="{{url}}">Confirm your email address</a></p>\n<p>Accounts without a confirmed email address are deleted 24 hours after signup. If you did not create an account, you can safely ignore this email.</p>',
+		html: '<p>Hi {{name}},</p>\n<p>Thanks for signing up for Type Relay! Please confirm your email address to finish setting up your account.</p>\n<p><a href="{{url}}">Confirm your email address</a></p>\n<p>If you are the only member of your only account, confirm within 24 hours of signup to keep it. If you did not create an account, you can safely ignore this email.</p>',
 		variables: ['name', 'url'],
 	},
 	'email-change': {

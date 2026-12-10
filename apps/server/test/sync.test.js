@@ -774,6 +774,14 @@ test('downgraded retained members do not block purge; cleanup continues after an
 	} finally { replacement.mock.restore(); }
 });
 
+test('YAML export and web import preserve literal RTF in code and plain text', async () => {
+	const text = String.raw`{\rtf1\ansi literal source}`;
+	const entries = ['code', 'plain_text'].map(type => Libraries.exportEntry({ title: type, content: { type, version: 1, text, language: 'rtf' } }));
+	const { yaml } = await Yaml.export(entries);
+	const preview = await Libraries.previewImport('yaml', { source: yaml });
+	assert.deepEqual(preview.entries.map(entry => entry.content), entries.map(entry => Libraries.content(entry)));
+});
+
 test('near-limit libraries survive web import, restore and a move without counting display copies', async () => {
 	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Size boundary' }))._id);
 	await Fixture.create(ctx);

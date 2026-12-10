@@ -7,7 +7,7 @@ import { Security } from '../services/security.js';
 import { Support, Yaml } from '../services/support.js';
 import { Libraries } from '../services/libraries.js';
 import { Team } from '../services/team.js';
-import { Integration, IntegrationToken, ApiAudit, Member, Account, Device, Conflict, Operation, OAuthClient } from '../model/index.js';
+import { Integration, IntegrationToken, ApiAudit, Member, Account, Library, Device, Conflict, Operation, OAuthClient } from '../model/index.js';
 import { operations } from './catalog.js';
 import { Billing } from '../services/billing.js';
 import { ApiRateLimit } from '../rate_limit.js';
@@ -20,18 +20,23 @@ export class PublicApi {
 	static clean(value, raw = false) {
 		if (value == null || typeof value !== 'object') return value;
 		if (value instanceof Date) return value.toISOString();
-		if (value._bsontype === 'ObjectId') return String(value);
+		if (value._bsontype === 'ObjectId' && typeof value.toHexString === 'function') return String(value);
 		if (Array.isArray(value)) return value.map(item => PublicApi.clean(item, raw));
+		if (raw) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, PublicApi.clean(item, true)]));
 		const result = {};
 		for (const [key, item] of Object.entries(value)) {
-			if (!raw && (['__v', 'records', 'replace', 'purge_readers', 'hash', 'refresh', 'api_scope'].includes(key) || (key === 'snippets' && value.creator))) continue;
-			if (key === '_id') { if (!value.id) result.id = String(item); } else result[key] = PublicApi.clean(item, raw || PublicApi.userKeys.includes(key));
+			if (['__v', 'records', 'replace', 'purge_readers', 'hash', 'refresh', 'api_scope'].includes(key) || (key === 'snippets' && value.creator)) continue;
+			if (key === '_id') { if (!value.id) result.id = String(item); } else result[key] = PublicApi.clean(item, PublicApi.userKeys.includes(key));
 		}
 		return result;
 	}
-	static page(rows, query) {
+	static pageLimit(query) {
 		const limit = Number(query.limit || 50);
 		Support.assert(Number.isInteger(limit) && limit >= 1 && limit <= 100, 'Limit must be 1–100');
+		return limit;
+	}
+	static page(rows, query) {
+		const limit = PublicApi.pageLimit(query);
 		const sorted = rows.map(row => PublicApi.clean(row)).sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
 		const rest = sorted.filter(row => !query.cursor || String(row.id) > String(query.cursor));
 		return { items: rest.slice(0, limit), next_cursor: rest.length > limit ? String(rest[limit - 1].id) : null };
@@ -136,8 +141,20 @@ export class PublicApi {
 		const id = params.id;
 		switch (operation) {
 			case 'get_identity': return { user: ctx.user, account: ctx.account, scopes: ctx.scopes };
-			case 'list_libraries': return PublicApi.page(await Libraries.list(ctx), query);
-			case 'get_library': return Libraries.view(ctx, await Libraries.get(ctx, id));
+			case 'list_libraries': {
+				const limit = PublicApi.pageLimit(query);
+				const shared = Support.admin(ctx) ? { shared: true } : { shared: true, $or: [{ members: ctx.user }, { groups: { $in: ctx.groups } }] };
+				const filter = { account: ctx.account, state: 'active', $or: [{ creator: ctx.user }, shared] };
+				if (query.cursor) filter._id = { $gt: Support.id(query.cursor) };
+				const rows = await Library.find(filter).sort({ _id: 1 }).limit(limit + 1).lean();
+				const items = rows.slice(0, limit).map(library => Libraries.view(ctx, library));
+				return { items, next_cursor: rows.length > limit ? items.at(-1)._id : null };
+			}
+			case 'get_library': {
+				const library = await Libraries.raw(ctx, id);
+				Support.assert(library.state === 'active', 'Library not found', 404);
+				return Libraries.view(ctx, library);
+			}
 			case 'create_library': return { library: await Libraries.create(ctx, body, session) };
 			case 'update_library': return Libraries.settings(ctx, id, body, session);
 			case 'list_snippets': return PublicApi.page((await Libraries.get(ctx, id)).snippets, query);

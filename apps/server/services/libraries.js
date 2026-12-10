@@ -300,7 +300,7 @@ export class Libraries {
 					}
 				}
 				if (record.html && format === 'textblaze') { const rich = RichText.content({ version: 2, type: 'rich_text', markdown: record.html, variables: {} }); text = rich.text; entry.content = rich; entry.warnings.push('Imported HTML as rich text; remote images are cached when the import is committed.'); }
-				if (!['raycast', 'keyboardmaestro'].includes(format) && typeof text === 'string' && /^\{\\rtf/i.test(text)) { const rich = RichText.content({ version: 2, type: 'rich_text', markdown: RichText.rtf(text), variables: {} }); text = rich.text; entry.content = rich; entry.warnings.push('Imported RTF as rich text; embedded images are cached when committed.'); }
+				if (!['yaml', 'raycast', 'keyboardmaestro'].includes(format) && typeof text === 'string' && /^\{\\rtf/i.test(text)) { const rich = RichText.content({ version: 2, type: 'rich_text', markdown: RichText.rtf(text), variables: {} }); text = rich.text; entry.content = rich; entry.warnings.push('Imported RTF as rich text; embedded images are cached when committed.'); }
 				if (typeof text !== 'string') { entry.error ||= 'No readable text found; images/binary content cannot be imported.'; text = ''; }
 				const commandText = format === 'keyboardmaestro' ? text + '\n' + (record.text || '') : text;
 				const dynamic = format !== 'yaml' && (/\{(?:[a-z][a-z0-9_-]*(?=[:;}])|=)/i.test(commandText) || /%[A-Za-z]|%\{|[⊢⊣]|\{\{|\$\|\$/.test(commandText) || /script|macro/i.test(String(record.type || record.kind || '')) || (format === 'raycast' && /\{(?:argument|clipboard|cursor)\b[^}]*\}/i.test(commandText)));

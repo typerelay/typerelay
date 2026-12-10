@@ -3,7 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import express from 'express';
-import { mongoose, Account, User, Member, Integration, ApiAudit, OAuthClient, Migration } from '../model/index.js';
+import { mongoose, Account, Library, User, Member, Integration, ApiAudit, OAuthClient, Migration } from '../model/index.js';
 import { Support } from '../services/support.js';
 import { Auth } from '../services/auth.js';
 import { Libraries } from '../services/libraries.js';
@@ -105,8 +105,8 @@ test('private CRUD, metadata, retries and search use the shared sync data', asyn
 	assert.equal((await ApiFixture.request('/libraries', 'GET', null, outsider)).value.items.length, 0);
 });
 test('template variables named like internal fields are returned intact while internal fields stay hidden', async () => {
-	const variables = Object.fromEntries(['hash', 'refresh', 'records', 'replace'].map(name => [name, { label: name, default: 'ABC', required: false }]));
-	const content = { version: 1, type: 'template', text: 'Hi {{hash}} {{refresh}} {{records}} {{replace}}', variables };
+	const variables = Object.fromEntries(['_id', 'id', 'hash', 'refresh', 'records', 'replace'].map(name => [name, { label: name, default: 'ABC', required: false }]));
+	const content = { version: 1, type: 'template', text: 'Hi {{_id}} {{id}} {{hash}} {{refresh}} {{records}} {{replace}}', variables };
 	const created = await ApiFixture.request('/libraries', 'POST', { operation_id: randomUUID(), name: 'Variables', snippets: [{ id: randomUUID(), title: 'Fields', trigger: null, content }] });
 	assert.equal(created.status, 200);
 	const id = created.value.library.id;
@@ -117,6 +117,40 @@ test('template variables named like internal fields are returned intact while in
 	assert.equal(created.value.library.purge_readers, undefined);
 	assert.deepEqual(PublicApi.clean({ _id: 'x', hash: 'secret', __v: 1, content: { variables: { hash: 1 } }, local: { refresh: 2 } }), { id: 'x', content: { variables: { hash: 1 } }, local: { refresh: 2 } });
 });
+test('metadata pages and individual libraries avoid all snippet reads', async t => {
+	t.mock.method(mongoose.models.Snippet, 'find', () => assert.fail('unexpected snippet read'));
+	const page = await ApiFixture.request('/libraries?limit=1');
+	assert.equal(page.status, 200);
+	assert.equal(page.value.items.length, 1);
+	const row = page.value.items[0];
+	const fetched = await ApiFixture.request('/libraries/' + row.id);
+	assert.equal(fetched.status, 200);
+	assert.deepEqual(fetched.value, row);
+	assert.equal(row.snippets, undefined);
+	assert.equal(row.permissions.read, true);
+});
+
+test('metadata pagination applies library sharing before taking the page', async () => {
+	const account = new mongoose.Types.ObjectId();
+	const user = new mongoose.Types.ObjectId();
+	const other = new mongoose.Types.ObjectId();
+	const group = new mongoose.Types.ObjectId();
+	const ctx = { account: String(account), user: String(user), groups: [String(group)], role: 'member' };
+	const libraries = await Library.insertMany([
+		{ name: 'private', creator: other }, { name: 'own', creator: user },
+		{ name: 'no grant', creator: other, shared: true }, { name: 'direct', creator: other, shared: true, members: [user] },
+		{ name: 'group', creator: other, shared: true, groups: [group] }, { name: 'trash', creator: user, state: 'trashed' }
+	].map(library => ({ account, state: 'active', ...library })));
+	const first = await PublicApi.run('list_libraries', ctx, {}, {}, { limit: 2 });
+	assert.deepEqual(first.items.map(row => row.name), ['own', 'direct']);
+	const last = await PublicApi.run('list_libraries', ctx, {}, {}, { limit: 2, cursor: first.next_cursor });
+	assert.deepEqual(last.items.map(row => row.name), ['group']);
+	assert.equal(last.next_cursor, null);
+	const admin = await PublicApi.run('list_libraries', { ...ctx, role: 'admin' }, {}, {}, {});
+	assert.deepEqual(admin.items.map(row => row.name), ['own', 'no grant', 'direct', 'group']);
+	await assert.rejects(PublicApi.run('get_library', ctx, { id: String(libraries.at(-1)._id) }), /Library not found/);
+});
+
 test('pagination, atomic stale moves, Trash and restore preserve IDs', async () => {
 	const library = ApiFixture.library;
 	const rows = (await ApiFixture.request('/libraries/' + library.id + '/snippets')).value.items;
