@@ -136,6 +136,11 @@ export class Libraries {
 		if (ctx) await Libraries.validateAssets(values, ctx, session);
 		return matches;
 	}
+	static librarySize(matches) {
+		const size = Buffer.byteLength(JSON.stringify(matches));
+		Support.assert(size <= 1048576, 'Library exceeds the engine limit', 409);
+		return size;
+	}
 	// Validates entries independently in one helper process; returns each entry's error or null.
 	static async failures(entries) {
 		const failures = entries.map(() => null); const pending = [];
@@ -401,7 +406,7 @@ export class Libraries {
 	static async create(ctx, body, session) {
 		const sourceEntries = body[Libraries.preparedYaml] || (body.yaml !== undefined ? (await Yaml.run(body.yaml)).matches : (body.snippets || []));
 		const entries=[];for(const entry of sourceEntries)entries.push(await Libraries.prepared(ctx,entry,session));
-		await Libraries.validate(entries, ctx, session);
+		Libraries.librarySize(await Libraries.validate(entries, ctx, session));
 		await Billing.assertResourceIncrease(ctx, 'libraries', 1, session);
 		await Billing.assertResourceIncrease(ctx, 'snippets', entries.length, session);
 		const bindings = body.library_asset_sources;
@@ -570,7 +575,7 @@ export class Libraries {
 			await Billing.assertResourceIncrease(ctx, 'snippets', snippetIncrease, session);
 			await Snippet.bulkWrite(writes, { session });
 		}
-		await Libraries.validate(await Snippet.find({ library: library._id, state: 'active' }).session(session).read('primary').lean(), ctx, session);
+		Libraries.librarySize(await Libraries.validate(await Snippet.find({ library: library._id, state: 'active' }).session(session).read('primary').lean(), ctx, session));
 		await Library.updateOne({ _id: library._id }, { $inc: { revision: 1 } }, { session });
 		await Support.change(ctx.account, library._id, 'snippets', session);
 		return { library: Libraries.view(ctx, await Libraries.get(ctx, id, session, true)), conflicts };
@@ -597,6 +602,15 @@ export class Libraries {
 			await Library.updateOne({ _id: source._id }, { $inc: { revision: 1 } }, { session });
 			await Support.change(ctx.account, source._id, 'trash', session);
 		} else {
+			const conflicts = { account: ctx.account, library: source._id, snippet: { $in: ids }, resolved: false };
+			const hasConflicts = await Conflict.exists(conflicts).session(session).read('primary');
+			if (hasConflicts) {
+				const { groups, members } = await Libraries.directory(ctx.account, session);
+				for (const member of members) {
+					const actor = { account: ctx.account, user: String(member.user), role: member.role, groups: groups.filter(group => group.users.some(user => Support.equal(user, member.user))).map(group => String(group._id)) };
+					Support.assert(!Support.access(actor, destination).edit || Support.access(actor, source).edit, 'Resolve the selected snippets’ conflicts before moving them to a library with more editors', 409);
+				}
+			}
 			const last = await Snippet.findOne({ library: destination._id }).sort({ position: -1 }).session(session).read('primary').lean();
 			let position = (last?.position ?? -1) + 1;
 			const writes = [];
@@ -607,10 +621,9 @@ export class Libraries {
 				writes.push({ updateOne: { filter: { _id: record._id }, update: { $set: { library: destination._id, position: position++, ...change }, $inc: { revision: 1 } }, timestamps: item.value !== undefined } });
 			}
 			await Snippet.bulkWrite(writes, { session });
-			await Conflict.updateMany({ account: ctx.account, library: source._id, snippet: { $in: ids } }, { $set: { library: destination._id } }, { session });
+			if (hasConflicts) await Conflict.updateMany(conflicts, { $set: { library: destination._id } }, { session });
 			const entries = await Snippet.find({ library: destination._id, state: 'active' }).session(session).read('primary').lean();
-			const matches = await Libraries.validate(entries, ctx, session);
-			Support.assert(Buffer.byteLength(JSON.stringify(matches)) <= 1048576, 'Destination exceeds the library size limit');
+			Libraries.librarySize(await Libraries.validate(entries, ctx, session));
 			for (const library of [source, destination]) {
 				await Library.updateOne({ _id: library._id }, { $inc: { revision: 1 } }, { session });
 				const sequence = await Support.change(ctx.account, library._id, 'move', session);
@@ -649,7 +662,7 @@ export class Libraries {
 			for (const [index, entry] of entries.entries()) matches[index].trigger = Abbreviation.normalize(entry.trigger) || '';
 		} else matches = await Libraries.validate(entries, ctx, session);
 		let offset = 0; let total = 0;
-		for (const library of libraries) { const size = Buffer.byteLength(JSON.stringify(matches.slice(offset, offset + library.snippets.length))); Support.assert(size <= 1048576, 'Library exceeds the engine limit', 409); total += size; offset += library.snippets.length; }
+		for (const library of libraries) { total += Libraries.librarySize(matches.slice(offset, offset + library.snippets.length)); offset += library.snippets.length; }
 		Support.assert(total <= 8 * 1048576, 'Active snippets exceed the engine limit', 409);
 	}
 	static async directory(account, session) { return { groups: await Group.find({ account }).session(session).read('primary').lean(), members: await Member.find({ account }).session(session).read('primary').lean() }; }
@@ -675,7 +688,7 @@ export class Libraries {
 		Support.assert(target.type !== 'library' || target.id === target.library, 'Library Trash target IDs must match');
 		return target.library;
 	}
-	static async trashAction(ctx, target, action, session) {
+	static async trashAction(ctx, target, action, session, replacement = undefined) {
 		Support.assert(['trash', 'restore', 'purge'].includes(action), 'Invalid Trash action');
 		const id = Libraries.trashTarget(target);
 		// Purging needs neither the personalized account-wide view nor the snippets.
@@ -686,17 +699,22 @@ export class Libraries {
 		Support.assert(record && record.state !== 'purged', 'Item permanently removed', 410);
 		Support.assert(record.revision === target.revision, 'Item changed; review Trash again', 409);
 		Support.assert(action === 'trash' ? record.state === 'active' : record.state === 'trashed', 'Item is no longer in the expected state', 409);
+		let chosen = {};
 		if (action === 'restore') {
 			Support.assert(record.expires_at > new Date(), 'Trash retention expired', 410);
 			Support.assert(target.type === 'library' || library.state === 'active', 'Restore the library first', 409);
 			await Billing.assertResourceIncrease(ctx, target.type === 'library' ? 'libraries' : 'snippets', 1, session);
 			if (target.type === 'library') await Billing.assertResourceIncrease(ctx, 'snippets', library.snippets.length, session);
+			if (replacement !== undefined) {
+				chosen = Libraries.value(await Libraries.prepared(ctx, replacement, session), record.content);
+				await Libraries.validate([chosen], ctx, session);
+			}
 		}
 		if (action === 'purge') await Libraries.purge(library, target.type === 'snippet' ? record : null, session);
 		else {
 			const model = target.type === 'library' ? Library : Snippet;
 			const now = new Date();
-			await model.updateOne({ _id: record._id }, { $set: { state: action === 'trash' ? 'trashed' : 'active', ...(action === 'trash' ? { trashed_at: now, expires_at: new Date(+now + Libraries.retention), trashed_by: ctx.user } : {}) }, ...(action === 'restore' ? { $unset: { trashed_at: 1, expires_at: 1, trashed_by: 1 } } : {}), $inc: { revision: 1 } }, { session });
+			await model.updateOne({ _id: record._id }, { $set: { ...chosen, state: action === 'trash' ? 'trashed' : 'active', ...(action === 'trash' ? { trashed_at: now, expires_at: new Date(+now + Libraries.retention), trashed_by: ctx.user } : {}) }, ...(action === 'restore' ? { $unset: { trashed_at: 1, expires_at: 1, trashed_by: 1 } } : {}), $inc: { revision: 1 } }, { session });
 			if (target.type === 'snippet') await Library.updateOne({ _id: library._id }, { $inc: { revision: 1 } }, { session });
 			if (action === 'restore') await Libraries.validateVisible(ctx, session, target.type === 'library' ? library.snippets.map(entry => entry.id) : [record.id]);
 			await Support.change(ctx.account, library._id, action, session);
@@ -844,15 +862,14 @@ export class Libraries {
 		let result = { library: Libraries.view(ctx, library) };
 		if (body.choice !== 'server') {
 			Support.assert(library.state === 'active', 'Restore the library before resolving this edit', 409);
-			let current = await Snippet.findOne({ library: library._id, id: conflict.snippet }).session(session).read('primary').lean();
+			const current = await Snippet.findOne({ library: library._id, id: conflict.snippet }).session(session).read('primary').lean();
 			Support.assert(current?.state !== 'purged', 'Snippet permanently removed', 410);
 			const value = body.choice === 'local' ? (body[Libraries.conflictValue] ?? conflict.local) : body.value;
 			if (current?.state === 'trashed' && value) {
-				await Libraries.trashAction(ctx, { type: 'snippet', id: current.id, library: String(library._id), revision: current.revision }, 'restore', session);
-				current = await Snippet.findById(current._id).session(session).read('primary').lean();
-			}
-			const fresh = await Library.findById(library._id).session(session).read('primary').lean();
-			result = await Libraries.upload(ctx, String(library._id), { base_revision: fresh.revision, changes: [{ id: conflict.snippet, base_revision: current?.revision ?? null, value }] }, session);
+				const restored = await Libraries.trashAction(ctx, { type: 'snippet', id: current.id, library: String(library._id), revision: current.revision }, 'restore', session, value);
+				const [updated] = await Libraries.personalize(ctx, [restored.library], session);
+				result = { library: updated, conflicts: [] };
+			} else result = await Libraries.upload(ctx, String(library._id), { base_revision: library.revision, changes: [{ id: conflict.snippet, base_revision: current?.revision ?? null, value }] }, session);
 		}
 		// Resolved conflicts keep no content: drop the row once the response no longer needs it.
 		await Conflict.deleteOne({ _id: conflict._id }, { session });
