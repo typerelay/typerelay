@@ -729,9 +729,13 @@ impl Database {
 		ensure!(!self.pending_merge(&file.id)?,"Library merge is pending");
         ensure!(!self.synced(&file.id)?, "Library already enrolled");
         self.connection.execute("UPDATE snippets SET data=json_set(data,'$.local_trash',json('true')) WHERE library=?1 AND json_extract(data,'$.state')='trashed'", [&file.id])?;
+        // A server creates the library and its active snippets at revision one.
+        self.connection.execute("UPDATE snippets SET data=json_set(data,'$.revision',1) WHERE library=?1 AND json_extract(data,'$.state')='active' AND json_extract(data,'$.revision')<>1", [&file.id])?;
         let records: Vec<Value> = self.records(&file.id)?.into_iter().filter(|record| record["state"] == "active").collect();
         self.queue(&json!({"kind":"create","library":file.id,"keeps_local_trash":true,"body":{"operation_id":Uuid::new_v4().to_string(),"name":name,"snippets":records}}))?;
-        self.connection.execute("UPDATE libraries SET synced=1 WHERE id=?1", [&file.id])?;
+        let mut library = self.library(&file.id)?;
+        library["revision"] = json!(1);
+        self.put_library(&library, &file.name, true)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1623,8 +1627,11 @@ mod tests {
             if enroll {
                 let (_, create) = pending.remove(0);
                 assert_eq!(create["body"]["snippets"][0]["id"], local.ids[0]);
+                assert_eq!(create["body"]["snippets"][0]["revision"], 1);
                 let (_, edit) = pending.remove(0);
+                assert_eq!(edit["body"]["base_revision"], 1);
                 assert_eq!(edit["body"]["changes"][0]["id"], local.ids[0]);
+                assert_eq!(edit["body"]["changes"][0]["base_revision"], 1);
                 assert_eq!(edit["body"]["changes"][0]["base"]["id"], local.ids[0]);
             }
             assert_eq!(pending.len(), 1);
