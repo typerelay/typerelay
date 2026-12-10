@@ -136,7 +136,7 @@ impl Sync {
                 };
                 if needs_upload { self.asset_request(credentials, reqwest::Method::PUT, id, metadata["mime_type"].as_str(), Some(bytes))?; }
                 let remote = presence["assets"].as_array().and_then(|assets| assets.iter().find(|asset| asset["id"].as_str() == Some(id.as_str())));
-                let sources: Vec<_> = metadata["source_urls"].as_array().into_iter().flatten().filter(|source| !remote.and_then(|asset| asset["source_urls"].as_array()).is_some_and(|sources| sources.contains(source))).cloned().collect();
+                let sources = Database::new_asset_sources(&metadata["source_urls"], remote.map(|asset| &asset["source_urls"]).unwrap_or(&Value::Null));
                 if !sources.is_empty() { self.request(credentials, reqwest::Method::PATCH, &format!("assets/{id}/sources"), Some(&json!({"source_urls":sources})))?; }
             }
         }
@@ -370,6 +370,20 @@ impl Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_image_sources_fit_the_servers_remaining_capacity() {
+        let mut local = vec![json!("ftp://images.test/a"), json!("https://"), json!(format!("https://images.test/{}", "a".repeat(2048)))];
+        for index in 0..12 { local.push(json!(format!("https://images.test/{index}"))); }
+        local.insert(5, local[4].clone());
+        let local = Value::Array(local);
+        let first = Database::new_asset_sources(&local, &Value::Null);
+        assert_eq!(first.len(), 10);
+        assert_eq!(first.last(), Some(&"https://images.test/9"));
+        let remote = json!(&first[..9]);
+        assert_eq!(Database::new_asset_sources(&local, &remote), ["https://images.test/9"]);
+        assert!(Database::new_asset_sources(&local, &json!(first)).is_empty());
+    }
+
     #[test]
     fn rejected_asset_preserves_dependent_edits_and_sends_unrelated_edits() {
         use crate::config::Match;
