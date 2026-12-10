@@ -1898,16 +1898,22 @@ mod tests {
         let owned = "0123456789abcdef01234567";
         let unrelated = "1123456789abcdef01234567";
         let local = db.create("Local import").unwrap();
-        db.put_asset(&json!({"id":id,"mime_type":"image/png","source_urls":[private]}), b"image", true).unwrap();
+        db.put_asset(&json!({"id":id,"mime_type":"image/png","source_urls":[private]}), b"image", false).unwrap();
         let binding = |library: &str| db.connection.query_row("SELECT urls FROM library_asset_sources WHERE library=?1 AND asset=?2", params![library,id], |row| row.get::<_,String>(0)).optional().unwrap().map(|urls| serde_json::from_str::<Value>(&urls).unwrap());
         db.connection.execute("INSERT INTO library_asset_sources(library,asset,urls) VALUES(?1,?2,?3)", params![local.id,id,json!([local_source]).to_string()]).unwrap();
         let remote = |id: &str, name, records| json!({"_id":id,"name":name,"revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":records});
-        let record = json!({"id":"snippet-0000000001","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{id})"),"assets":[id]},"revision":1,"state":"active","position":0});
-        let libraries = json!([remote(owned, "Owned", json!([record])), remote(unrelated, "Unrelated", json!([]))]);
+        let enrolled = db.create("Owned").unwrap();
+        db.edit(&enrolled, None, Some(Match { kind: "rich_text".into(), replace: format!("![](typerelay-asset:{id})"), ..Default::default() })).unwrap();
+        db.enroll("Owned").unwrap();
+        let (seq, operation) = db.next_pending().unwrap().unwrap();
+        let created = remote(owned, "Owned", operation["body"]["snippets"].clone());
+        db.apply(&json!({"library":created}), Some((seq, &operation))).unwrap();
+        let libraries = json!([created, remote(unrelated, "Unrelated", json!([]))]);
         let assets = json!([{"id":id,"library_source_urls":{owned:[proven],unrelated:[proven]}}]);
         db.apply(&json!({"libraries":libraries,"accessible":[owned,unrelated],"assets":assets}), None).unwrap();
         assert_eq!(binding(owned), Some(json!([proven])));
         assert!(binding(unrelated).is_none(), "an unreferenced image must not gain a source");
+        assert_eq!(db.asset(&id).unwrap().unwrap().0["uploaded"], false);
 
         crate::sync::Sync::new(fixture.directory.parent().unwrap().to_owned(), fixture.directory.clone()).unwrap().disconnect().unwrap();
         db.apply(&json!({"libraries":libraries,"accessible":[owned,unrelated],"assets":[{"id":id,"source_urls":[]}]}), None).unwrap();
