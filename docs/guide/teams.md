@@ -32,6 +32,8 @@ Enter the person’s email address under **Invite by email**. Invitations:
 - use a Team seat while pending;
 - can be revoked by an owner or admin.
 
+To resend an invitation, invite the same email address again. It still uses one seat.
+
 The recipient opens the link, signs in with the same email address, and confirms **Join this TypeRelay team?**. A new user may complete account creation through the same verified email flow. If the team is already at its purchased capacity, increase seats under **Settings → Subscription** before inviting or accepting.
 
 ## Remove or change a member

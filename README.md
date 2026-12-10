@@ -29,7 +29,7 @@ TypeRelay does not log keystrokes. Exported YAML is a portable copy, not live st
 | TypeRelay TUI | Offline library, snippet, settings and Trash management |
 | Web app | Accounts, teams, sharing, imports, conflicts and security settings |
 | Sync service | Explicit library enrollment, automatic assigned-library downloads and offline recovery |
-| MCP server and API | Scoped access for agents and external integrations without direct database access |
+| MCP server and API | Scoped snippet access for agents and external integrations |
 
 ## Platform support
 
@@ -96,7 +96,7 @@ The production stack includes the app, MCP adapter, scheduler and a persistent M
 
 ## MCP and API
 
-TypeRelay exposes permitted snippet workflows through a public HTTP API and a stateless Streamable HTTP MCP adapter. OAuth, personal access tokens, account permissions and scopes apply to every request; the MCP service never receives direct MongoDB access.
+TypeRelay exposes permitted snippet workflows through a public HTTP API and a stateless Streamable HTTP MCP adapter. The adapter reads and writes snippets through the API under the caller’s permissions and scopes. With the default rate limits, it also connects to MongoDB to coordinate concurrent tool calls.
 
 See the [MCP setup](docs/mcp/setup.md), [tool catalog](docs/mcp/tools.md) and [API overview](docs/api/index.md).
 

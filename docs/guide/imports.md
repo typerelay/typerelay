@@ -41,7 +41,7 @@ typerelay export "Imported" ./imported.typerelay.zip
 typerelay import bundle ./imported.typerelay.zip --name "Imported bundle"
 ```
 
-Export refuses to overwrite an existing destination. Use YAML for snippets without binary assets and a `.typerelay.zip` bundle for complete rich libraries. Editing an export does not synchronize changes or alter the SQLite database. Import it as a new library if you want those changes in TypeRelay.
+Export refuses to overwrite an existing destination. Use YAML for snippets without binary assets. If a library contains an image, use a `.typerelay.zip` destination. The desktop exporter checks this before writing the file. Editing an export does not synchronize changes or alter the SQLite database. Import it as a new library if you want those changes in TypeRelay.
 
 ## Conflicting abbreviations
 
