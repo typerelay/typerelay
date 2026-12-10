@@ -318,6 +318,11 @@ impl Sync {
         let db = Database::open(&self.directory)?;
         let transaction = rusqlite::Transaction::new_unchecked(&db.connection,rusqlite::TransactionBehavior::Immediate)?;
         let libraries:Vec<String>=db.libraries()?.into_iter().filter_map(|library|library["_id"].as_str().map(str::to_owned)).filter(|id|db.synced(id).unwrap_or(false)).collect();
+        db.connection.execute("DELETE FROM library_asset_sources WHERE library IN (SELECT id FROM base_libraries)", [])?;
+        // Cloud and legacy hash-wide sources may belong to the departing actor. Keep proven local imports.
+        db.connection.execute("UPDATE assets SET source_urls=(SELECT json_group_array(value) FROM (
+            SELECT DISTINCT source.value FROM library_asset_sources binding, json_each(binding.urls) source WHERE binding.asset=assets.id LIMIT 10
+        )) WHERE uploaded=1 AND source_urls<>'[]'", [])?;
         db.connection.execute("UPDATE libraries SET synced=0", [])?;
         for (seq, operation) in db.pending()? { if !matches!(operation["kind"].as_str(),Some("merge_local"|"merge_synced")){db.recover_operation(&operation,"Disconnected before the change was synced")?;}db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
         db.set_meta("statistics_identity", &Value::Null)?;

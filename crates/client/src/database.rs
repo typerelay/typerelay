@@ -742,7 +742,7 @@ impl Database {
                 ensure!(sources.iter().all(Value::is_string), "Invalid image sources");
                 asset["source_urls"] = json!(sources);
                 self.put_asset(&asset, &bytes, false)?;
-                if metadata["source_scope"] == "library" && !sources.is_empty() { proven.push((id, asset["source_urls"].to_string())); }
+                if metadata["source_scope"] == "library" && Self::valid_library_sources(&asset["source_urls"]) { proven.push((id, asset["source_urls"].to_string())); }
             }
         }
         let imported = self.import(name, &manifest)?;
@@ -771,9 +771,39 @@ impl Database {
         // A server creates the library and its active snippets at revision one.
         let revised = self.connection.execute("UPDATE snippets SET data=json_set(data,'$.revision',1) WHERE library=?1 AND json_extract(data,'$.state')='active' AND json_extract(data,'$.revision') IS NOT 1", [&file.id])? != 0;
         let records: Vec<Value> = self.records(&file.id)?.into_iter().filter(|record| record["state"] == "active").collect();
-        self.queue(&json!({"kind":"create","library":file.id,"keeps_local_trash":true,"body":{"operation_id":Uuid::new_v4().to_string(),"name":name,"snippets":records}}))?;
+        let asset_ids = Self::record_assets(&records);
+        let mut statement = self.connection.prepare("SELECT asset,urls FROM library_asset_sources WHERE library=?1")?;
+        let mut sources = serde_json::Map::new();
+        for row in statement.query_map([&file.id], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))? {
+            let (id, urls) = row?;
+            if !asset_ids.contains(id.as_str()) { continue; }
+            let urls: Value = serde_json::from_str(&urls)?;
+            if Self::valid_library_sources(&urls) { sources.insert(id, urls); }
+        }
+        let mut body = json!({"operation_id":Uuid::new_v4().to_string(),"name":name,"snippets":records});
+        if !sources.is_empty() { body["library_asset_sources"] = Value::Object(sources); }
+        self.queue(&json!({"kind":"create","library":file.id,"keeps_local_trash":true,"body":body}))?;
         self.connection.execute("UPDATE libraries SET data=json_set(data,'$.revision',1),synced=1,version=version+?2 WHERE id=?1", params![file.id,revised])?;
         transaction.commit()?;
+        Ok(())
+    }
+    fn record_assets(records: &[Value]) -> std::collections::BTreeSet<&str> {
+        records.iter().flat_map(|record| record["content"]["assets"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect()
+    }
+    fn valid_library_sources(urls: &Value) -> bool {
+        urls.as_array().is_some_and(|urls| !urls.is_empty() && urls.len() <= 10 && urls.iter().all(|url| url.as_str().is_some_and(|url| url.len() <= 2048 && url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))))
+    }
+    fn apply_library_asset_sources(&self, response: &Value) -> Result<()> {
+        let bindings: std::collections::BTreeMap<_,_> = response["assets"].as_array().into_iter().flatten().filter_map(|asset| Some((asset["id"].as_str()?, asset["library_source_urls"].as_object()?))).collect();
+        if bindings.is_empty() { return Ok(()); }
+        for library in response["libraries"].as_array().into_iter().flatten() {
+            let Some(id) = library["_id"].as_str() else { continue; };
+            let Some(records) = library["records"].as_array() else { continue; };
+            for asset in Self::record_assets(records) {
+                let Some(urls) = bindings.get(asset).and_then(|by_library| by_library.get(id)).filter(|urls| Self::valid_library_sources(urls)) else { continue; };
+                self.connection.execute("INSERT INTO library_asset_sources(library,asset,urls) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM assets WHERE id=?2) AND EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND json_extract(data,'$.state') IN ('active','trashed')) ON CONFLICT(library,asset) DO UPDATE SET urls=excluded.urls", params![id,asset,urls.to_string()])?;
+            }
+        }
         Ok(())
     }
     pub fn recover(&self, library: &str, snippet: Option<&str>, data: &Value, reason: &str) -> Result<String> {
@@ -1026,6 +1056,10 @@ impl Database {
             if rows.len() == before { continue; }
             if list == "changes" && rows.is_empty() { self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
             else {
+                if list == "snippets" {
+                    let referenced = Self::record_assets(rows).into_iter().map(str::to_owned).collect::<std::collections::BTreeSet<_>>();
+                    if let Some(bindings) = operation.pointer_mut("/body/library_asset_sources").and_then(Value::as_object_mut) { bindings.retain(|asset, _| referenced.contains(asset)); }
+                }
                 if let Some(records) = operation["records"].as_array_mut() { records.retain(|record| record["id"] != id); }
                 operation["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
                 self.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", params![seq,operation.to_string()])?;
@@ -1090,6 +1124,7 @@ impl Database {
         if let Some(departures) = response["departures"].as_array() { for item in departures {
             self.connection.execute("INSERT OR IGNORE INTO departures(library,id) VALUES(?1,?2)", params![item["library"].as_str(),item["id"].as_str()])?;
         } }
+        self.apply_library_asset_sources(response)?;
         self.overlay()?;
         self.validated_snapshot()?;
         if let Some(conflicts) = response.get("conflicts") && conflicts.as_array().is_some_and(|rows| rows.is_empty() || rows[0].is_object()) { self.set_meta("conflicts", conflicts)?; }
@@ -1845,7 +1880,37 @@ mod tests {
         let reexport = destination.path().join("reexport.typerelay.zip");
         target.export_library(&imported.id, &reexport).unwrap();
         assert_eq!(urls(&reexport), proven);
+        target.enroll(&imported.name).unwrap();
+        assert_eq!(target.next_pending().unwrap().unwrap().1["body"]["library_asset_sources"], json!({id: proven}));
         assert!(std::fs::metadata(bundle).unwrap().len() < 100_000);
+    }
+
+    #[test]
+    fn synced_library_source_bindings_follow_references_and_leave_on_account_switch() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let id = "a".repeat(64);
+        let private = "https://supplier.test/private.png";
+        let local_source = "https://imported.test/local.png";
+        let proven = "https://supplier.test/library.png";
+        let owned = "0123456789abcdef01234567";
+        let unrelated = "1123456789abcdef01234567";
+        let local = db.create("Local import").unwrap();
+        db.put_asset(&json!({"id":id,"mime_type":"image/png","source_urls":[private]}), b"image", true).unwrap();
+        let binding = |library: &str| db.connection.query_row("SELECT urls FROM library_asset_sources WHERE library=?1 AND asset=?2", params![library,id], |row| row.get::<_,String>(0)).optional().unwrap().map(|urls| serde_json::from_str::<Value>(&urls).unwrap());
+        db.connection.execute("INSERT INTO library_asset_sources(library,asset,urls) VALUES(?1,?2,?3)", params![local.id,id,json!([local_source]).to_string()]).unwrap();
+        let remote = |id: &str, name, records| json!({"_id":id,"name":name,"revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":records});
+        let record = json!({"id":"snippet-0000000001","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{id})"),"assets":[id]},"revision":1,"state":"active","position":0});
+        let libraries = json!([remote(owned, "Owned", json!([record])), remote(unrelated, "Unrelated", json!([]))]);
+        let assets = json!([{"id":id,"library_source_urls":{owned:[proven],unrelated:[proven]}}]);
+        db.apply(&json!({"libraries":libraries,"accessible":[owned,unrelated],"assets":assets}), None).unwrap();
+        assert_eq!(binding(owned), Some(json!([proven])));
+        assert!(binding(unrelated).is_none(), "an unreferenced image must not gain a source");
+
+        crate::sync::Sync::new(fixture.directory.parent().unwrap().to_owned(), fixture.directory.clone()).unwrap().disconnect().unwrap();
+        db.apply(&json!({"libraries":libraries,"accessible":[owned,unrelated],"assets":[{"id":id,"source_urls":[]}]}), None).unwrap();
+        assert!(binding(owned).is_none(), "the next actor must not inherit a cloud binding");
+        assert_eq!(binding(&local.id), Some(json!([local_source])));
+        assert_eq!(db.asset(&id).unwrap().unwrap().0["source_urls"], json!([local_source]));
     }
 
     #[test]

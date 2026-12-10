@@ -3,10 +3,12 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import express from 'express';
-import { mongoose, Account, Library, User, Member, Integration, IntegrationToken, ApiAudit, OAuthClient, Migration } from '../model/index.js';
+import { strToU8, zipSync } from 'fflate';
+import { mongoose, Account, Library, User, Member, Integration, IntegrationToken, ApiAudit, OAuthClient, Migration, Operation } from '../model/index.js';
 import { Support } from '../services/support.js';
 import { Auth } from '../services/auth.js';
 import { Libraries } from '../services/libraries.js';
+import { Bundles } from '../services/bundles.js';
 import { PublicApi } from '../api/public.js';
 import { AdminAccounts } from '../services/admin_accounts.js';
 import { operations } from '../api/catalog.js';
@@ -36,6 +38,24 @@ before(async () => {
 	ApiFixture.server = app.listen(0, '127.0.0.1'); await new Promise(resolve => ApiFixture.server.once('listening', resolve)); ApiFixture.base = 'http://127.0.0.1:' + ApiFixture.server.address().port;
 });
 after(async () => { await new Promise(resolve => ApiFixture.server.close(resolve)); await TestDatabase.drop(mongoose.connection, 'typerelay_api_test'); await mongoose.disconnect(); });
+
+test('bundle import rechecks its grant after archive preparation', async t => {
+	const { token, grant } = await Auth.createIntegration(ApiFixture.owner, { name: 'Revoked during bundle import' });
+	const operation = randomUUID();
+	const name = 'Revoked bundle ' + operation;
+	const bytes = zipSync({ 'bundle.json': strToU8(JSON.stringify({ version: 1, name, assets: [] })), 'snippets.yml': strToU8('matches: []') });
+	const parse = Bundles.parse;
+	t.mock.method(Bundles, 'parse', async input => {
+		const bundle = await parse(input);
+		await Integration.updateOne({ _id: grant._id }, { $set: { revoked: true } });
+		return bundle;
+	});
+	const response = await fetch(ApiFixture.base + '/api/v3/imports/bundle', { method: 'POST', headers: { Authorization: 'Token ' + token, 'Content-Type': 'application/zip', 'X-Operation-Id': operation }, body: bytes });
+	assert.equal(response.status, 403);
+	assert.deepEqual(await response.json(), { error: 'Integration revoked or scope removed' });
+	assert.equal(await Library.countDocuments({ account: grant.account, name }), 0);
+	assert.equal(await Operation.countDocuments({ account: grant.account, operation }), 0);
+});
 
 test('public authentication is separate from desktop and scope-limited; no token hashes returned', async () => {
 	assert.equal((await ApiFixture.request('/me')).status, 200);

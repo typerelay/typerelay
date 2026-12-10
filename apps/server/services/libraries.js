@@ -404,10 +404,23 @@ export class Libraries {
 		await Libraries.validate(entries, ctx, session);
 		await Billing.assertResourceIncrease(ctx, 'libraries', 1, session);
 		await Billing.assertResourceIncrease(ctx, 'snippets', entries.length, session);
+		const bindings = body.library_asset_sources;
+		if (bindings !== undefined) {
+			Support.assert(bindings && typeof bindings === 'object' && !Array.isArray(bindings), 'Invalid library image sources', 422);
+			const referenced = new Set(entries.flatMap(entry => Libraries.value(entry).content.assets || []));
+			for (const [id, sources] of Object.entries(bindings)) {
+				Support.assert(referenced.has(id), 'Library image sources must refer to an image in this library', 422);
+				Assets.sources(sources);
+			}
+		}
 		const [library] = await Library.create([{ account: ctx.account, creator: ctx.user, name: Support.text(body.name), shared: false, editable: false, members: [], groups: [], revision: 1, state: 'active' }], { session });
 		for (const entry of entries) if (entry.id !== undefined) Support.assert(typeof entry.id === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(entry.id), 'Invalid snippet ID');
 		const createdAt = new Date();
 		if (entries.length) await Snippet.insertMany(entries.map((entry, position) => ({ account: ctx.account, library: library._id, id: entry.id || randomUUID(), ...Libraries.value(entry), position, revision: 1, state: 'active', createdAt, updatedAt: createdAt })), { session });
+		for (const [id, sources] of Object.entries(bindings || {})) if (sources.length) {
+			await Assets.addSources(ctx, id, sources, session);
+			await Assets.addSources(ctx, id, sources, session, library._id);
+		}
 		await Support.change(ctx.account, library._id, 'library', session);
 		return Libraries.view(ctx, await Libraries.hydrate(library.toObject(), session));
 	}
@@ -475,6 +488,7 @@ export class Libraries {
 		await mongoose.connection.transaction(async session => {
 			await Account.updateOne({ _id: ctx.account }, { $inc: { sequence: 1 } }, { session });
 			ctx = await Support.context(ctx.user, ctx.account, session);
+			if (options.authorize) await options.authorize(ctx, session);
 			let prior = await Operation.findOne({ account: ctx.account, user: ctx.user, operation }).session(session).read('primary').lean();
 			// An expired receipt can outlive its TTL by a minute; the same ID then starts a new operation.
 			if (prior?.expires <= new Date()) { await Operation.deleteOne({ _id: prior._id }, { session }); prior = null; }
@@ -803,8 +817,18 @@ export class Libraries {
 			const candidates = changes.filter(change => visibleIds.has(String(change.library))).flatMap(change => (change.departures || []).map(id => ({ library: String(change.library), id })));
 			const locations = new Map(candidates.length ? (await Snippet.find({ account: ctx.account, id: { $in: [...new Set(candidates.map(item => item.id))] } }).select('id library').session(session).read('primary').lean()).map(record => [record.id, String(record.library)]) : []);
 			const departures = [...new Map(candidates.filter(item => locations.has(item.id) && locations.get(item.id) !== item.library).map(item => [item.library + ':' + item.id, item])).values()];
-			const assetIds = [...new Set([...libraries.flatMap(library => library.records || []).flatMap(record => record.content?.type === 'rich_text' ? record.content.assets : []), ...conflicts.flatMap(conflict => [conflict.local, conflict.base, conflict.server].flatMap(value => value?.content?.type === 'rich_text' ? value.content.assets : []))])];
-			const assets = assetIds.length ? (await SnippetAsset.find({ account: ctx.account, id: { $in: assetIds } }).select(Assets.metadataFields + ' ' + Assets.sourceField(ctx.user)).session(session).read('primary').lean()).map(asset => Assets.metadata(asset, Assets.ownedSources(ctx, asset))) : [];
+			const references = new Map();
+			for (const record of records) for (const id of record.content?.assets || []) {
+				if (!references.has(id)) references.set(id, new Set());
+				references.get(id).add(String(record.library));
+			}
+			const assetIds = [...new Set([...references.keys(), ...conflicts.flatMap(conflict => [conflict.local, conflict.base, conflict.server].flatMap(value => value?.content?.type === 'rich_text' ? value.content.assets : []))])];
+			const assets = assetIds.length ? (await SnippetAsset.find({ account: ctx.account, id: { $in: assetIds } }).select(Assets.metadataFields + ' ' + Assets.ownerField(ctx.user)).session(session).read('primary').lean()).map(asset => {
+				const metadata = Assets.metadata(asset, Assets.ownedSources(ctx, asset));
+				const bindings = [...(references.get(asset.id) || [])].map(id => [id, Assets.ownedSources(ctx, asset, id)]).filter(([, sources]) => sources.length);
+				if (bindings.length) metadata.library_source_urls = Object.fromEntries(bindings);
+				return metadata;
+			}) : [];
 			result = { ...(personal ? { personal_abbreviations: await Libraries.personalState(ctx, session), capabilities: { personal_abbreviations: 1 } } : {}), protocol: 6, resync, departures, purged, cursor: account.sequence, accessible: visible.map(library => String(library._id)), libraries, assets, tombstones, conflicts, trash: await Libraries.trash(ctx, session) };
 		}, { readConcern: { level: 'snapshot' } });
 		return result;

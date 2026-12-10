@@ -28,7 +28,7 @@ export class Bundles {
 		Support.assert(expanded <= 24 * 1048576, 'Expanded bundle is too large; export a smaller library', 413);
 		return { name: `${library.name.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-|-$/g, '') || 'snippets'}.typerelay.zip`, bytes };
 	}
-	static async import(ctx, operation, input, apiScope) {
+	static async import(ctx, operation, input, { apiScope, authorize } = {}) {
 		Support.assert(Buffer.isBuffer(input) && input.length > 0 && input.length <= 16 * 1048576, 'Choose a TypeRelay bundle up to 16 MiB', 400);
 		let bundle;
 		return Libraries.mutate(ctx, operation, { bundle: Support.hash(input) }, async (actor, session) => {
@@ -37,7 +37,7 @@ export class Bundles {
 			const library = await Libraries.create(actor, bundle, session);
 			for (const { asset, proven } of bundle.assets.values()) if (proven.length) await Assets.addSources(actor, asset.id, proven, session, library._id);
 			return { library, ...(apiScope && { api_scope: apiScope }) };
-		}, { prepare: async (actor, budget) => {
+		}, { authorize, prepare: async (actor, budget) => {
 			bundle = await Bundles.parse(input);
 			let total = [...bundle.assets.values()].reduce((sum, { asset }) => sum + asset.size, 0);
 			budget.put = async (_actor, bytes, source) => {
