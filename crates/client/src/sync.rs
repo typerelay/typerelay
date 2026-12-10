@@ -17,10 +17,15 @@ impl std::fmt::Display for ServerError {
 impl std::error::Error for ServerError {}
 impl ServerError {
     fn rejected(error: &anyhow::Error) -> bool {
-        // 400/422 never succeed on retry; keeping them queued would block every later operation.
-        matches!(error.downcast_ref::<Self>().map(|error|error.status), Some(400 | 403 | 404 | 409 | 410 | 422))
+        matches!(error.downcast_ref::<Self>().map(|error|error.status), Some(400 | 403 | 404 | 409 | 410 | 413 | 415 | 422))
     }
 }
+#[derive(Debug)]
+struct MissingPendingImage;
+impl std::fmt::Display for MissingPendingImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.write_str("Pending image is missing locally") }
+}
+impl std::error::Error for MissingPendingImage {}
 
 pub struct Sync { root: PathBuf, directory: PathBuf, client: reqwest::blocking::Client }
 impl Sync {
@@ -119,13 +124,17 @@ impl Sync {
     }
     fn download_assets(&self, credentials: &Credentials, db: &Database, response: &Value) -> Result<()> { for metadata in response["assets"].as_array().into_iter().flatten() { self.download_asset(credentials, db, metadata)?; } Ok(()) }
 
-    fn upload_assets(&self, credentials: &mut Credentials, db: &Database, last_seq: i64) -> Result<()> {
-        for ids in db.pending_asset_ids(last_seq)?.chunks(1000) {
+    fn upload_assets(&self, credentials: &mut Credentials, db: &Database, seq: i64) -> Result<()> {
+        for ids in db.pending_asset_ids(seq)?.chunks(1000) {
             let presence = self.request(credentials, reqwest::Method::POST, "assets/presence", Some(&json!({"ids":ids})))?;
             let missing = presence["missing"].as_array().context("Missing asset presence result")?;
             for id in ids {
-                let (metadata, bytes) = db.asset(id)?.context("Pending image is missing")?;
-                if missing.iter().any(|value| value.as_str() == Some(id.as_str())) { self.asset_request(credentials, reqwest::Method::PUT, id, metadata["mime_type"].as_str(), Some(bytes))?; }
+                let needs_upload = missing.iter().any(|value| value.as_str() == Some(id.as_str()));
+                let Some((metadata, bytes)) = db.asset(id)? else {
+                    if needs_upload { return Err(MissingPendingImage.into()); }
+                    continue;
+                };
+                if needs_upload { self.asset_request(credentials, reqwest::Method::PUT, id, metadata["mime_type"].as_str(), Some(bytes))?; }
                 let remote = presence["assets"].as_array().and_then(|assets| assets.iter().find(|asset| asset["id"].as_str() == Some(id.as_str())));
                 let sources: Vec<_> = metadata["source_urls"].as_array().into_iter().flatten().filter(|source| !remote.and_then(|asset| asset["source_urls"].as_array()).is_some_and(|sources| sources.contains(source))).cloned().collect();
                 if !sources.is_empty() { self.request(credentials, reqwest::Method::PATCH, &format!("assets/{id}/sources"), Some(&json!({"source_urls":sources})))?; }
@@ -243,18 +252,41 @@ impl Sync {
         db.set_meta("sync_protocol", &json!(6))?;
         // Operations queued during network I/O may reference assets that have not been staged.
         let last_seq = db.latest_pending_seq()?;
-        self.upload_assets(credentials, &db, last_seq)?;
         while let Some((seq, mut operation)) = db.next_pending()? && seq <= last_seq {
-            let id = operation["library"].as_str().context("Missing library")?;
-			let result=if operation["kind"]=="merge_synced"{(||->Result<Value>{if operation.get("trash_body").is_none(){let moved=self.request(credentials,reqwest::Method::POST,"snippets/batch",Some(&operation["move_body"]))?;db.apply(&moved,None)?;let source=operation["source"].as_str().context("Missing merge source")?;let library=moved["libraries"].as_array().and_then(|rows|rows.iter().find(|library|library["_id"]==source)).context("Merge response omitted source library")?;operation["trash_body"]=json!({"operation_id":operation["trash_operation_id"],"target":{"type":"library","id":source,"library":source,"revision":library["revision"]},"action":"trash"});db.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1",rusqlite::params![seq,operation.to_string()])?;}self.request(credentials,reqwest::Method::POST,"trash/action",Some(&operation["trash_body"]))})()}else{let path=match operation["kind"].as_str(){Some("personal")=>format!("snippets/{}/personal-abbreviation",operation["snippet"].as_str().context("Missing snippet")?),Some("create")=>"libraries".to_owned(),Some("edit"|"merge_local")=>format!("libraries/{id}/snippets"),Some("trash")=>"trash/action".into(),Some("batch")=>"snippets/batch".into(),Some("resolve")=>format!("conflicts/{}",operation["conflict"].as_str().context("Missing conflict")?),_=>anyhow::bail!("Unknown pending operation")};self.request(credentials,reqwest::Method::POST,&path,Some(&operation["body"]))};
+            let result = (|| -> Result<Value> {
+                let id = operation["library"].as_str().context("Missing library")?;
+                self.upload_assets(credentials, &db, seq)?;
+                if operation["kind"] == "merge_synced" {
+                    if operation.get("trash_body").is_none() {
+                        let moved = self.request(credentials, reqwest::Method::POST, "snippets/batch", Some(&operation["move_body"]))?;
+                        db.apply(&moved, None)?;
+                        let source = operation["source"].as_str().context("Missing merge source")?;
+                        let library = moved["libraries"].as_array().and_then(|rows| rows.iter().find(|library| library["_id"] == source)).context("Merge response omitted source library")?;
+                        operation["trash_body"] = json!({"operation_id":operation["trash_operation_id"],"target":{"type":"library","id":source,"library":source,"revision":library["revision"]},"action":"trash"});
+                        db.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", rusqlite::params![seq,operation.to_string()])?;
+                    }
+                    return self.request(credentials, reqwest::Method::POST, "trash/action", Some(&operation["trash_body"]));
+                }
+                let path = match operation["kind"].as_str() {
+                    Some("personal") => format!("snippets/{}/personal-abbreviation", operation["snippet"].as_str().context("Missing snippet")?),
+                    Some("create") => "libraries".into(),
+                    Some("edit" | "merge_local") => format!("libraries/{id}/snippets"),
+                    Some("trash") => "trash/action".into(),
+                    Some("batch") => "snippets/batch".into(),
+                    Some("resolve") => format!("conflicts/{}", operation["conflict"].as_str().context("Missing conflict")?),
+                    _ => anyhow::bail!("Unknown pending operation"),
+                };
+                self.request(credentials, reqwest::Method::POST, &path, Some(&operation["body"]))
+            })();
             match result {
                 Ok(result) => db.apply(&result, Some((seq, &operation)))?,
                 Err(error) => {
                     let message = error.to_string();
-                    if ServerError::rejected(&error) {
+                    if ServerError::rejected(&error) || error.is::<MissingPendingImage>() {
                         let transaction = rusqlite::Transaction::new_unchecked(&db.connection,rusqlite::TransactionBehavior::Immediate)?;
                         db.record_failed_operation(&operation, &message)?;
                         db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
+                        db.rebase_edits_after_rejection(seq, &operation)?;
                         transaction.commit()?;
                         // Full refresh rolls back rejected optimistic moves on both sides.
                         let fresh = self.request(credentials, reqwest::Method::GET, "sync?cursor=0", None)?;
@@ -338,6 +370,68 @@ impl Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_asset_preserves_dependent_edits_and_sends_unrelated_edits() {
+        use crate::config::Match;
+        let root = tempfile::tempdir().unwrap(); let directory = root.path().join("snippets");
+        let db = Database::open(&directory).unwrap();
+        let id = "0123456789abcdef01234567";
+        let mut remote = json!({"_id":id,"name":"Mine","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","trigger":"one","content":{"version":1,"type":"plain_text","text":"Original"},"revision":1,"state":"active","position":0}]});
+        db.apply(&json!({"libraries":[remote]}), None).unwrap();
+        let bytes = b"local asset bytes"; let asset = format!("{:x}", Sha256::digest(bytes));
+        db.put_asset(&json!({"id":asset,"mime_type":"image/png","source_urls":[]}), bytes, false).unwrap();
+        let entry = |trigger: &str, text: &str| Match { trigger:trigger.into(), replace:text.into(), ..Default::default() };
+        let file = db.edit(&db.editor_id(id).unwrap(), Some(0), Some(entry("one", "Earlier edit"))).unwrap();
+        let file = db.edit(&file, None, Some(Match { kind:"rich_text".into(), ..entry("image", &format!("![](typerelay-asset:{asset})")) })).unwrap();
+        let file = db.edit(&file, Some(0), Some(entry("one", "Later independent edit"))).unwrap();
+        db.edit(&file, Some(1), Some(entry("image", "Dependent edit"))).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let server = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for index in 0..10 {
+                let (mut stream, _) = listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut line = String::new(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                let path = line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                let mut length = 0; loop {
+                    line.clear(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") { length = value.trim().parse().unwrap(); }
+                }
+                let mut body = vec![0;length]; reader.read_exact(&mut body).unwrap();
+                let (status, response) = match index {
+                    0 | 4 | 8 | 9 => { assert!(path.starts_with("GET /api/v2/sync?")); ("200 OK", json!({"protocol":6,"cursor":remote["revision"],"libraries":[remote],"accessible":[id],"assets":[],"conflicts":[]})) },
+                    1 | 5 => {
+                        assert_eq!(path, format!("POST /api/v2/libraries/{id}/snippets"));
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["changes"].as_array().unwrap().len(), 1);
+                        let change = &body["changes"][0];
+                        let revision = if index == 1 { 1 } else { 2 };
+                        assert_eq!(body["base_revision"], revision);
+                        assert_eq!(change["base_revision"], revision);
+                        assert_eq!(change["value"]["content"]["text"], if index == 1 { "Earlier edit" } else { "Later independent edit" });
+                        remote["records"][0]["content"] = change["value"]["content"].clone();
+                        remote["records"][0]["revision"] = json!(revision + 1);
+                        remote["revision"] = json!(revision + 1);
+                        ("200 OK", json!({"library":remote,"conflicts":[]}))
+                    },
+                    2 | 6 => { assert_eq!(path,"POST /api/v2/assets/presence"); assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ids"], json!([asset])); ("200 OK", json!({"missing":[asset],"assets":[]})) },
+                    3 | 7 => { assert_eq!(path,format!("PUT /api/v2/assets/{asset}")); assert_eq!(body, bytes); ("413 Content Too Large", json!({"error":"Image storage is full"})) },
+                    _ => unreachable!(),
+                };
+                let body = response.to_string(); write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let sync = Sync::new(root.path().into(), directory).unwrap();
+        let mut credentials = Credentials { server, access_token:"access".into(), refresh_token:String::new(), account:None, device:None };
+        sync.cycle_authenticated(&mut credentials).unwrap();
+        worker.join().unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.editor_id(id).unwrap().entries[0].replace, "Later independent edit");
+        let recovery = db.recovery().unwrap();
+        assert_eq!(recovery.len(), 2);
+        assert_eq!(recovery[0]["data"]["value"]["content"]["assets"].as_array().unwrap().len(), 1);
+        assert_eq!(recovery[1]["data"]["value"]["content"]["text"], "Dependent edit");
+    }
     #[test]
     fn assets_for_edits_queued_during_sync_are_staged_next_cycle() {
         use crate::config::Match;

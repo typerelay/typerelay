@@ -36,8 +36,16 @@ fn keyboard_generation_is_stable_across_connections_and_rejects_stale_selection(
     let request = json!({"action":"keyboard_render","generation":first["generation"],"library":fixture.library,"id":"snippet-one"});
     assert_eq!(fixture.call(request.clone()).unwrap()["text"], "Hello");
     fixture.edit(1, "New content").unwrap();
-    assert!(fixture.call(request).is_err());
-    assert_ne!(first["generation"], fixture.call(json!({"action":"state"})).unwrap()["generation"]);
+    let bridge = |request: &Value| serde_json::from_str::<Value>(&Mobile::call(fixture.private.path().to_str().unwrap(), fixture.shared.path().to_str().unwrap(), &request.to_string())).unwrap();
+    assert_eq!(bridge(&request)["status"], 409);
+    let refreshed = bridge(&json!({"action":"keyboard"}))["data"]["generation"].clone();
+    assert_ne!(first["generation"], refreshed);
+    for mode in ["typing", "search"] {
+        let mut request = json!({"action":"keyboard_matches","generation":first["generation"],"mode":mode,"context":"hel","query":""});
+        assert_eq!(bridge(&request)["status"], 409);
+        request["generation"] = refreshed.clone();
+        assert_eq!(bridge(&request)["data"]["matches"][0]["preview"], "New content");
+    }
 }
 
 #[test]

@@ -406,7 +406,7 @@ impl Database {
 	pub fn put_asset(&self,metadata:&Value,data:&[u8],uploaded:bool)->Result<()> {let id=metadata["id"].as_str().context("Missing asset ID")?;ensure!(id.len()==64&&id.bytes().all(|byte|byte.is_ascii_hexdigit()),"Invalid asset ID");ensure!(data.len()<=2*1048576,"Asset exceeds 2 MiB");self.connection.execute("INSERT INTO assets(id,mime_type,size,width,height,animated,source_urls,data,uploaded,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET mime_type=excluded.mime_type,size=excluded.size,width=excluded.width,height=excluded.height,animated=excluded.animated,source_urls=(SELECT json_group_array(value) FROM (SELECT value FROM json_each(assets.source_urls) WHERE type='text' UNION ALL SELECT DISTINCT value FROM json_each(excluded.source_urls) WHERE type='text' AND value NOT IN (SELECT value FROM json_each(assets.source_urls) WHERE type='text'))),data=excluded.data,uploaded=MAX(assets.uploaded,excluded.uploaded)",params![id,metadata["mime_type"].as_str().context("Missing asset MIME")?,data.len() as i64,metadata["width"].as_i64().unwrap_or(0),metadata["height"].as_i64().unwrap_or(0),metadata["animated"].as_bool().unwrap_or(false),metadata["source_urls"].to_string(),data,uploaded,Utc::now().timestamp()])?;Ok(())}
 	pub fn asset(&self,id:&str)->Result<Option<(Value,Vec<u8>)>> {self.connection.query_row("SELECT mime_type,size,width,height,animated,source_urls,data,uploaded FROM assets WHERE id=?1",[id],|row|{let sources:String=row.get(5)?;Ok((json!({"id":id,"mime_type":row.get::<_,String>(0)?,"size":row.get::<_,i64>(1)?,"width":row.get::<_,i64>(2)?,"height":row.get::<_,i64>(3)?,"animated":row.get::<_,bool>(4)?,"source_urls":serde_json::from_str::<Value>(&sources).unwrap_or(json!([])),"uploaded":row.get::<_,bool>(7)?}),row.get(6)?))}).optional().map_err(Into::into)}
 	pub fn delete_asset(&self,id:&str)->Result<()> {self.connection.execute("DELETE FROM assets WHERE id=?1",[id])?;Ok(())}
-	pub fn pending_asset_ids(&self, last_seq: i64)->Result<Vec<String>> {let mut statement=self.connection.prepare("SELECT DISTINCT asset.value FROM outbox, json_tree(outbox.operation, '$.body') content, json_each(content.value, '$.assets') asset WHERE outbox.seq<=?1 AND content.key='content' AND content.type='object' ORDER BY asset.value")?;Ok(statement.query_map([last_seq],|row|row.get(0))?.collect::<std::result::Result<Vec<_>,_>>()?)}
+	pub fn pending_asset_ids(&self, seq: i64)->Result<Vec<String>> {let mut statement=self.connection.prepare("SELECT DISTINCT asset.value FROM outbox, json_tree(outbox.operation, '$.body') content, json_each(content.value, '$.assets') asset WHERE outbox.seq=?1 AND content.key='content' AND content.type='object' ORDER BY asset.value")?;Ok(statement.query_map([seq],|row|row.get(0))?.collect::<std::result::Result<Vec<_>,_>>()?)}
     pub fn edit(&self, file: &OpenFile, index: Option<usize>, entry: Option<Match>) -> Result<OpenFile> {
         let transaction = if self.connection.is_autocommit() { Some(rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?) } else { None };
         self.editable(&file.id)?;
@@ -769,6 +769,17 @@ impl Database {
         };
         self.write_last_failure(reason, &recovery_ids)?;
         if let Some(transaction) = transaction { transaction.commit()?; }
+        Ok(())
+    }
+    pub(crate) fn rebase_edits_after_rejection(&self, seq: i64, operation: &Value) -> Result<()> {
+        // Later edits can contain an optimistic library revision advanced by the rejected write.
+        // Their individual snippet revisions still have to detect concurrent changes.
+        for library in [operation["library"].as_str(), operation["body"]["destination_library"].as_str(), operation["destination"].as_str()].into_iter().flatten() {
+            let revision: Option<i64> = self.connection.query_row("SELECT CAST(json_extract(data,'$.revision') AS INTEGER) FROM base_libraries WHERE id=?1", [library], |row| row.get(0)).optional()?.flatten();
+            if let Some(revision) = revision.filter(|revision| *revision > 0) {
+                self.connection.execute("UPDATE outbox SET operation=json_set(operation,'$.body.base_revision',?3) WHERE seq>?1 AND json_extract(operation,'$.library')=?2 AND json_extract(operation,'$.kind') IN ('edit','merge_local') AND json_extract(operation,'$.body.base_revision')>?3", params![seq,library,revision])?;
+            }
+        }
         Ok(())
     }
     fn cancel_enrollment(&self, library: &str, reason: &str) -> Result<Vec<String>> {
