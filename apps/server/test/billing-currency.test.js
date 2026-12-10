@@ -160,3 +160,50 @@ test('the EU provisioner adds only missing EUR Prices to the existing products',
 	assert.deepEqual(createdPrices.map(price => [price.currency, price.unit_amount, price.tax_behavior]), [['eur', 0, 'exclusive'], ['eur', 800, 'exclusive']]);
 	assert.equal(result.webhook.url, hostedServers.eu + '/billing/webhook');
 });
+
+test('checkout retries and cancellation release only completed sessions with terminal subscriptions', async t => {
+	Fixture.env(t, 'us');
+	const account = Fixture.account(t, { checkout: { session_id: 'cs_old' } });
+	const subscription = { id: 'sub_old', status: 'incomplete' };
+	const stripe = {
+		prices: { retrieve: async () => Fixture.price('team', 'usd') },
+		subscriptions: { retrieve: async id => { assert.equal(id, subscription.id); return subscription; } },
+		checkout: { sessions: {
+			retrieve: async id => ({ id, status: 'complete', subscription: subscription.id }),
+			create: async () => ({ id: 'cs_new', url: 'https://checkout.example/new' }),
+		} },
+	};
+	const updates = [];
+	Account.updateOne.mock.mockImplementation(async (filter, update) => {
+		updates.push(filter);
+		if (filter['billing.checkout.session_id'] && account.billing.checkout?.session_id !== filter['billing.checkout.session_id']) return { matchedCount: 0 };
+		account.billing.checkout = update.$set['billing.checkout'];
+		return { matchedCount: 1 };
+	});
+	await assert.rejects(Billing.checkout(account._id, null, { plan: 'team' }, { stripe }), error => error.code === 'checkout_pending');
+	await assert.rejects(Billing.cancelCheckout(account._id, { stripe }), error => error.code === 'checkout_complete');
+	assert.equal(updates.length, 0);
+	subscription.status = 'incomplete_expired';
+	assert.equal(await Billing.checkout(account._id, null, { plan: 'team' }, { stripe }), 'https://checkout.example/new');
+	assert.equal(updates[0]['billing.checkout.session_id'], 'cs_old');
+	assert.equal(account.billing.checkout.session_id, 'cs_new');
+	subscription.status = 'canceled';
+	await Billing.cancelCheckout(account._id, { stripe });
+	assert.equal(updates.at(-1)['billing.checkout.session_id'], 'cs_new');
+	assert.equal(account.billing.checkout, null);
+});
+
+test('delayed terminal webhooks can release only their associated checkout reservation', async t => {
+	Fixture.env(t, 'us');
+	const account = Fixture.account(t, { checkout: { session_id: 'cs_new' } });
+	const old = { id: 'sub_old', customer: account.billing.stripe_customer_id, metadata: Billing.metadata(account, 'team'), status: 'canceled', items: { data: [{ price: Fixture.price('team', 'usd'), quantity: 1 }] } };
+	const checkout = { id: 'cs_new', subscription: 'sub_new' };
+	const stripe = { checkout: { sessions: { retrieve: async id => { assert.equal(id, checkout.id); return checkout; } } }, subscriptions: { retrieve: async () => old } };
+	const deleted = { type: 'customer.subscription.deleted', data: { object: old } };
+	await Billing.processWebhook(account, deleted, stripe);
+	await Billing.processWebhook(account, { type: 'checkout.session.completed', data: { object: { id: 'cs_old', subscription: old.id } } }, stripe);
+	assert.equal(Account.updateOne.mock.callCount(), 0);
+	checkout.subscription = old.id;
+	await Billing.processWebhook(account, deleted, stripe);
+	assert.deepEqual(Account.updateOne.mock.calls.map(call => call.arguments), [[{ _id: account._id, 'billing.checkout.session_id': checkout.id }, { $set: { 'billing.checkout': null } }]]);
+});

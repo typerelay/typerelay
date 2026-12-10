@@ -209,6 +209,23 @@ test('removing a member revokes their integration grants and invite acceptance r
 	await assert.rejects(mongoose.connection.transaction(session => Team.accept({ user: removed.user }, undefined, session)), error => error.status === 400);
 });
 
+test('removing and re-adding a member does not restore their direct library shares', async () => {
+	const removed = await Fixture.user('member', Fixture.account);
+	const { library } = await Fixture.create(Fixture.owner);
+	await Fixture.settings(Fixture.owner, library, { members: [removed.user, Fixture.member.user] });
+	const before = await Library.findById(library._id).lean();
+	assert.ok(Support.access(removed, before).edit);
+	const member = await Member.findOne({ user: removed.user, account: Fixture.account }).lean();
+	await Libraries.mutate(Fixture.owner, randomUUID(), {}, (ctx, session) => Team.member(ctx, String(member._id), {}, session));
+	await Member.create({ account: Fixture.account, user: removed.user, role: 'member' });
+	const rejoined = await Support.context(String(removed.user), String(Fixture.account));
+	const after = await Library.findById(library._id).lean();
+	assert.equal(after.revision, before.revision + 1);
+	assert.deepEqual(Support.access(rejoined, after), { read: false, edit: false, manage: false });
+	assert.ok(Support.access(Fixture.member, after).edit);
+	assert.ok(Support.access(Fixture.owner, after).manage);
+});
+
 test('Trash restores IDs, keeps independent snippet trash, and removes canonical YAML storage', async () => {
 	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Trash isolated' }))._id);
 	let { library } = await Fixture.create(ctx);

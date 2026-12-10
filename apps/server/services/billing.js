@@ -315,6 +315,27 @@ export class Billing {
 		return seats;
 	}
 
+	static terminalSubscription(status) { return status === 'canceled' || status === 'incomplete_expired'; }
+
+	static async closedCheckout(checkout, stripe) {
+		if (checkout.status === 'expired') return true;
+		if (checkout.status !== 'complete' || !checkout.subscription) return false;
+		const subscription = typeof checkout.subscription === 'string' ? await stripe.subscriptions.retrieve(checkout.subscription) : checkout.subscription;
+		return Billing.terminalSubscription(subscription.status);
+	}
+
+	static async releaseSubscriptionCheckout(account, subscription, options) {
+		const id = account.billing?.checkout?.session_id;
+		if (!id) return;
+		if (options.checkoutId) {
+			if (options.checkoutId !== id) return;
+		} else {
+			const checkout = await (options.stripe || Billing.stripe()).checkout.sessions.retrieve(id);
+			if ((checkout.subscription?.id || checkout.subscription) !== subscription.id) return;
+		}
+		await Account.updateOne({ _id: account._id, 'billing.checkout.session_id': id }, { $set: { 'billing.checkout': null } });
+	}
+
 	static async checkout(accountId, user, input = {}, options = {}) {
 		if (!Billing.enabled()) throw Billing.error(404, 'Billing is not available', 'not_found');
 		const plan = ['pro', 'team'].includes(input.plan) ? input.plan : 'pro';
@@ -325,9 +346,9 @@ export class Billing {
 		await Billing.validateChangeUsage(account, plan, seats);
 		const stripe = options.stripe || Billing.stripe();
 		if (account.billing?.checkout?.session_id) {
-			const existing = await stripe.checkout.sessions.retrieve(account.billing.checkout.session_id);
+			const existing = await stripe.checkout.sessions.retrieve(account.billing.checkout.session_id, { expand: ['subscription'] });
 			if (existing.status === 'open' && existing.currency === Billing.currency() && account.billing.checkout.plan === plan && account.billing.checkout.seat_quantity === seats) return existing.url;
-			if (existing.status !== 'expired') throw Billing.error(409, 'Finish or cancel the existing checkout before choosing another subscription', 'checkout_pending');
+			if (!await Billing.closedCheckout(existing, stripe)) throw Billing.error(409, 'Finish or cancel the existing checkout before choosing another subscription', 'checkout_pending');
 			await Account.updateOne({ _id: account._id, 'billing.checkout.session_id': existing.id }, { $set: { 'billing.checkout': null } });
 		}
 		const price = await Billing.configuredPrice(stripe, plan);
@@ -369,8 +390,8 @@ export class Billing {
 		const id = account.billing?.checkout?.session_id;
 		if (!id) return;
 		const stripe = options.stripe || Billing.stripe();
-		const checkout = await stripe.checkout.sessions.retrieve(id);
-		if (checkout.status === 'complete') throw Billing.error(409, 'Checkout is complete; wait for payment confirmation', 'checkout_complete');
+		const checkout = await stripe.checkout.sessions.retrieve(id, { expand: ['subscription'] });
+		if (checkout.status === 'complete' && !await Billing.closedCheckout(checkout, stripe)) throw Billing.error(409, 'Checkout is complete; wait for payment confirmation', 'checkout_complete');
 		if (checkout.status === 'open') await stripe.checkout.sessions.expire(id);
 		await Account.updateOne({ _id: account._id, 'billing.checkout.session_id': id }, { $set: { 'billing.checkout': null } });
 	}
@@ -413,7 +434,7 @@ export class Billing {
 		if (String(checkout.customer?.id || checkout.customer) !== String(account.billing?.stripe_customer_id) || String(checkout.client_reference_id) !== String(account._id)) throw Billing.error(409, 'Checkout ownership mismatch', 'billing_mismatch');
 		const subscription = await stripe.subscriptions.retrieve(checkout.subscription.id || checkout.subscription);
 		// The webhook may apply this subscription first and bump billing.revision; that outcome is a success.
-		try { await Billing.applySubscription(account, subscription, { stripe }); } catch (error) { if (error.code !== 'billing_changed' || (await Billing.account(account._id, null, true)).billing?.stripe_subscription_id !== subscription.id) throw error; }
+		try { await Billing.applySubscription(account, subscription, { stripe, checkoutId: sessionId }); } catch (error) { if (error.code !== 'billing_changed' || (await Billing.account(account._id, null, true)).billing?.stripe_subscription_id !== subscription.id) throw error; }
 		return account;
 	}
 
@@ -674,9 +695,13 @@ export class Billing {
 
 	static async applySubscription(account, subscription, options = {}) {
 		const item = Billing.validateSubscription(account, subscription);
-		if (account.billing?.stripe_subscription_id && account.billing.stripe_subscription_id !== subscription.id && ['active', 'past_due', 'trialing'].includes(account.billing.status) && account.billing.trial_source !== 'no_card') throw Billing.error(409, 'Another paid subscription is active', 'billing_mismatch');
 		const plan = Billing.planFromSubscription(subscription);
-		if (plan === 'free' || (!account.billing?.stripe_subscription_id && subscription.status === 'canceled')) return account;
+		if (plan === 'free') return account;
+		if (account.billing?.stripe_subscription_id !== subscription.id && Billing.terminalSubscription(subscription.status)) {
+			await Billing.releaseSubscriptionCheckout(account, subscription, options);
+			return account;
+		}
+		if (account.billing?.stripe_subscription_id && account.billing.stripe_subscription_id !== subscription.id && ['active', 'past_due', 'trialing'].includes(account.billing.status) && account.billing.trial_source !== 'no_card') throw Billing.error(409, 'Another paid subscription is active', 'billing_mismatch');
 		Billing.checkoutSeats(plan, item.quantity ?? 1);
 		const now = new Date();
 		const status = subscription.status;
@@ -684,8 +709,9 @@ export class Billing {
 		const includedSeats = plan === 'team' && item.price.billing_scheme === 'tiered' && item.price.metadata?.catalog_version === '2026-09' ? 5 : 1;
 		const update = { plan: active ? plan : 'free', 'billing.stripe_subscription_id': subscription.id, 'billing.price_id': item.price.id, 'billing.seat_quantity': Number(item.quantity || 1), 'billing.included_seats': includedSeats, 'billing.status': status, 'billing.trial_source': subscription.trial_end ? 'stripe' : null, 'billing.trial_ends_at': subscription.trial_end ? new Date(subscription.trial_end * 1000) : null, 'billing.status_changed_at': now };
 		const appliedSchedule = account.billing?.scheduled_change?.plan === plan && Number(account.billing.scheduled_change.seat_quantity) === Number(item.quantity || 1) && (!account.billing.scheduled_change.price_id || account.billing.scheduled_change.price_id === item.price.id) && (!account.billing.scheduled_change.effective_at || new Date(account.billing.scheduled_change.effective_at) <= now);
-		if (active) Object.assign(update, { 'billing.checkout': null, 'billing.free_restore_from': null, 'billing.free_restore_at': null });
+		if (active) Object.assign(update, { 'billing.free_restore_from': null, 'billing.free_restore_at': null });
 		await Billing.updateSubscription(account, update);
+		if (active || Billing.terminalSubscription(status)) await Billing.releaseSubscriptionCheckout(account, subscription, options);
 		if (appliedSchedule && account.billing.scheduled_change.schedule_id) {
 			const schedule = subscription.schedule?.id || subscription.schedule;
 			if (schedule && schedule === account.billing.scheduled_change.schedule_id) await (options.stripe || Billing.stripe()).subscriptionSchedules.release(schedule);
@@ -726,7 +752,7 @@ export class Billing {
 		}
 		if (['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(event.type) && object.subscription) {
 			const subscription = await stripe.subscriptions.retrieve(object.subscription.id || object.subscription);
-			if (!Billing.isFreeSubscription(subscription)) await Billing.applySubscription(account, subscription, { stripe });
+			if (!Billing.isFreeSubscription(subscription)) await Billing.applySubscription(account, subscription, { stripe, checkoutId: object.id });
 		} else if (['customer.subscription.created', 'customer.subscription.updated'].includes(event.type)) {
 			if (Billing.isFreeSubscription(object)) {
 				if (event.type !== 'customer.subscription.created' || !object.metadata?.restored_from) return { handled: false };
@@ -739,8 +765,10 @@ export class Billing {
 			const current = await stripe.subscriptions.retrieve(object.id);
 			await Billing.applySubscription(account, current, { stripe });
 		} else if (event.type === 'customer.subscription.deleted' && !Billing.isFreeSubscription(object)) {
-			if (account.billing?.stripe_subscription_id !== object.id) return { handled: false };
+			if (account.billing?.stripe_subscription_id !== object.id && (!account.billing?.checkout?.session_id || object.metadata?.catalog !== Billing.catalogName || object.metadata?.account_id !== String(account._id))) return { handled: false };
 			Billing.validateSubscription(account, object);
+			await Billing.releaseSubscriptionCheckout(account, object, { stripe });
+			if (account.billing?.stripe_subscription_id !== object.id) return { handled: false };
 			const now = new Date();
 			await Billing.updateSubscription(account, { plan: 'free', 'billing.free_restore_from': object.id, 'billing.free_restore_at': now, 'billing.status': 'canceled', 'billing.stripe_subscription_id': null, 'billing.trial_source': null, 'billing.trial_ends_at': null, 'billing.scheduled_change': null, 'billing.status_changed_at': now });
 			account.plan = 'free'; account.billing.status = 'canceled'; account.billing.stripe_subscription_id = null;
