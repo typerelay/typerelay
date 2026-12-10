@@ -10,7 +10,7 @@ import { SignupNotifications } from './signup_notifications.js';
 import { Auth } from './auth.js';
 
 export class Scheduler {
-	static start({ CronClass = Cron, cleanup = () => Libraries.cleanup(), expireTrials = () => Billing.runTrialExpiry(), restorePendingFree = () => Billing.restorePendingFree(), enrollPendingUsers = () => Helpmonks.enrollPendingUsers(), reconcileSignupNotifications = () => SignupNotifications.reconcile(message => Auth.mail.sendMail(message)), reconcileWhiteLabel = () => WhiteLabel.reconcile(), purgeAccounts = () => AdminAccounts.recover(), expireUnconfirmed = () => AdminAccounts.expireUnconfirmed(), syncProductUpdates = () => ProductUpdates.syncProductUpdates(), productUpdatesEnabled = ProductUpdates.enabled(), logger = console } = {}) {
+	static start({ CronClass = Cron, cleanup = () => Libraries.cleanup(), expireTrials = () => Billing.runTrialExpiry(), restorePendingFree = () => Billing.restorePendingFree(), retryScheduledChanges = () => Billing.retryScheduledChanges(), enrollPendingUsers = () => Helpmonks.enrollPendingUsers(), reconcileSignupNotifications = () => SignupNotifications.reconcile(message => Auth.mail.sendMail(message)), reconcileWhiteLabel = () => WhiteLabel.reconcile(), purgeAccounts = () => AdminAccounts.recover(), expireUnconfirmed = () => AdminAccounts.expireUnconfirmed(), syncProductUpdates = () => ProductUpdates.syncProductUpdates(), productUpdatesEnabled = ProductUpdates.enabled(), logger = console } = {}) {
 		let running = false;
 		const cleanupJob = new CronClass('30 2 * * *', { protect: true }, async () => {
 			if (running) return;
@@ -27,6 +27,7 @@ export class Scheduler {
 		});
 		const trialJob = new CronClass('*/5 * * * *', { protect: true }, async () => {
 			try { const summary = await expireTrials(); if (summary.expired) logger.log(`Trial lifecycle complete: downgraded ${summary.expired} accounts to Free`); } catch (error) { recordException(error); logger.error(`Trial lifecycle failed: ${error.message}`); }
+			try { await retryScheduledChanges(); } catch (error) { recordException(error); logger.error(`Scheduled subscription reconciliation failed: ${error.message}`); }
 			try { await restorePendingFree(); } catch (error) { recordException(error); logger.error(`Free subscription reconciliation failed: ${error.message}`); }
 		});
 		const helpmonksJob = new CronClass('* * * * *', { protect: true }, async () => {

@@ -83,13 +83,14 @@ for (const [region, currency] of [['us', 'usd'], ['eu', 'eur']]) test(region + '
 
 test('EU validates Free tracking, renewal reductions, and legacy USD subscription events', async t => {
 	Fixture.env(t, 'eu');
+	t.mock.method(Date, 'now', () => 150000);
 	const account = Fixture.account(t, { stripe_subscription_id: 'sub_team', status: 'active', seat_quantity: 3 });
-	const subscription = { id: 'sub_team', customer: 'cus_regional', metadata: Billing.metadata(account, 'team'), items: { data: [{ price: Fixture.price('team', 'eur'), quantity: 3, current_period_start: 100, current_period_end: 200 }] } };
+	const subscription = { id: 'sub_team', customer: 'cus_regional', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ price: Fixture.price('team', 'eur'), quantity: 3, current_period_start: 100, current_period_end: 200 }] } };
 	const phases = [];
 	const stripe = {
 		prices: { retrieve: async id => Fixture.price(id.replace('price_', ''), 'eur') },
 		subscriptions: { retrieve: async () => subscription, list: async () => ({ data: [] }), create: async params => { assert.deepEqual(params.items, [{ price: 'price_free', quantity: 1 }]); return { id: 'sub_free_eu' }; } },
-		subscriptionSchedules: { create: async () => ({ id: 'sched', current_phase: { start_date: 100 } }), update: async (_, params) => phases.push(...params.phases) },
+		subscriptionSchedules: { retrieve: async id => ({ id, customer: subscription.customer, status: 'active', phases: [{}] }), create: async () => { subscription.schedule = 'sched'; return { id: 'sched', current_phase: { start_date: 100 } }; }, update: async (_, params) => phases.push(...params.phases) },
 	};
 	await Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe });
 	assert.deepEqual(phases[1].items, [{ price: 'price_pro', quantity: 2 }]);

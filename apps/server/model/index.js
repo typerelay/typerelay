@@ -53,6 +53,9 @@ const accountSchema = new mongoose.Schema({
 			seat_quantity: Number,
 			effective_at: Date,
 			schedule_id: { type: String, select: false },
+			request: { type: mixed, select: false },
+			cancel_requested: Boolean,
+			next_attempt_at: Date,
 			pending: { type: Boolean, default: false },
 		},
 		checkout: {
@@ -85,6 +88,7 @@ const accountSchema = new mongoose.Schema({
 accountSchema.index({ 'white_label.hostname': 1 }, { name: 'white_label_verified_hostname', unique: true, partialFilterExpression: { 'white_label.hostname': { $type: 'string', $gt: '' }, 'white_label.dns_verified_at': { $type: 'date' } } });
 accountSchema.index({ 'billing.helpmonks_sequence.status': 1, 'billing.helpmonks_sequence.next_attempt_at': 1 });
 accountSchema.index({ 'deletion.requested_at': 1, 'deletion.stage': 1 });
+accountSchema.index({ 'billing.scheduled_change.next_attempt_at': 1 }, { partialFilterExpression: { 'billing.scheduled_change.pending': true } });
 accountSchema.index({ 'billing.free_restore_at': 1, 'billing.status': 1 });
 accountSchema.index({ 'billing.trial_ends_at': 1 }, { name: 'trial_expiry', partialFilterExpression: { 'billing.status': 'trialing' } });
 accountSchema.index({ 'white_label.next_check_at': 1 }, { name: 'white_label_reconcile', partialFilterExpression: { 'white_label.hostname': { $gt: '' } } });
