@@ -597,3 +597,36 @@ for (const mode of ['copy', 'insert']) test('cancel during preparation discards 
   assert.equal(f.calls.some(call => ['copy_snippet', 'insert'].includes(call.name)), false);
  } finally { f.dom.window.close(); }
 });
+
+for (const mode of ['copy', 'insert']) test('native dismissal invalidates pending ' + mode + ' and reopening uses a new generation', async () => {
+ const f = await Fixture.create();
+ try {
+  f.panel.generation=10; const original=f.panel.invoke; let finish;
+  f.panel.invoke=(name,args)=>name==='prepare_template'?new Promise(resolve=>{finish=resolve;}):original(name,args);
+  const pending=f.panel.start(Fixture.hit('first'),mode);
+  f.callbacks['panel-dismissed']({payload:11});
+  finish({fields:[]}); await pending;
+  assert.equal(f.calls.some(call=>['copy_snippet','insert'].includes(call.name)),false);
+  f.panel.invoke=original; f.panel.generation=12;
+  await f.panel.start(Fixture.hit('second'),mode);
+  assert.equal(f.calls.findLast(call=>call.name===(mode==='copy'?'copy_snippet':'insert')).args.generation,12);
+  f.callbacks['panel-dismissed']({payload:11}); assert.equal(f.panel.generation,12);
+ } finally { f.dom.window.close(); }
+});
+
+test('cancel during opening cannot start stale prompt and newer prompt is not blocked by old preparation', async () => {
+ const f=await Fixture.create();
+ try {
+  const original=f.panel.invoke; let firstSettings; let firstPrepare;
+  f.panel.invoke=(name,args)=>{if(name==='set_settings_view'&&!firstSettings)return new Promise(resolve=>{firstSettings=resolve;});return original(name,args);};
+  const opening=f.panel.open({generation:1,theme:{},prompt:Fixture.hit('old')}); await new Promise(resolve=>setImmediate(resolve));
+  f.panel.cancel(); firstSettings(); await opening;
+  assert.equal(f.calls.some(call=>call.name==='prepare_template'),false);
+  f.panel.invoke=(name,args)=>name==='prepare_template'&&args.hit.id==='old'?new Promise(resolve=>{firstPrepare=resolve;}):original(name,args);
+  const old=f.panel.start(Fixture.hit('old'),'insert');
+  await f.panel.open({generation:3,theme:{},prompt:Fixture.hit('new')});
+  assert.equal(f.calls.some(call=>call.name==='insert'&&call.args.hit.id==='new'),true);
+  firstPrepare({fields:[]});await old;
+  assert.equal(f.calls.some(call=>call.name==='insert'&&call.args.hit.id==='old'),false);
+ } finally { f.dom.window.close(); }
+});
