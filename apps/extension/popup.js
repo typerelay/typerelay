@@ -10,7 +10,7 @@ let openingOptions = false;
 let copying = false;
 let aiOrigin='';
 const ai=new AiClient({request:(path,method='GET',body)=>send({type:'ai-request',path,method,body}),identity:()=>aiOrigin+':'+ai.status?.identity?.account+':'+ai.status?.identity?.user,notify:(message,icon)=>Swal.fire({toast:true,position:"top-end",title:message,icon:icon||"success",timer:4000,showConfirmButton:false}),manage:()=>chrome.tabs.create({url:aiOrigin+'/?account='+encodeURIComponent(ai.status?.identity?.account||'')+'#settings-ai'})});
-ai.bindSearch(document.querySelector('[data-ai-search]'),async()=>({libraries:[...new Set(items.map(item=>item.library_id))]}),async result=>{let current=await send({type:'snapshot'});if(current.items?.some(item=>!Number.isSafeInteger(item.revision))){await send({type:'sync'});current=await send({type:'snapshot'});}const item=current.items?.find(item=>item.id===result.id&&item.library_id===result.library);if(!item||item.revision!==result.revision)throw Error('This snippet changed. Sync and search again.');await copy(item);});
+ai.bindSearch(document.querySelector('[data-ai-search]'),async()=>({libraries:[...new Set(items.map(item=>item.library_id))]}),async result=>{let current=await send({type:'snapshot'});if(current.items?.some(item=>!Number.isSafeInteger(item.revision))){await send({type:'sync'});current=await send({type:'snapshot'});}const item=current.items?.find(item=>item.id===result.id&&item.library_id===result.library);if(!item||item.revision!==result.revision)throw Error('This snippet changed. Sync and search again.');await copy(item, result);});
 void send({type:'status'}).then(async value=>{aiOrigin=value.origin;if(value.connected)await ai.refresh();document.querySelector('#ai-create').href=aiOrigin+'/?account='+encodeURIComponent(ai.status?.identity?.account||'')+'#ai-create';}).catch(()=>ai.update());
 
 function status(message) { $('#status').textContent = message; $('#status').hidden = !message; }
@@ -29,14 +29,19 @@ function requireCopyable(rendered) {
 	if (keys) throw new Error('Snippets with ' + keys + ' key actions cannot be copied. Clipboard unchanged.');
 }
 
-async function copy(item) {
+async function copy(item, hit) {
 	if (copying) return;
 	copying = true;
 	status('');
 	const row = document.getElementById('result-' + item.id);
 	row?.setAttribute('aria-busy', 'true');
 	try {
-		const preview = await send({ type: 'prepare', id: item.id, preview: true });
+		const prepare = async (values, preview) => {
+			const result = await send({ type: 'prepare', id: item.id, values, preview });
+			if (hit && (result.item.library_id !== hit.library || result.item.revision !== hit.revision)) throw Error('This snippet changed. Sync and search again.');
+			return result;
+		};
+		const preview = await prepare({}, true);
 		requireCopyable(preview.rendered);
 		const fields = preview.rendered.fields || [];
 		let values = {};
@@ -49,7 +54,7 @@ async function copy(item) {
 			finally { panel.hidden = true; panel.replaceChildren(); $('#signed-in').hidden = false; $('#search').focus(); }
 			if (values === null) return;
 		}
-		const result = await send({ type: 'prepare', id: item.id, values, preview: false });
+		const result = await prepare(values, false);
 		requireCopyable(result.rendered);
 		if (result.item.content.type === 'rich_text' && result.rendered.html) {
 			await window.navigator.clipboard.write([new window.ClipboardItem({ 'text/plain': new Blob([result.rendered.text], { type: 'text/plain' }), 'text/html': new Blob([result.rendered.html], { type: 'text/html' }) })]);

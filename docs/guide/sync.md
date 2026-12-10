@@ -38,7 +38,7 @@ Local libraries are never uploaded merely because the desktop is connected. Sele
 typerelay enroll "Library name"
 ```
 
-Enrollment queues creation of a private server library. Configure team sharing later in the web app. A library already synchronized does not appear in the local enrollment list.
+Enrollment queues creation of a private server library. Snippets already in Trash stay on this device until you restore them. If the server declines enrollment, the library and its edits stay on this device. Configure team sharing later in the web app. A library already synchronized does not appear in the local enrollment list.
 
 Server libraries you are allowed to read download automatically. This includes your synchronized libraries and shared libraries assigned directly or through a group.
 

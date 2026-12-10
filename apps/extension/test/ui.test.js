@@ -337,6 +337,7 @@ test('AI results use library IDs and refresh old cached revisions before copying
 	const dom = page('popup');
 	globalThis.DOMParser = dom.window.DOMParser;
 	const copied = []; const requests = [];
+	let changedDuringCopy = false;
 	Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: async text => copied.push(text) } });
 	dom.window.close = () => {};
 	const state = { enabled: true, identity: { account: 'account', user: 'user' }, effective: { search: {} }, revisions: {} };
@@ -346,7 +347,7 @@ test('AI results use library IDs and refresh old cached revisions before copying
 		if (message.type === 'status') return { ok: true, value: { connected: true, origin: 'https://server.test' } };
 		if (message.type === 'snapshot') return { ok: true, value: { items } };
 		if (message.type === 'sync') { items = [{ ...items[0], revision: 4 }]; return { ok: true, value: {} }; }
-		if (message.type === 'prepare') return { ok: true, value: { item: items[0], rendered: { text: 'copied', fields: [] } } };
+		if (message.type === 'prepare') return { ok: true, value: { item: changedDuringCopy && !message.preview ? { ...items[0], revision: 5 } : items[0], rendered: { text: 'copied', fields: [] } } };
 		if (message.type === 'usage') return { ok: true, value: {} };
 		if (message.type === 'ai-request' && message.path === '/settings') return { ok: true, value: { status: state } };
 		if (message.type === 'ai-request' && message.path === '/search') return { ok: true, value: { status: state, results: [{ id: 'snippet', library: 'library', revision: 4, source: 'server' }], html: '<div><button data-ai-result data-snippet="snippet" data-library="library" data-source="server">Copy</button></div>' } };
@@ -359,5 +360,10 @@ test('AI results use library IDs and refresh old cached revisions before copying
 	document.querySelector('[data-ai-result]').click(); await tick(); await tick();
 	assert.equal(requests.filter(message => message.type === 'sync').length, 1);
 	assert.deepEqual(copied, ['copied']);
+	changedDuringCopy = true;
+	document.querySelector('[data-ai-search-run]').click(); await tick(); await tick();
+	document.querySelector('[data-ai-result]').click(); await tick(); await tick();
+	assert.deepEqual(copied, ['copied']);
+	assert.match(document.querySelector('#status').textContent, /changed/);
 	dom.window.close();
 });
