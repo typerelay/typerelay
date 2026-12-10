@@ -256,6 +256,7 @@ test('unconfirmed signups get access, confirm once through the form, and existin
 	await browser.json('/api/v2/team/invitations', 'POST', { email: randomUUID() + '@example.test' }, 403);
 	await browser.json('/api/v2/team/members', 'POST', { email: randomUUID() + '@example.test', name: 'Silent', send_welcome_email: false }, 403);
 	await browser.json('/api/v2/access-tokens', 'POST', { name: 'Early token' }, 403);
+	await browser.json('/api/v2/billing/checkout', 'POST', { plan: 'pro' }, 403);
 	await browser.json('/api/v2/security/totp/setup', 'POST', {}, 403);
 	const link = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === email && /Confirm your Type Relay email/.test(mail.subject)));
 	assert.equal(link.pathname, '/auth/confirm-email');
@@ -343,6 +344,19 @@ test('unconfirmed signups are purged silently after the deadline; confirmed and 
 	for (let index = 0; index < 5 && await User.exists({ _id: expired._id }); index++) await AdminAccounts.recover();
 	assert.equal(await User.exists({ _id: expired._id }), null);
 	assert.equal(await Ticket.exists({ kind: 'deletion-complete', email: marked.email }), null, 'no deletion email for an unconfirmed address');
+});
+
+test('signup cleanup retains a solo owner with a paid subscription or an outstanding checkout', async () => {
+	for (const billing of [{ stripe_subscription_id: 'sub_retained', status: 'active' }, { checkout: { session_id: 'cs_retained' } }]) {
+		const user = await User.create({ email: randomUUID() + '@example.test', email_confirm_by: new Date(Date.now() - 60000) });
+		const account = await Account.create({ name: 'Existing checkout', plan: billing.stripe_subscription_id ? 'pro' : 'free', billing });
+		await Member.create({ account: account._id, user: user._id, role: 'owner' });
+		await AdminAccounts.expireUnconfirmed();
+		const retained = await User.findById(user._id).lean();
+		assert.equal(retained.email_confirmation_retained, true);
+		assert.equal(retained.deletion?.requested_at, undefined);
+		assert.equal((await Account.findById(account._id).lean()).deletion?.requested_at, undefined);
+	}
 });
 
 test('signup, generated password, password login, OAuth continuation and recovery', async () => {

@@ -7,7 +7,7 @@ import { Support } from '../services/support.js';
 // Execute the actual helper bodies with query doubles; no database connection.
 const method = (service, name, globals) => {
 	const source = readFileSync(new URL(`../services/${service}.js`, import.meta.url), 'utf8');
-	const start = source.indexOf(`\tstatic async ${name}(`);
+	const start = Math.max(source.indexOf(`\tstatic async ${name}(`), source.indexOf(`\tstatic ${name}(`));
 	assert.ok(start >= 0);
 	const end = source.indexOf('\n\t}', start) + 3;
 	return runInNewContext(`(class { ${source.slice(start, end)} })`, globals)[name];
@@ -38,6 +38,7 @@ for (const active of [undefined, false, true]) test(`optional session reads: tra
 	await method('support', 'context', globals)('user', 'account', session);
 	for (const name of ['Member', 'Ticket', 'Device']) globals[name] = model(0);
 	globals.Snippet = model(0);
+	for (const name of ['activeLibraryIds', 'snippetCount']) globals.Billing[name] = method('billing', name, globals);
 	await method('billing', 'usage', globals)('account', session);
 	assert.ok(queries.length >= 13);
 	for (const query of queries) {

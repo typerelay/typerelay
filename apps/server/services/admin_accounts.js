@@ -175,7 +175,9 @@ export class AdminAccounts {
 					if (!user) return;
 					const memberships = await Models.Member.find({ user: _id }).session(session).read('primary').lean();
 					const solo = memberships.length === 1 && memberships[0].role === 'owner' && await Models.Member.countDocuments({ account: memberships[0].account }).session(session).read('primary') === 1;
-					if (!solo) { await Models.User.updateOne({ _id }, { $set: { email_confirmation_retained: true } }, { session }); summary.kept++; return; }
+					// Legacy checkouts may still be awaiting a payment webhook when confirmation expires.
+					const billing = solo && await Support.transactionRead(Models.Account.exists({ _id: memberships[0].account, $or: [{ 'billing.checkout.session_id': { $type: 'string' } }, { 'billing.stripe_subscription_id': { $type: 'string' }, 'billing.status': { $nin: ['canceled', 'incomplete_expired'] } }] }), session);
+					if (!solo || billing) { await Models.User.updateOne({ _id }, { $set: { email_confirmation_retained: true } }, { session }); summary.kept++; return; }
 					await AdminAccounts.markUserDeletion(user, memberships, session, true);
 					summary.deleted++;
 				}); } catch (error) { summary.failed = (summary.failed || 0) + 1; console.error(`Unconfirmed signup cleanup will retry: ${error.message}`); }

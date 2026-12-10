@@ -527,7 +527,6 @@ export class Libraries {
 	}
 	static same(a, b) { return a === b || (!!a && !!b && JSON.stringify(Libraries.value(a)) === JSON.stringify(Libraries.value(b))); }
 	static async upload(ctx, id, body, session) {
-		const before = Billing.enabled() ? await Billing.usage(ctx.account, session) : null;
 		const library = await Libraries.get(ctx, id, session, true);
 		Support.assert(Support.access(ctx, library).edit, 'Library is read-only', 403);
 		Support.assert(Number.isInteger(body.base_revision) && body.base_revision >= 1 && body.base_revision <= library.revision, 'Invalid base revision', 409);
@@ -540,6 +539,7 @@ export class Libraries {
 		const baseAssets = [...new Set(body.changes.flatMap(change => { const ids = change.base?.content?.assets || []; Support.assert(Array.isArray(ids), 'Invalid conflict base assets', 422); return ids; }))];
 		Support.assert(!baseAssets.length || (await Assets.visible(ctx, baseAssets, session)).length === baseAssets.length, 'Conflict base references an inaccessible image asset', 422);
 		await Libraries.validateAssets(values.filter((value, index) => value && !failures[index]).map(value => Libraries.value(value)), ctx, session);
+		let snippetIncrease = 0;
 		const writes = []; const conflictRows = []; const lastPosition = library.records.reduce((maximum, entry) => Math.max(maximum, entry.position ?? -1), -1);
 		for (const [index, change] of body.changes.entries()) {
 			Support.assert(typeof change.id === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(change.id) && !seen.has(change.id), 'Invalid or repeated snippet ID');
@@ -556,6 +556,8 @@ export class Libraries {
 				continue;
 			}
 			if (!server && !local) continue;
+			if (!server) snippetIncrease++;
+			else if (!local) snippetIncrease--;
 			if (local) {
 				writes.push({ updateOne: { filter: { library: library._id, id: change.id }, update: { $set: { account: ctx.account, ...local, state: 'active', revision: (server?.revision || 0) + 1 }, ...(!server ? { $setOnInsert: { position: lastPosition + seen.size } } : {}) }, upsert: !server } });
 			} else {
@@ -564,12 +566,11 @@ export class Libraries {
 			}
 		}
 		if (conflictRows.length) conflicts.push(...(await Conflict.insertMany(conflictRows, { session })).map(conflict => String(conflict._id)));
-		if (writes.length) await Snippet.bulkWrite(writes, { session });
-		await Libraries.validate(await Snippet.find({ library: library._id, state: 'active' }).session(session).read('primary').lean(), ctx, session);
-		if (before) {
-			const after = await Billing.usage(ctx.account, session);
-			Billing.assertLimit(ctx, 'snippets', before.snippets, Math.max(0, after.snippets - before.snippets));
+		if (writes.length) {
+			await Billing.assertResourceIncrease(ctx, 'snippets', snippetIncrease, session);
+			await Snippet.bulkWrite(writes, { session });
 		}
+		await Libraries.validate(await Snippet.find({ library: library._id, state: 'active' }).session(session).read('primary').lean(), ctx, session);
 		await Library.updateOne({ _id: library._id }, { $inc: { revision: 1 } }, { session });
 		await Support.change(ctx.account, library._id, 'snippets', session);
 		return { library: Libraries.view(ctx, await Libraries.get(ctx, id, session, true)), conflicts };

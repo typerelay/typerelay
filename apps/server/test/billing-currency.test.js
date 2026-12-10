@@ -207,3 +207,24 @@ test('delayed terminal webhooks can release only their associated checkout reser
 	await Billing.processWebhook(account, deleted, stripe);
 	assert.deepEqual(Account.updateOne.mock.calls.map(call => call.arguments), [[{ _id: account._id, 'billing.checkout.session_id': checkout.id }, { $set: { 'billing.checkout': null } }]]);
 });
+
+test('an incomplete or canceled checkout retains the unexpired no-card trial until paid activation', async t => {
+	Fixture.env(t, 'us');
+	const ends = new Date(Date.now() + 86400000);
+	const account = Fixture.account(t, { status: 'trialing', trial_source: 'no_card', trial_ends_at: ends, checkout: { session_id: 'cs' } });
+	account.plan = 'free';
+	const sub = { id: 'sub', customer: account.billing.stripe_customer_id, metadata: Billing.metadata(account, 'team'), status: 'incomplete', items: { data: [{ price: Fixture.price('team', 'usd'), quantity: 1 }] } };
+	const stripe = { checkout: { sessions: { retrieve: async () => ({ subscription: sub.id }) } } };
+	await Billing.applySubscription(account, sub, { stripe });
+	assert.equal(Account.updateOne.mock.callCount(), 0);
+	await Billing.applySubscription(account, { ...sub, status: 'incomplete_expired' }, { stripe });
+	assert.equal(Account.updateOne.mock.callCount(), 1);
+	account.billing.stripe_subscription_id = sub.id;
+	await Billing.processWebhook(account, { type: 'customer.subscription.deleted', data: { object: sub } }, stripe);
+	assert.equal(Account.updateOne.mock.calls.at(-1).arguments[1].$unset['billing.stripe_subscription_id'], '');
+	assert.ok(Billing.entitlements(account).trial);
+	assert.equal(account.billing.trial_ends_at, ends);
+	await Billing.applySubscription(account, { ...sub, status: 'active' }, { stripe });
+	assert.equal(Billing.entitlements(account).plan, 'team');
+	assert.equal(Billing.entitlements(account).trial, false);
+});
