@@ -190,16 +190,50 @@ test('image source URLs are capped at 10 http(s) URLs of 2048 characters, includ
 	await assert.rejects(Assets.accept(ctx, bytes, '', ['https://example.test/' + 'x'.repeat(2048)]), error => error.status === 422);
 	const image = await Assets.accept(ctx, bytes, '', list(8));
 	await Assets.mergeSources(ctx, image.id, list(13).slice(3));
-	assert.deepEqual((await SnippetAsset.findOne({ account: ctx.account, id: image.id }).lean()).source_urls, list(10));
+	assert.deepEqual((await Assets.get(ctx, image.id)).source_urls, list(10));
 	await Assets.mergeSources(ctx, image.id, list(3));
-	assert.equal((await SnippetAsset.findOne({ account: ctx.account, id: image.id }).lean()).source_urls.length, 10);
-	const bundle = sources => Buffer.from(zipSync({ 'snippets.yml': strToU8('matches: []\n'), [`assets/${image.id}`]: new Uint8Array(bytes), 'bundle.json': strToU8(JSON.stringify({ version: 1, name: 'Sources', assets: [image.id], asset_metadata: { [image.id]: { source_urls: sources } } })) }));
+	assert.equal((await Assets.get(ctx, image.id)).source_urls.length, 10);
 	// Older exports may carry more than 10 or non-http(s) sources: filter them, never fail the bundle.
 	const fresh = await Fixture.image(11);
-	const old = Buffer.from(zipSync({ 'snippets.yml': strToU8('matches: []\n'), [`assets/${Assets.id(fresh)}`]: new Uint8Array(fresh), 'bundle.json': strToU8(JSON.stringify({ version: 1, name: 'Old', assets: [Assets.id(fresh)], asset_metadata: { [Assets.id(fresh)]: { source_urls: ['ftp://example.test/a.png', 'javascript:alert(1)', 'https://example.test/' + 'x'.repeat(2048), 7, ...list(12)] } } })) }));
-	await Bundles.import(ctx, old);
-	assert.deepEqual((await SnippetAsset.findOne({ account: ctx.account, id: Assets.id(fresh) }).lean()).source_urls, list(12).slice(2));
-	await Bundles.import(ctx, bundle(['ftp://example.test/a.png']));
+	const id = Assets.id(fresh);
+	const old = Buffer.from(zipSync({ 'snippets.yml': strToU8(`matches:\n- type: rich_text\n  replace: '![](typerelay-asset:${id})'\n`), [`assets/${id}`]: fresh, 'bundle.json': strToU8(JSON.stringify({ version: 1, name: 'Old', assets: [id], asset_metadata: { [id]: { source_urls: ['ftp://example.test/a.png', 'javascript:alert(1)', 'https://example.test/' + 'x'.repeat(2048), 7, ...list(12)] } } })) }));
+	const { library } = await Bundles.import(ctx, randomUUID(), old);
+	assert.deepEqual((await Assets.get(ctx, id)).source_urls, list(12).slice(2));
+	assert.deepEqual((await Bundles.parse((await Bundles.export(ctx, library._id)).bytes)).assets.get(id).sources, []);
+});
+
+test('bundle imports commit image ownership, library and receipt together', async t => {
+	const ctx = await Fixture.context('Atomic bundle');
+	const bytes = await Fixture.image(20);
+	const id = Assets.id(bytes);
+	const sources = ['https://example.test/same-library.png'];
+	const file = `assets/${id}`;
+	const manifest = `matches:\n- type: rich_text\n  replace: '![](typerelay-asset:${id})'\n`;
+	const archive = (yaml, images = { [file]: bytes }) => Buffer.from(zipSync({ 'snippets.yml': strToU8(yaml), ...images, 'bundle.json': strToU8(JSON.stringify({ version: 1, source_scope: 'library', name: 'Import', assets: Object.keys(images).map(path => path.slice(7)), asset_metadata: { [id]: { source_urls: sources } } })) }));
+	const absent = async () => {
+		for (const model of [SnippetAsset, Library, Snippet, Operation]) assert.equal(await model.countDocuments({ account: ctx.account }), 0);
+	};
+	await assert.rejects(Bundles.import(ctx, randomUUID(), archive('matches: [')));
+	await absent();
+	await assert.rejects(Bundles.import(ctx, randomUUID(), archive(manifest, { [file]: bytes, ['assets/' + 'f'.repeat(64)]: Buffer.from('invalid image') })));
+	await absent();
+	await assert.rejects(Bundles.import(ctx, randomUUID(), archive(manifest, {})), /missing a referenced image/);
+	await absent();
+	const operation = randomUUID();
+	const input = archive(manifest);
+	const create = t.mock.method(Libraries, 'create', async () => { throw Object.assign(new Error('Plan denied'), { status: 403 }); });
+	await assert.rejects(Bundles.import(ctx, operation, input), /Plan denied/);
+	await absent();
+	create.mock.restore();
+	const { library } = await Bundles.import(ctx, operation, input);
+	assert.deepEqual((await Assets.get(ctx, id)).source_urls, sources);
+	assert.deepEqual((await Bundles.parse((await Bundles.export(ctx, library._id)).bytes)).assets.get(id).sources, sources);
+	const parse = t.mock.method(Bundles, 'parse', async () => assert.fail('replay prepared the bundle again'));
+	assert.equal((await Bundles.import(ctx, operation, input)).library._id, library._id);
+	assert.equal(parse.mock.callCount(), 0);
+	assert.equal(await SnippetAsset.countDocuments({ account: ctx.account }), 1);
+	assert.equal(await Library.countDocuments({ account: ctx.account }), 1);
+	assert.equal(await Operation.countDocuments({ account: ctx.account }), 1);
 });
 
 test('download skips tombstone work for quiet incremental syncs but still reports purges', async t => {

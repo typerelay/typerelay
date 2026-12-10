@@ -61,8 +61,8 @@ export class RichText {
 			const key = remote || source; let asset = budget.assets.get(key);
 			if (!asset) {
 				Support.assert(Date.now() < budget.deadline, 'Fetching images took too long; import fewer images at a time', 422);
-				if (remote) { Support.assert(++budget.remote <= Assets.maximumRemote, `A request can fetch at most ${Assets.maximumRemote} different remote images`, 422); asset = await Assets.remote(ctx, remote, session, budget.deadline); }
-				else { Support.assert(++budget.embedded <= Assets.maximumEmbedded, `A request can embed at most ${Assets.maximumEmbedded} different images`, 422); const bytes = Buffer.from(source.slice(source.indexOf(',') + 1), 'base64'); Support.assert(bytes.length <= Assets.maximumInput, 'Embedded image exceeds 5 MiB', 413); asset = await Assets.put(ctx, bytes, '', session); }
+				if (remote) { Support.assert(++budget.remote <= Assets.maximumRemote, `A request can fetch at most ${Assets.maximumRemote} different remote images`, 422); asset = await Assets.remote(ctx, remote, session, budget.deadline, budget.put); }
+				else { Support.assert(++budget.embedded <= Assets.maximumEmbedded, `A request can embed at most ${Assets.maximumEmbedded} different images`, 422); const bytes = Buffer.from(source.slice(source.indexOf(',') + 1), 'base64'); Support.assert(bytes.length <= Assets.maximumInput, 'Embedded image exceeds 5 MiB', 413); asset = await (budget.put || Assets.put)(ctx, bytes, '', session); }
 				budget.assets.set(key, asset);
 			}
 			cached.set(source, `typerelay-asset:${asset.id}`);
