@@ -19,6 +19,13 @@ const LINKED_FAILURE_CTE: &str = ", linked AS (
 )";
 
 pub struct Database { pub connection: Connection, directory: PathBuf }
+
+#[derive(Debug)]
+struct SnapshotLimit(&'static str);
+impl std::fmt::Display for SnapshotLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.write_str(self.0) }
+}
+impl std::error::Error for SnapshotLimit {}
 impl Database {
     pub fn open(directory: &Path) -> Result<Self> {
         fs::create_dir_all(directory)?;
@@ -33,6 +40,8 @@ impl Database {
             CREATE TABLE IF NOT EXISTS base_snippets(id TEXT PRIMARY KEY,library TEXT NOT NULL,data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS usage_events(id TEXT PRIMARY KEY,identity TEXT NOT NULL,event TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY AUTOINCREMENT,operation TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS outbox_merge_source ON outbox(json_extract(operation,'$.source')) WHERE json_valid(operation) AND json_extract(operation,'$.kind') IN ('merge_local','merge_synced');
+            CREATE INDEX IF NOT EXISTS outbox_personal_snippet ON outbox(json_extract(operation,'$.snippet')) WHERE json_valid(operation) AND json_extract(operation,'$.kind')='personal';
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS recovery(id TEXT PRIMARY KEY,library TEXT,snippet TEXT,data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tui_drafts(id TEXT PRIMARY KEY,identity TEXT NOT NULL,data TEXT NOT NULL);
@@ -266,28 +275,40 @@ impl Database {
         Ok(snapshot)
     }
     fn validated_snapshot(&self) -> Result<Snapshot> {
-        let collisions = self.abbreviation_collisions()?;
-        let mut entries = Vec::new();
+        let personal = self.personal_state()?;
+        let mut libraries = Vec::new();
         let mut total = 0;
-        let mut count = 0;
-        for library in self.libraries()? {
-            if library["state"] != "active" { continue; }
-            count += 1;
-            let mut records = self.effective_records(library["_id"].as_str().unwrap())?;
-            Bridge::validate(&Self::entries(&records)?)?;
-            for record in &mut records { record["trigger"] = if collisions.contains(record["effective_trigger"].as_str().unwrap_or("")) { Value::Null } else { record["effective_trigger"].clone() }; }
-            let next = Self::entries(&records)?;
-            let bytes = serde_json::to_vec(&next)?;
-            ensure!(bytes.len() <= 1048576, "Library exceeds 1 MiB");
-            total += bytes.len(); entries.extend(next);
+        for library in self.libraries()?.into_iter().filter(|library| library["state"] == "active") {
+            let id = library["_id"].as_str().context("Missing library ID")?;
+            let records = self.records_with_personal(id, &library, &personal)?;
+            let canonical = Self::entries(&records)?;
+            Bridge::validate(&canonical)?;
+            let size = serde_json::to_vec(&canonical)?.len();
+            ensure!(size <= 1048576, SnapshotLimit("Library exceeds 1 MiB"));
+            total += size;
+            libraries.push((id.to_owned(), records, canonical));
         }
-        ensure!(count <= 256 && total <= 8 * 1048576, "Active library limits exceeded");
+        ensure!(libraries.len() <= 256 && total <= 8 * 1048576, SnapshotLimit("Active library limits exceeded"));
+        let collisions = Self::collisions(libraries.iter().flat_map(|(_, records, _)| records));
+        let mut entries = Vec::new();
+        for (_, records, canonical) in &mut libraries {
+            for (mut entry, record) in canonical.drain(..).zip(records.iter().filter(|record| record["state"] == "active")) {
+                let trigger = record["effective_trigger"].as_str().unwrap_or("");
+                entry.trigger = if collisions.contains(trigger) { String::new() } else { trigger.to_owned() };
+                entries.push(entry);
+            }
+        }
         let mut snapshot = Bridge::validate(&entries)?;
-        for library in self.libraries()?.iter().filter(|library| library["state"] == "active") {
-            for record in self.effective_records(library["_id"].as_str().unwrap())?.iter().filter(|record|record["state"] == "active" && !collisions.contains(record["effective_trigger"].as_str().unwrap_or(""))) {
-				for asset in record["content"]["assets"].as_array().into_iter().flatten(){let exists:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1)",[asset.as_str().unwrap_or("")],|row|row.get(0))?;ensure!(exists,"Rich text image is not available locally");}
-				snapshot.identify(record["effective_trigger"].as_str().unwrap_or_default(), typerelay_core::Identity { id: record["id"].as_str().context("Missing ID")?.into(), library: library["_id"].as_str().unwrap().into(), revision: record["revision"].as_i64().context("Missing revision")? });
-			}
+        for (library, records, _) in libraries {
+            for record in records.iter().filter(|record| record["state"] == "active" && !collisions.contains(record["effective_trigger"].as_str().unwrap_or(""))) {
+                for asset in record["content"]["assets"].as_array().into_iter().flatten() {
+                    let exists: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1)", [asset.as_str().unwrap_or("")], |row| row.get(0))?;
+                    ensure!(exists, "Rich text image is not available locally");
+                }
+                snapshot.identify(record["effective_trigger"].as_str().unwrap_or_default(), typerelay_core::Identity {
+                    id: record["id"].as_str().context("Missing ID")?.into(), library: library.clone(), revision: record["revision"].as_i64().context("Missing revision")?,
+                });
+            }
         }
         Ok(snapshot)
     }
@@ -311,7 +332,14 @@ impl Database {
     fn personal_state(&self) -> Result<std::collections::BTreeMap<String,Value>> {
         let mut values=std::collections::BTreeMap::new();
         for row in self.meta("personal_abbreviations")?.and_then(|value|value.as_array().cloned()).unwrap_or_default() { if let Some(id)=row["snippet"].as_str() { values.insert(id.to_owned(),row); } }
-        for (_,operation) in self.pending()? { if operation["kind"]=="personal" { let id=operation["snippet"].as_str().context("Missing personal snippet")?; let row=values.entry(id.into()).or_insert_with(||json!({"snippet":id,"revision":0,"conflicts":[]})); row["trigger"]=operation["body"]["trigger"].clone(); row["pending"]=json!(true); } }
+        let mut pending = self.connection.prepare("SELECT operation FROM outbox WHERE json_valid(operation) AND json_extract(operation,'$.kind')='personal' ORDER BY seq")?;
+        for operation in pending.query_map([], |row| row.get::<_,String>(0))? {
+            let operation: Value = serde_json::from_str(&operation?)?;
+            let id = operation["snippet"].as_str().context("Missing personal snippet")?;
+            let row = values.entry(id.into()).or_insert_with(||json!({"snippet":id,"revision":0,"conflicts":[]}));
+            row["trigger"] = operation["body"]["trigger"].clone();
+            row["pending"] = json!(true);
+        }
         let mut statement=self.connection.prepare("SELECT key,value FROM meta WHERE key LIKE 'personal_rejected:%'")?;
         for value in statement.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))? { let (key,text)=value?; let rejected:Value=serde_json::from_str(&text)?; if !rejected.is_null() { let id=key.trim_start_matches("personal_rejected:"); values.entry(id.into()).or_insert_with(||json!({"snippet":id,"trigger":null,"revision":0,"conflicts":[]}))["rejected"]=rejected; } }
         Ok(values)
@@ -340,19 +368,34 @@ impl Database {
     }
     pub fn effective_records(&self, library: &str) -> Result<Vec<Value>> {
         let info = self.library(library)?;
+        let personal = if info["shared"] == true { self.personal_state()? } else { Default::default() };
+        self.records_with_personal(library, &info, &personal)
+    }
+    fn records_with_personal(&self, library: &str, info: &Value, overrides: &std::collections::BTreeMap<String, Value>) -> Result<Vec<Value>> {
         let mut records = self.records(library)?;
-        let mut overrides=if info["shared"]==true && self.synced(library)? { self.personal_state()? } else { Default::default() };
+        let shared = info["shared"] == true && self.synced(library)?;
         for record in &mut records {
-            let personal = overrides.remove(record["id"].as_str().unwrap_or("")).unwrap_or(json!({"trigger":null,"revision":0,"conflicts":[]}));
-            record["effective_trigger"] = personal.get("trigger").filter(|value|!value.is_null()).unwrap_or(&record["trigger"]).clone();
+            let personal = if shared { overrides.get(record["id"].as_str().unwrap_or("")).cloned() } else { None };
+            let personal = personal.unwrap_or_else(||json!({"trigger":null,"revision":0,"conflicts":[]}));
+            record["effective_trigger"] = personal.get("trigger").filter(|value| !value.is_null()).unwrap_or(&record["trigger"]).clone();
             record["personal"] = personal;
         }
         Ok(records)
     }
-    pub fn abbreviation_collisions(&self) -> Result<std::collections::BTreeSet<String>> {
+    fn collisions<'a>(records: impl IntoIterator<Item=&'a Value>) -> std::collections::BTreeSet<String> {
         let mut counts = std::collections::BTreeMap::new();
-        for library in self.libraries()?.iter().filter(|row|row["state"]=="active") { for record in self.effective_records(library["_id"].as_str().unwrap())?.iter().filter(|row|row["state"]=="active") { if let Some(trigger)=record["effective_trigger"].as_str().filter(|value|!value.is_empty()) { *counts.entry(trigger.to_owned()).or_insert(0)+=1; } } }
-        Ok(counts.into_iter().filter(|(_,count)|*count>1).map(|(trigger,_)|trigger).collect())
+        for record in records.into_iter().filter(|record| record["state"] == "active") {
+            if let Some(trigger) = record["effective_trigger"].as_str().filter(|value| !value.is_empty()) { *counts.entry(trigger.to_owned()).or_insert(0) += 1; }
+        }
+        counts.into_iter().filter(|(_, count)| *count > 1).map(|(trigger, _)| trigger).collect()
+    }
+    pub fn abbreviation_collisions(&self) -> Result<std::collections::BTreeSet<String>> {
+        let personal = self.personal_state()?;
+        let mut records = Vec::new();
+        for library in self.libraries()?.into_iter().filter(|library| library["state"] == "active") {
+            records.extend(self.records_with_personal(library["_id"].as_str().context("Missing library ID")?, &library, &personal)?);
+        }
+        Ok(Self::collisions(&records))
     }
     pub fn names(&self) -> Result<Vec<String>> {
         let mut statement = self.connection.prepare("SELECT name FROM libraries WHERE json_extract(data,'$.state')='active' ORDER BY name")?;
@@ -383,8 +426,13 @@ impl Database {
         transaction.commit()?;
         self.editor(&name)
     }
-	pub fn pending_merges(&self)->Result<std::collections::BTreeSet<String>>{Ok(self.pending()?.into_iter().filter(|(_,operation)|matches!(operation["kind"].as_str(),Some("merge_local"|"merge_synced"))).filter_map(|(_,operation)|operation["source"].as_str().map(str::to_owned)).collect())}
-	pub fn pending_merge(&self,id:&str)->Result<bool>{Ok(self.pending_merges()?.contains(id))}
+    pub fn pending_merges(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut statement = self.connection.prepare("SELECT json_extract(operation,'$.source') FROM outbox WHERE json_valid(operation) AND json_extract(operation,'$.kind') IN ('merge_local','merge_synced')")?;
+        Ok(statement.query_map([], |row| row.get::<_,Option<String>>(0))?.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
+    }
+    pub fn pending_merge(&self, id: &str) -> Result<bool> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE json_valid(operation) AND json_extract(operation,'$.kind') IN ('merge_local','merge_synced') AND json_extract(operation,'$.source')=?1)", [id], |row| row.get(0))?)
+    }
     pub fn editable(&self, id: &str) -> Result<()> { ensure!(!self.pending_merge(id)?,"Library merge is pending");ensure!(self.library(id)?["permissions"]["edit"] == true, "Library is read-only"); Ok(()) }
     pub fn queue(&self, operation: &Value) -> Result<()> { self.connection.execute("INSERT INTO outbox(operation) VALUES(?1)", [operation.to_string()])?; Ok(()) }
     pub fn pending(&self) -> Result<Vec<(i64, Value)>> {
@@ -437,6 +485,7 @@ impl Database {
         if let Some(entry) = &entry && old.as_ref().is_none_or(|old| old["trigger"] != entry.trigger) { self.validate_new_abbreviations([(entry.trigger.as_str(), id.as_str())])?; }
         let base = old.as_ref().and_then(|record| record["revision"].as_i64());
         let value = entry.as_ref().map(|entry| entry.value());
+        if let (Some(old), Some(value)) = (&old, &value) && Self::same_edit(old, value) { return Ok(current); }
         let mut record = old.clone().unwrap_or(json!({"id":id,"position":records.iter().filter_map(|entry|entry["position"].as_i64()).max().unwrap_or(-1)+1}));
         record["revision"] = json!(base.unwrap_or(0) + 1);
         if let Some(value) = &value { record["trigger"] = value["trigger"].clone(); record["content"] = value["content"].clone(); record["title"] = value["title"].clone(); record["state"] = json!("active"); }
@@ -575,7 +624,7 @@ impl Database {
             if let Some(rows)=personal.as_array_mut() { rows.retain(|row|row["snippet"]!=id); }
             self.set_meta("personal_abbreviations", &personal)?;
             self.connection.execute("DELETE FROM meta WHERE key=?1", [format!("personal_rejected:{id}")])?;
-            for (seq, operation) in self.pending()? { if operation["kind"]=="personal" && operation["snippet"]==id { self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; } }
+            self.connection.execute("DELETE FROM outbox WHERE json_valid(operation) AND json_extract(operation,'$.kind')='personal' AND json_extract(operation,'$.snippet')=?1", [id])?;
             record = json!({"id":record["id"],"state":"purged","revision":record["revision"].as_i64().unwrap_or(0)+1});
             self.put_record(library, &record)?;
         }
@@ -591,14 +640,14 @@ impl Database {
         Ok(())
     }
     pub fn trash_action(&self, target: &Value, action: &str) -> Result<()> {
-        let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
+        let transaction = if self.connection.is_autocommit() { Some(rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?) } else { None };
         self.trash_action_inner(target, action)?;
         if action == "restore" {
             let records = self.records(target["library"].as_str().unwrap())?;
             self.validate_new_abbreviations(records.iter().filter(|record| record["state"] == "active" && (target["type"] == "library" || record["id"] == target["id"])).map(|record| (record["trigger"].as_str().unwrap_or_default(), record["id"].as_str().unwrap())))?;
         }
         self.validated_snapshot()?;
-        transaction.commit()?;
+        if let Some(transaction) = transaction { transaction.commit()?; }
         Ok(())
     }
     fn trash_action_inner(&self, target: &Value, action: &str) -> Result<()> {
@@ -935,11 +984,80 @@ impl Database {
         }
         Ok(())
     }
-    fn overlay(&self) -> Result<()> {
+    fn same_edit(base: &Value, value: &Value) -> bool {
+        if base["state"] != "active" || !value.is_object() { return false; }
+        let editable_value = |record: &Value| -> Result<Match> {
+            let mut record = record.clone();
+            record["state"] = json!("active");
+            Self::entries(&[record])?.pop().context("Missing active snippet")
+        };
+        match (editable_value(base), editable_value(value)) {
+            (Ok(base), Ok(value)) => base == value,
+            _ => false,
+        }
+    }
+    fn normalize_pending_noops(&self, pending: &mut Vec<(i64, Value)>) -> Result<std::collections::BTreeSet<String>> {
+        let mut snippet_revisions = std::collections::BTreeMap::new();
+        let mut library_offsets = std::collections::BTreeMap::<String, i64>::new();
+        let mut rebase = |target: &mut Value, field: &str, unchanged: bool| {
+            let (Some(id), Some(previous)) = (target["id"].as_str(), target[field].as_i64()) else { return; };
+            let Some(next) = previous.checked_add(1) else { return; };
+            let id = id.to_owned();
+            let revision = snippet_revisions.get(&(id.clone(), previous)).copied().unwrap_or(previous);
+            if revision != previous { target[field] = json!(revision); }
+            if unchanged || revision != previous {
+                snippet_revisions.insert((id, next), revision + i64::from(!unchanged));
+            }
+        };
+        for (seq, operation) in pending.iter_mut() {
+            let original = operation.clone();
+            let library = operation["library"].as_str().unwrap_or("").to_owned();
+            if operation["kind"] == "edit"
+                && let Some(changes) = operation["body"]["changes"].as_array_mut()
+            {
+                // The native editor's historical no-op was a standalone edit. Leave a
+                // mixed batch intact so a partially delivered operation can replay its receipt.
+                if changes.len() == 1 && Self::same_edit(&changes[0]["base"], &changes[0]["value"]) && changes[0]["base_revision"].is_i64() {
+                    rebase(&mut changes[0], "base_revision", true);
+                    *library_offsets.entry(library).or_default() += 1;
+                    self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
+                    *operation = Value::Null;
+                    continue;
+                }
+                for change in changes {
+                    let previous = change["base_revision"].clone();
+                    rebase(change, "base_revision", false);
+                    if change["base_revision"] != previous && change["base"]["revision"] == previous {
+                        change["base"]["revision"] = change["base_revision"].clone();
+                    }
+                }
+            }
+            for path in ["/body/items", "/move_body/items"] {
+                if let Some(items) = operation.pointer_mut(path).and_then(Value::as_array_mut) {
+                    for item in items { rebase(item, "base_revision", false); }
+                }
+            }
+            let offset = library_offsets.get(&library).copied().unwrap_or(0);
+            if offset > 0 && matches!(operation["kind"].as_str(), Some("edit" | "merge_local" | "resolve"))
+                && let Some(revision) = operation["body"]["base_revision"].as_i64()
+            {
+                operation["body"]["base_revision"] = json!((revision - offset).max(1));
+            }
+            if let Some(target) = operation.pointer_mut("/body/target") {
+                if target["type"] == "snippet" { rebase(target, "revision", false); }
+                else if offset > 0 && let Some(revision) = target["revision"].as_i64() { target["revision"] = json!((revision - offset).max(1)); }
+            }
+            if original != *operation {
+                self.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", params![*seq,operation.to_string()])?;
+            }
+        }
+        pending.retain(|(_, operation)| !operation.is_null());
+        Ok(library_offsets.into_keys().collect())
+    }
+    fn overlay(&self, pending: Vec<(i64, Value)>, mut affected: std::collections::BTreeSet<String>) -> Result<()> {
         // Rebuild pending projections from canonical records, so partial acknowledgements
         // cannot erase a snippet optimistically moved into a newly enrolled library.
-        let mut affected = std::collections::BTreeSet::new();
-        for (_, operation) in self.pending()? {
+        for (_, operation) in &pending {
             if let Some(id) = operation["library"].as_str() { affected.insert(id.to_owned()); }
             if let Some(id) = operation["body"]["destination_library"].as_str() { affected.insert(id.to_owned()); }
         }
@@ -961,7 +1079,7 @@ impl Database {
             let records = statement.query_map([&id], |row|row.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
             for record in records { self.put_record(&id, &serde_json::from_str(&record)?)?; }
         }
-        for (seq, operation) in self.pending()? {
+        for (seq, operation) in pending {
 			if matches!(operation["kind"].as_str(),Some("merge_local"|"merge_synced"|"personal")){continue;}
             let id = operation["library"].as_str().context("Missing operation library")?;
             let Ok(mut library) = self.library(id) else { continue; };
@@ -1039,38 +1157,167 @@ impl Database {
         let local: Option<String> = self.connection.query_row("SELECT library FROM snippets WHERE id=?1", [id], |row| row.get(0)).optional()?;
         self.scrub(local.as_deref().unwrap_or(library), Some(id))?;
         self.put_record(library, &json!({"id":id,"revision":revision,"state":"purged"}))?;
-        for (seq, mut operation) in self.pending()? {
-            if operation["kind"] == "batch" && operation["body"]["items"].as_array().is_some_and(|items| items.iter().any(|item| item["id"] == id)) {
-                let recovery_ids = self.recover_operation(&operation, "A selected snippet was permanently removed")?;
-                self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
+        Ok(())
+    }
+    fn remove_tombstoned_operations(&self, ids: &std::collections::BTreeSet<String>, pending: &mut Vec<(i64, Value)>) -> Result<()> {
+        if ids.is_empty() { return Ok(()); }
+        let removed = |row: &Value, key: &str| row[key].as_str().is_some_and(|id| ids.contains(id));
+        for (seq, operation) in pending.iter_mut() {
+            if operation["kind"] == "batch" && operation["body"]["items"].as_array().is_some_and(|items| items.iter().any(|item| removed(item, "id"))) {
+                let recovery_ids = self.recover_operation(operation, "A selected snippet was permanently removed")?;
+                self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
                 self.write_last_failure("A selected snippet was permanently removed; the bulk action was cancelled", &recovery_ids)?;
+                *operation = Value::Null;
                 continue;
             }
-            let merge_removed = operation["kind"] == "merge_synced" && operation["move_body"]["items"].as_array().is_some_and(|items| items.iter().any(|item| item["id"] == id));
-            let target_removed = operation["body"]["target"]["type"] == "snippet" && operation["body"]["target"]["id"] == id;
+            let merge_removed = operation["kind"] == "merge_synced" && operation["move_body"]["items"].as_array().is_some_and(|items| items.iter().any(|item| removed(item, "id")));
+            let target_removed = operation["body"]["target"]["type"] == "snippet" && removed(&operation["body"]["target"], "id");
             if merge_removed || target_removed {
-                self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
+                self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
+                *operation = Value::Null;
                 continue;
             }
             let list = if operation["kind"] == "create" { "snippets" } else { "changes" };
             let Some(rows) = operation["body"][list].as_array_mut() else { continue; };
             let before = rows.len();
-            rows.retain(|row| row["id"] != id);
+            rows.retain(|row| !removed(row, "id"));
             if rows.len() == before { continue; }
-            if list == "changes" && rows.is_empty() { self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
+            if list == "changes" && rows.is_empty() { self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?; *operation = Value::Null; }
             else {
                 if list == "snippets" {
                     let referenced = Self::record_assets(rows).into_iter().map(str::to_owned).collect::<std::collections::BTreeSet<_>>();
                     if let Some(bindings) = operation.pointer_mut("/body/library_asset_sources").and_then(Value::as_object_mut) { bindings.retain(|asset, _| referenced.contains(asset)); }
                 }
-                if let Some(records) = operation["records"].as_array_mut() { records.retain(|record| record["id"] != id); }
+                if let Some(records) = operation["records"].as_array_mut() { records.retain(|record| !removed(record, "id")); }
                 operation["body"]["operation_id"] = json!(Uuid::new_v4().to_string());
-                self.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", params![seq,operation.to_string()])?;
+                self.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", params![*seq,operation.to_string()])?;
             }
         }
+        pending.retain(|(_, operation)| !operation.is_null());
+        Ok(())
+    }
+    fn apply_server_removals(&self, response: &Value, admission_failed: bool) -> Result<Vec<(i64, Value)>> {
+        let mut tombstoned = std::collections::BTreeSet::new();
+        let purged: std::collections::BTreeSet<_> = response["purged"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        // A declined snapshot may still confirm that a moved snippet survived outside a purged library.
+        let destinations: std::collections::BTreeMap<_,_> = if admission_failed {
+            response.get("library").into_iter().chain(response["libraries"].as_array().into_iter().flatten())
+                .filter_map(|library| Some((library["_id"].as_str()?, library["records"].as_array()?)))
+                .filter(|(id, _)| !purged.contains(id))
+                .flat_map(|(library, records)| records.iter().filter(|record| record["state"] != "purged")
+                    .filter_map(move |record| Some((record["id"].as_str()?, library))))
+                .collect()
+        } else { Default::default() };
+        for &id in &purged {
+            // A library purge supplies no snippet tombstones. The saved baseline identifies copies moved offline.
+            let mut statement = self.connection.prepare("SELECT base_snippets.id,COALESCE(json_extract(snippets.data,'$.revision'),0)+1 FROM base_snippets JOIN snippets USING(id) WHERE base_snippets.library=?1 AND snippets.library<>?1")?;
+            let moved = statement.query_map([id], |row| Ok((row.get::<_,String>(0)?, row.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (snippet, revision) in moved {
+                if destinations.contains_key(snippet.as_str()) { continue; }
+                self.apply_snippet_tombstone(id, &snippet, &json!(revision))?;
+                tombstoned.insert(snippet);
+            }
+            for record in self.records(id)? {
+                if let Some(snippet) = record["id"].as_str() { tombstoned.insert(snippet.to_owned()); }
+            }
+            self.scrub(id, None)?;
+            self.connection.execute("UPDATE libraries SET data=?2,name='purged-'||id,version=version+1 WHERE id=?1", params![id,json!({"_id":id,"state":"purged","permissions":{}}).to_string()])?;
+        }
+        for record in response["tombstones"].as_array().into_iter().flatten() {
+            let library = record["library"].as_str().context("Missing tombstone library")?;
+            let id = record["id"].as_str().context("Missing tombstone ID")?;
+            self.apply_snippet_tombstone(library, id, &record["revision"])?;
+            tombstoned.insert(id.to_owned());
+        }
+        if admission_failed && tombstoned.is_empty() && purged.is_empty() && response["accessible"].is_null() { return Ok(Vec::new()); }
+        let mut pending = self.pending()?;
+        self.remove_tombstoned_operations(&tombstoned, &mut pending)?;
+        if !purged.is_empty() {
+            for (seq, operation) in &mut pending {
+                if [&operation["library"], &operation["body"]["destination_library"], &operation["source"], &operation["destination"]]
+                    .into_iter().any(|value| value.as_str().is_some_and(|id| purged.contains(id))) {
+                    self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
+                    *operation = Value::Null;
+                }
+            }
+            pending.retain(|(_, operation)| !operation.is_null());
+        }
+        if let Some(accessible) = response["accessible"].as_array() {
+            let accessible: std::collections::BTreeSet<_> = accessible.iter().filter_map(Value::as_str).collect();
+            let pending_creates: std::collections::BTreeSet<_> = pending.iter().filter(|(_, operation)| operation["kind"] == "create").filter_map(|(_, operation)| operation["library"].as_str()).collect();
+            let mut revoked = std::collections::BTreeSet::new();
+            for mut library in self.libraries()? {
+                let id = library["_id"].as_str().unwrap().to_owned();
+                if matches!(library["state"].as_str(), Some("purged" | "revoked")) || !self.synced(&id)? || pending_creates.contains(id.as_str()) || accessible.contains(id.as_str()) { continue; }
+                let mut moved = self.connection.prepare("SELECT snippets.id,snippets.library FROM base_snippets JOIN snippets USING(id)
+                    WHERE base_snippets.library=?1 AND snippets.library<>?1 AND json_extract(snippets.data,'$.state')<>'purged'")?;
+                let moved = moved.query_map([&id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                for (snippet, library) in moved {
+                    if destinations.get(snippet.as_str()).is_some_and(|destination| *destination == library && accessible.contains(destination)) { continue; }
+                    self.connection.execute("DELETE FROM snippets WHERE id=?1", [&snippet])?;
+                    self.connection.execute("DELETE FROM snippet_assets WHERE snippet=?1", [&snippet])?;
+                }
+                self.connection.execute("DELETE FROM snippet_assets WHERE snippet IN (SELECT id FROM snippets WHERE library=?1)", [&id])?;
+                self.connection.execute("DELETE FROM snippets WHERE library=?1 AND json_extract(data,'$.state')<>'purged'", [&id])?;
+                self.connection.execute("DELETE FROM base_snippets WHERE library=?1", [&id])?;
+                self.connection.execute("DELETE FROM base_libraries WHERE id=?1", [&id])?;
+                self.connection.execute("DELETE FROM library_asset_sources WHERE library=?1", [&id])?;
+                library["state"] = json!("revoked"); library["permissions"] = json!({"read":false,"edit":false,"manage":false});
+                self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1", params![id,library.to_string()])?;
+                revoked.insert(id);
+            }
+            for (seq, operation) in &mut pending {
+                if [ &operation["library"], &operation["body"]["destination_library"] ].into_iter().any(|value| value.as_str().is_some_and(|id| revoked.contains(id))) {
+                    self.recover_operation(operation, "Library access was removed")?;
+                    self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
+                    *operation = Value::Null;
+                }
+            }
+            pending.retain(|(_, operation)| !operation.is_null());
+        }
+        Ok(pending)
+    }
+    fn apply_restricted_permissions(&self, response: &Value) -> Result<()> {
+        for remote in response.get("library").into_iter().chain(response["libraries"].as_array().into_iter().flatten()) {
+            let Some(id) = remote["_id"].as_str() else { continue; };
+            let Ok(mut library) = self.library(id) else { continue; };
+            if !self.synced(id)? { continue; }
+            let mut changed = false;
+            for permission in ["read","edit","manage"] {
+                if remote["permissions"][permission] == false && library["permissions"][permission] == true {
+                    library["permissions"][permission] = json!(false);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1", params![id,library.to_string()])?;
+            }
+        }
+        let Some(mut current) = self.meta("conflicts")? else { return Ok(()); };
+        let Some(rows) = current.as_array_mut() else { return Ok(()); };
+        let approved = response["conflicts"].as_array().filter(|_| response["protocol"] == 6).map(|rows| {
+            rows.iter().filter_map(|row| row["_id"].as_str()).collect::<std::collections::BTreeSet<_>>()
+        });
+        let allowed = self.libraries()?.into_iter().filter(|library| library["permissions"]["edit"] == true && library["permissions"]["read"] == true)
+            .filter_map(|library| library["_id"].as_str().map(str::to_owned)).collect::<std::collections::BTreeSet<_>>();
+        rows.retain(|row| row["library"].as_str().is_some_and(|library| allowed.contains(library))
+            && approved.as_ref().is_none_or(|ids| row["_id"].as_str().is_some_and(|id| ids.contains(id))));
+        self.set_meta("conflicts", &current)?;
         Ok(())
     }
     pub fn apply(&self, response: &Value, ack: Option<(i64, &Value)>) -> Result<()> {
+        let result = self.apply_snapshot(response, ack);
+        if result.as_ref().is_err_and(|error| error.is::<SnapshotLimit>()) {
+            // Commit authoritative removals even when a new projection cannot fit. Leave the
+            // cursor and acknowledgement pending so the full response can be applied on retry.
+            let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
+            self.apply_server_removals(response, true)?;
+            self.apply_restricted_permissions(response)?;
+            transaction.commit()?;
+        }
+        result
+    }
+    fn apply_snapshot(&self, response: &Value, ack: Option<(i64, &Value)>) -> Result<()> {
         let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
 		let mut merged_source=None;
         if let Some(rows)=response["personal_abbreviations"].as_array() {
@@ -1090,45 +1337,13 @@ impl Database {
         if let Some(remote) = response.get("library") { self.accept_library(remote)?; }
         if let Some(remotes) = response["libraries"].as_array() { for remote in remotes { self.accept_library(remote)?; } }
 		if let Some(source)=merged_source{self.finish_local_merge(&source)?;}
-        if let Some(ids) = response["purged"].as_array() {
-            for id in ids.iter().filter_map(Value::as_str) {
-                // A library purge supplies no snippet tombstones. The saved baseline identifies copies moved offline.
-                let mut statement = self.connection.prepare("SELECT base_snippets.id,COALESCE(json_extract(snippets.data,'$.revision'),0)+1 FROM base_snippets JOIN snippets USING(id) WHERE base_snippets.library=?1 AND snippets.library<>?1")?;
-                let moved = statement.query_map([id], |row| Ok((row.get::<_,String>(0)?, row.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                for (snippet, revision) in moved { self.apply_snippet_tombstone(id, &snippet, &json!(revision))?; }
-                self.scrub(id, None)?;
-                self.connection.execute("UPDATE libraries SET data=?2,name='purged-'||id,version=version+1 WHERE id=?1", params![id,json!({"_id":id,"state":"purged","permissions":{}}).to_string()])?;
-            }
-        }
-        if let Some(accessible) = response["accessible"].as_array() {
-            for mut library in self.libraries()? {
-                let id = library["_id"].as_str().unwrap().to_owned();
-                let pending_create = self.pending()?.iter().any(|(_, operation)| operation["kind"] == "create" && operation["library"] == id);
-                if library["state"] != "purged" && self.synced(&id)? && !pending_create && !accessible.iter().any(|value| value == &id) {
-                    for (seq, operation) in self.pending()? {
-                        if operation["library"] == id || operation["body"]["destination_library"] == id { self.recover_operation(&operation, "Library access was removed")?; self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
-                    }
-                    self.connection.execute("DELETE FROM snippets WHERE library=?1", [&id])?;
-                    self.connection.execute("DELETE FROM base_snippets WHERE library=?1", [&id])?;
-                    self.connection.execute("DELETE FROM base_libraries WHERE id=?1", [&id])?;
-                    self.connection.execute("DELETE FROM library_asset_sources WHERE library=?1", [&id])?;
-                    library["state"] = json!("revoked"); library["permissions"] = json!({"read":false,"edit":false,"manage":false});
-                    self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1", params![id,library.to_string()])?;
-                }
-            }
-        }
-        if let Some(records) = response["tombstones"].as_array() {
-            for record in records {
-                let library = record["library"].as_str().context("Missing tombstone library")?;
-                let id = record["id"].as_str().context("Missing tombstone ID")?;
-                self.apply_snippet_tombstone(library, id, &record["revision"])?;
-            }
-        }
+        let mut pending = self.apply_server_removals(response, false)?;
+        let reset_projections = if ack.is_none() && response["protocol"] == 6 { self.normalize_pending_noops(&mut pending)? } else { Default::default() };
         if let Some(departures) = response["departures"].as_array() { for item in departures {
             self.connection.execute("INSERT OR IGNORE INTO departures(library,id) VALUES(?1,?2)", params![item["library"].as_str(),item["id"].as_str()])?;
         } }
         self.apply_library_asset_sources(response)?;
-        self.overlay()?;
+        self.overlay(pending, reset_projections)?;
         self.validated_snapshot()?;
         if let Some(conflicts) = response.get("conflicts") && conflicts.as_array().is_some_and(|rows| rows.is_empty() || rows[0].is_object()) { self.set_meta("conflicts", conflicts)?; }
         if let Some(cursor) = response.get("cursor") { self.set_meta("cursor", cursor)?; }
@@ -1162,7 +1377,7 @@ impl Database {
         }
         self.accept_library(remote)?;
         if !changes.is_empty() { self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":remote["revision"],"changes":changes}}))?; }
-        self.overlay()?;
+        self.overlay(self.pending()?, Default::default())?;
         self.validated_snapshot()?;
         self.set_meta("legacy_pending", &Value::Null)?;
         transaction.commit()?;
@@ -1284,6 +1499,125 @@ impl DatabaseSnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canonical_library_size_is_independent_of_personal_abbreviation_length() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let mut entries = (0..17).map(|index| Fixture::entry(&format!("t{index}"), &"a".repeat(if index == 0 { 1 } else { 65000 }))).collect::<Vec<_>>();
+        let remaining = 1048576 - serde_json::to_vec(&entries).unwrap().len();
+        entries[0].replace.push_str(&"a".repeat(remaining));
+        let records = entries.iter().enumerate().map(|(index, entry)| {
+            let mut record = entry.value();
+            record["id"] = json!(format!("snippet-{index}"));
+            record["state"] = json!("active");
+            record["revision"] = json!(1);
+            record
+        }).collect::<Vec<_>>();
+        let remote = json!({"_id":"library","name":"Library","revision":1,"state":"active","shared":true,"permissions":{"read":true,"edit":true,"manage":true},"records":records});
+        let alias = "p".repeat(63);
+        db.apply(&json!({"libraries":[remote],"personal_abbreviations":[{"snippet":"snippet-0","trigger":alias,"revision":1}]}), None).unwrap();
+        assert_eq!(db.effective_records("library").unwrap()[0]["effective_trigger"], alias);
+        assert_eq!(db.snapshot().unwrap().len(), 17);
+    }
+
+    #[test]
+    fn limited_snapshot_still_commits_revocation_and_tombstones_without_advancing_cursor() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let remote = |id: &str, records: Value| json!({"_id":id,"name":id,"revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":records});
+        let record = |id: &str| json!({"id":id,"revision":1,"state":"active","content":{"version":1,"type":"plain_text","text":id}});
+        db.apply(&json!({"libraries":[remote("revoked",json!([record("revoked-snippet")])), remote("purged",json!([record("purged-snippet")])), remote("retained",json!([record("purged-record")]))],"cursor":10}), None).unwrap();
+        let source = db.editor("revoked").unwrap();
+        db.batch("revoked", Some("retained"), &db.batch_items(&source, &source.ids).unwrap()).unwrap();
+        assert!(db.record("retained", "revoked-snippet").unwrap().is_some());
+        db.set_meta("conflicts", &json!([
+            {"_id":"revoked-conflict","library":"revoked","snippet":"revoked-snippet"},
+            {"_id":"purged-conflict","library":"retained","snippet":"purged-record"},
+            {"_id":"stale-conflict","library":"retained","snippet":"previous"}
+        ])).unwrap();
+        for index in 0..253 {
+            let id = format!("local-{index}");
+            db.put_library(&remote(&id,json!([])),&id,false).unwrap();
+        }
+        let response = json!({"protocol":6,"libraries":[remote("new-a",json!([])),remote("new-b",json!([])),remote("new-c",json!([]))],
+            "accessible":["retained","new-a","new-b","new-c"], "purged":["purged"],
+            "tombstones":[{"library":"retained","id":"purged-record","revision":2}],"conflicts":[],"cursor":20});
+        for _ in 0..2 {
+            assert!(db.apply(&response,None).unwrap_err().is::<SnapshotLimit>());
+            assert_eq!(db.library("revoked").unwrap()["state"], "revoked");
+            assert!(db.records("revoked").unwrap().is_empty());
+            assert!(db.record("retained", "revoked-snippet").unwrap().is_none());
+            assert_eq!(db.meta("conflicts").unwrap(), Some(json!([])));
+            assert_eq!(db.library("purged").unwrap()["state"], "purged");
+            assert_eq!(db.record("purged","purged-snippet").unwrap().unwrap()["content"], Value::Null);
+            assert_eq!(db.record("retained","purged-record").unwrap().unwrap()["state"], "purged");
+            assert!(db.library("new-a").is_err());
+            assert_eq!(db.meta("cursor").unwrap(), Some(json!(10)));
+            db.snapshot().unwrap();
+        }
+    }
+
+    #[test]
+    fn unchanged_saves_preserve_a_usable_base_for_the_next_edit() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let record = json!({"id":"snippet","revision":1,"state":"active","content":{"version":1,"type":"plain_text","text":"A"}});
+        let remote = json!({"_id":"library","name":"Library","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record]});
+        db.apply(&json!({"libraries":[remote]}), None).unwrap();
+        let initial = db.editor("Library").unwrap();
+        let noop = db.edit(&initial,Some(0),Some(initial.entries[0].clone())).unwrap();
+        assert_eq!(noop.revision, initial.revision);
+        assert_eq!(db.pending_count().unwrap(), 0);
+        let mut entry = noop.entries[0].clone();
+        entry.replace = "B".into();
+        db.edit(&noop,Some(0),Some(entry)).unwrap();
+        assert_eq!(db.pending().unwrap()[0].1["body"]["changes"][0]["base_revision"], 1);
+    }
+
+    #[test]
+    fn dropping_legacy_noop_rebuilds_its_projection_even_on_quiet_pull() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let mut record = json!({"id":"snippet","revision":1,"state":"active","content":{"version":1,"type":"plain_text","text":"A"}});
+        let remote = json!({"_id":"library","name":"Library","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record]});
+        db.apply(&json!({"libraries":[remote]}), None).unwrap();
+        db.queue(&json!({"kind":"edit","library":"library","body":{"operation_id":"old-native-operation","base_revision":1,"changes":[{"id":"snippet","base":record,"base_revision":1,"value":Database::sync_value(&record)}]}})).unwrap();
+        record["revision"] = json!(2);
+        db.put_record("library", &record).unwrap();
+        db.apply(&json!({"protocol":6,"libraries":[],"accessible":["library"]}), None).unwrap();
+        assert_eq!(db.pending_count().unwrap(), 0);
+        let current = db.editor("Library").unwrap();
+        assert_eq!(current.revisions, vec![1]);
+        let mut entry = current.entries[0].clone();
+        entry.replace = "B".into();
+        db.edit(&current,Some(0),Some(entry)).unwrap();
+        assert_eq!(db.pending().unwrap()[0].1["body"]["changes"][0]["base_revision"], 1);
+    }
+
+    #[test]
+    fn old_noops_rebase_only_the_client_revision_chain() {
+        for server_changed in [false,true] {
+            let fixture = Fixture::new();
+            let db = fixture.db();
+            let record = |text: &str, revision: i64| json!({"id":"snippet","revision":revision,"state":"active","content":{"version":1,"type":"plain_text","text":text}});
+            let remote = |text: &str, revision: i64| json!({"_id":"library","name":"Library","revision":revision,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record(text,revision)]});
+            db.apply(&json!({"libraries":[remote("A",1)]}), None).unwrap();
+            for (base, value, revision) in [("A","A",1),("A","B",2),("B","C",3)] {
+                db.queue(&json!({"kind":"edit","library":"library","body":{"operation_id":format!("native-operation-{revision}"),"base_revision":revision,"changes":[{"id":"snippet","base":record(base,revision),"base_revision":revision,"value":Database::sync_value(&record(value,revision+1))}]}})).unwrap();
+            }
+            db.queue(&json!({"kind":"personal","library":"library","snippet":"snippet","body":{"operation_id":"personal-operation","base_revision":4,"trigger":"mine"}})).unwrap();
+            let pulled = if server_changed { remote("Remote",2) } else { remote("A",1) };
+            db.apply(&json!({"protocol":6,"libraries":[pulled],"accessible":["library"]}), None).unwrap();
+            let pending = db.pending().unwrap();
+            assert_eq!(pending.len(), 3);
+            assert_eq!(pending[2].1["body"]["base_revision"], 4);
+            assert_eq!(pending[0].1["body"]["changes"][0]["base_revision"], 1);
+            assert_eq!(pending[1].1["body"]["changes"][0]["base_revision"], 2);
+            assert_eq!(pending[0].1["body"]["base_revision"], 1);
+            assert_eq!(db.editor("Library").unwrap().entries[0].replace, "C");
+        }
+    }
+
     #[test]
     fn sync_names_skip_all_occupied_suffixes_and_stay_stable() {
         let directory=tempfile::tempdir().unwrap();let db=super::Database::open(directory.path()).unwrap();let id="0123456789abcdef01234567";
@@ -1690,12 +2024,13 @@ mod tests {
             let local = db.create("Private").unwrap();
             let asset = "a".repeat(64);
             db.put_asset(&json!({"id":asset,"mime_type":"image/png","source_urls":[]}), b"image", false).unwrap();
-            let entry = Match { kind:"rich_text".into(), replace:format!("Edited ![](typerelay-asset:{asset})"), ..Fixture::entry("one", "") };
+            let mut entry = Match { kind:"rich_text".into(), replace:format!("Edited ![](typerelay-asset:{asset})"), ..Fixture::entry("one", "") };
             db.edit_move(&db.editor_id(source).unwrap(), 0, entry.clone(), &local.id).unwrap();
             let mut local = db.editor_id(&local.id).unwrap();
             if enroll {
                 db.enroll(&local.name).unwrap();
                 local = db.editor_id(&local.id).unwrap();
+                entry.title = "Edited after enrollment".into();
                 local = db.edit(&local, Some(0), Some(entry.clone())).unwrap();
             }
             let draft = crate::drafts::Draft::new(&local, Some(0), entry.clone(), None);

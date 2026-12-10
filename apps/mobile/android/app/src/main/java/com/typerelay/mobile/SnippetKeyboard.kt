@@ -314,7 +314,7 @@ class SnippetKeyboard: InputMethodService() {
 		allButton.visibility = View.VISIBLE; allButton.text = "Done"; allButton.setOnClickListener { showPreview() }
 	}
 	private fun recordUsage(characters: Int) {
-		try { NativeCore.execute(this, JSONObject().put("action", "keyboard_usage").put("generation", snapshot.getString("generation")).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("kind", "insert").put("characters", characters.coerceAtLeast(0)), true) } catch (_: Exception) { }
+		try { NativeCore.recordUsage(this, JSONObject().put("action", "keyboard_usage").put("generation", snapshot.getString("generation")).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("kind", "insert").put("characters", characters.coerceAtLeast(0))) } catch (_: Exception) { }
 	}
 	private fun insert(rich: Boolean) {
 		try {
@@ -333,13 +333,14 @@ class SnippetKeyboard: InputMethodService() {
 	private fun insertImage(id: String) {
 		try {
 			if (Build.VERSION.SDK_INT < 25 || blocked) throw Exception("Use copy/paste from TypeRelay for this field.")
-			val (uri, mime) = synchronized(NativeCore) {
+			val (uri, mime) = synchronized(NativeCore.keyboardCacheLock) {
 				val rendered = render(false); if (keyActions(rendered).isNotEmpty()) { showPreview(); return }
 				val assets = rendered.optJSONArray("assets") ?: JSONArray()
 				require(id.matches(Regex("[a-f0-9]{64}")) && (0 until assets.length()).any { assets.optString(it) == id })
 				val data = File(NativeCore.shared(this), "assets/$id").readText(); val mime = data.substringAfter("data:").substringBefore(';')
 				if (currentInputEditorInfo.contentMimeTypes?.any { ClipDescription.compareMimeTypes(mime, it) } != true) throw Exception("This app does not accept this image type. Insert plain text instead.")
 				val directory = File(cacheDir, "keyboard").apply { mkdirs() }; val extension = when (mime) { "image/png" -> "png"; "image/jpeg" -> "jpg"; "image/webp" -> "webp"; "image/gif" -> "gif"; else -> throw Exception("Unsupported image type") }; val output = File(directory, "$id.$extension"); output.writeBytes(Base64.decode(data.substringAfter(','), Base64.DEFAULT))
+				try { render(false) } catch (error: Exception) { output.delete(); throw error }
 				FileProvider.getUriForFile(this, "$packageName.fileprovider", output) to mime
 			}
 			if (!validAnchor()) throw Exception("Text changed. Select the snippet again.")

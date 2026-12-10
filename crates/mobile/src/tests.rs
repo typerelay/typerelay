@@ -183,6 +183,62 @@ fn mobile_delete_is_offline_durable_and_idempotent() {
 }
 
 #[test]
+fn failed_snapshot_reset_keeps_storage_signed_out_and_clears_other_paths() {
+    let fixture = Fixture::new();
+    let old = fixture.call(json!({"action":"state"})).unwrap();
+    let path = fixture.shared.path().join("keyboard.json");
+    let old_snapshot = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::create_dir(fixture.shared.path().join("usage")).unwrap();
+    assert!(fixture.call(json!({"action":"reset"})).is_err());
+    assert!(!fixture.private.path().exists());
+    assert!(!fixture.shared.path().join("usage").exists());
+    assert!(!fixture.shared.path().join("assets").exists());
+
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, old_snapshot).unwrap();
+    assert_eq!(fixture.call(json!({"action":"keyboard"})).unwrap()["libraries"], json!([]));
+    assert!(fixture.call(json!({"action":"keyboard_render","generation":old["generation"],"library":fixture.library,"id":"snippet-one"})).is_err());
+    assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["libraries"], json!([]));
+    assert!(!fixture.private.path().exists());
+    // Model a private directory that volume cleanup could not remove.
+    let stale = Database::open(fixture.private.path()).unwrap();
+    stale.apply(&json!({"libraries":old["libraries"]}), None).unwrap();
+    stale.set_meta("mobile_identity", &json!({"server":"https://example.test","account":"old"})).unwrap();
+    drop(stale);
+    assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["libraries"], json!([]));
+    assert!(fixture.call(json!({"action":"check_binding","server":"https://example.test","account":"old"})).is_err());
+    fixture.call(json!({"action":"bind","server":"https://example.test","account":"new"})).unwrap();
+    assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["libraries"], json!([]));
+    assert!(!fixture.shared.path().join("keyboard.signed-out").exists());
+}
+
+#[test]
+fn trash_receipt_failure_rolls_back_and_replay_republishes() {
+    let fixture = Fixture::new();
+    fixture.call(json!({"action":"delete","operation_id":"delete-operation-one","library":fixture.library,"id":"snippet-one","record_revision":1})).unwrap();
+    let trash = fixture.call(json!({"action":"trash"})).unwrap();
+    let request = json!({"action":"trash_action","trash_action":"restore","operation_id":"restore-operation-one","target":trash[0]});
+    let db = Database::open(fixture.private.path()).unwrap();
+    db.connection.execute_batch("CREATE TRIGGER fail_trash_receipt BEFORE INSERT ON meta WHEN NEW.key LIKE 'mobile-trash-%' BEGIN SELECT RAISE(ABORT, 'receipt failed'); END;").unwrap();
+    assert!(fixture.call(request.clone()).unwrap_err().to_string().contains("receipt failed"));
+    assert_eq!(fixture.call(json!({"action":"trash"})).unwrap(), trash);
+    assert_eq!(db.pending_count().unwrap(), 1);
+    db.connection.execute_batch("DROP TRIGGER fail_trash_receipt;").unwrap();
+
+    let path = fixture.shared.path().join("keyboard.json");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(fixture.call(request.clone()).is_err());
+    assert_eq!(db.pending_count().unwrap(), 2);
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(fixture.call(request).unwrap()["items"], json!([]));
+    assert_eq!(fixture.call(json!({"action":"keyboard"})).unwrap()["libraries"][0]["records"][0]["id"], "snippet-one");
+    assert_eq!(db.pending_count().unwrap(), 2);
+}
+
+#[test]
 fn operation_receipts_expire_after_thirty_days_but_keep_recent_idempotency() {
     let fixture = Fixture::new();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
