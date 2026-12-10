@@ -30,6 +30,7 @@ export class MobileApp {
  static state: State = { generation: '', libraries: [], pending: 0, conflicts: [] };
  static listeners = new Set<() => void>();
  static syncJob: Promise<void> | null = null;
+ static editorSaving = false;
  static active = true;
  static draftTimer: ReturnType<typeof setTimeout>;
  static draftJob: Promise<unknown> = Promise.resolve();
@@ -196,6 +197,8 @@ export class MobileApp {
   try { await MobileApp.save(); } finally { save.disabled = false; }
  };
  static save = async () => {
+  const editor = MobileApp.$('editor-content'); editor.inert = true; MobileApp.editorSaving = true;
+  try {
   await MobileApp.persistDraft(); const selectedKind = MobileApp.input('snippet-type').value; const template = selectedKind !== 'code' ? await MobileApp.template.content() : null;
   const replace = MobileApp.richView?.content() ?? MobileApp.input('replace').value; const variables = template?.variables || {};
   const dynamic = selectedKind !== 'code' && (selectedKind === 'rich_text' || Object.keys(variables).length > 0 || /(^|[^\\])\{\{/.test(replace));
@@ -208,6 +211,7 @@ export class MobileApp {
    if (MobileApp.richView && entry.replace !== MobileApp.richView.content()) { MobileApp.richView.editor.commands.setContent(entry.replace, { contentType: 'markdown' }); await MobileApp.persistDraft(); }
   }
   await Native.call('save', { ...MobileApp.editing, entry }); MobileApp.editing = null; MobileApp.editorDirty = false; await Native.call('draft', { draft: null });
+  } finally { editor.inert = false; MobileApp.editorSaving = false; }
   Modal.getInstance(MobileApp.$('form-modal'))?.hide(); await MobileApp.load(); MobileApp.switchScreen('snippets'); MobileApp.toast('Snippet saved'); void MobileApp.sync().catch(MobileApp.error);
  };
  static async use(library: Library, snippet: Snippet) {
@@ -331,6 +335,7 @@ export class MobileApp {
  static async start() {
   (globalThis as any).Swal = Swal;
   MobileApp.$('app').replaceChildren(...new DOMParser().parseFromString(shell(), 'text/html').body.childNodes);
+  MobileApp.$('form-modal').addEventListener('hide.bs.modal', event => { if (MobileApp.editorSaving) event.preventDefault(); });
   MobileApp.$('form-modal').addEventListener('hidden.bs.modal', () => { MobileApp.editorCloseJob = MobileApp.editorCloseJob.catch(() => undefined).then(MobileApp.finishEditorClose).catch(MobileApp.error); });
   const form = MobileApp.$('login-form') as HTMLFormElement;
   const advanced = MobileApp.$('advanced-server') as HTMLDetailsElement;
