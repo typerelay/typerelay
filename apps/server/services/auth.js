@@ -327,6 +327,20 @@ export class Auth {
 		Billing.assertApi(ctx); Support.assert(Support.admin(ctx), 'Owner or admin access required', 403);
 		return Auth.registerIntegration(body, { manual: true, ctx });
 	}
+	static async deleteOAuthClient(ctx, id) {
+		Support.assert(Support.admin(ctx), 'Owner or admin access required', 403);
+		return AccountAccess.write(ctx.account, async session => {
+			const admin = await Support.transactionRead(Member.exists({ account: ctx.account, user: ctx.user, role: { $in: ['owner', 'admin'] } }), session);
+			Support.assert(admin, 'Owner or admin access required', 403);
+			const client = await OAuthClient.findOneAndDelete({ _id: Support.id(id), account: ctx.account, registration_source: 'manual' }, { session }).lean();
+			Support.assert(client, 'OAuth client not found', 404);
+			const filter = { account: ctx.account, client: client.client_id, kind: 'oauth' };
+			const grants = await Support.transactionRead(Integration.find(filter).select('_id').lean(), session);
+			await Integration.updateMany(filter, { $set: { revoked: true } }, { session });
+			await IntegrationToken.deleteMany({ grant: { $in: grants.map(grant => grant._id) } }, { session });
+			return { deleted: id };
+		});
+	}
 	static async authenticateOAuthClient(body) {
 		Support.assert(typeof body.client_id === 'string' && (body.resource === undefined || typeof body.resource === 'string'), 'Invalid client or resource');
 		const client = await OAuthClient.findOne({ client_id: body.client_id }).select('+secret_hash').lean();
@@ -358,7 +372,7 @@ export class Auth {
 		return url.href;
 	}
 	static async exchangeIntegration(body) {
-		await Auth.authenticateOAuthClient(body);
+		const client = await Auth.authenticateOAuthClient(body);
 		const access = Support.token(); const refresh = Support.token();
 		let grant;
 		// Replayed refresh tokens invalidate the entire grant, including delegated access.
@@ -372,6 +386,7 @@ export class Auth {
 				const ticket = await Ticket.findOneAndDelete({ hash: Support.hash(String(body.code || '')), kind: 'integration-code', expires: { $gt: new Date() } }, { session }).lean();
 				Support.assert(ticket && ticket.data.client === body.client_id && ticket.data.redirect === body.redirect_uri && ticket.data.resource === body.resource && ticket.data.challenge === createHash('sha256').update(body.code_verifier).digest('base64url'), 'Invalid authorization code, resource or verifier', 401);
 				const ctx = await Support.context(ticket.data.user, String(ticket.account), session);
+				if (client.account) Support.assert(Support.equal(client.account, ctx.account) && await Support.transactionRead(OAuthClient.exists({ _id: client._id, account: ctx.account }), session), 'Unregistered client', 401);
 				await Security.credential(ctx, ticket.data);
 				Billing.assertApi(ctx);
 				[grant] = await Integration.create([{ user: ticket.data.user, account: ticket.account, name: ticket.data.name, sso_revision: ticket.data.sso_revision, kind: 'oauth', client: body.client_id, resource: body.resource, scopes: ticket.data.scopes, expires: new Date(Date.now() + 90 * 86400000) }], { session });

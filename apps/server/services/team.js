@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { AdminSettings } from './admin_settings.js';
 import { AccountAccess } from './account_access.js';
-import { Member, Group, User, Ticket, Account, Device, Integration, IntegrationToken } from '../model/index.js';
+import { Member, Group, User, Ticket, Account, Device, Integration, IntegrationToken, Library } from '../model/index.js';
 import { Support } from './support.js';
 import { Auth } from './auth.js';
 import { Billing } from './billing.js';
@@ -106,6 +106,7 @@ export class Team {
 		} else {
 			await Member.deleteOne({ _id: target._id }, { session });
 			await Group.updateMany({ account: ctx.account }, { $pull: { users: target.user } }, { session });
+			await Library.updateMany({ account: ctx.account, members: target.user }, { $pull: { members: target.user }, $inc: { revision: 1 } }, { session });
 			await Device.updateMany({ account: ctx.account, user: target.user }, { $set: { revoked: true } }, { session });
 			const grants = await Integration.find({ account: ctx.account, user: target.user, revoked: false }).select('_id').session(session).read('primary').lean();
 			await Integration.updateMany({ _id: { $in: grants.map(grant => grant._id) } }, { $set: { revoked: true } }, { session }); await IntegrationToken.deleteMany({ grant: { $in: grants.map(grant => grant._id) } }, { session });

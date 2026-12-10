@@ -130,12 +130,7 @@ export class PublicApi {
 		app.post('/api/v2/oauth/clients', async (req, res) => {
 			const client = await Auth.createOAuthClient(req.ctx, req.body); res.status(201).json({ id: client.id, html: Support.render('./views/ajax/oauth-client.pug', { client }), ...(client.client_secret ? { secret_html: Support.render('./views/ajax/oauth-client-secret.pug', { secret: client.client_secret }) } : {}) });
 		});
-		app.delete('/api/v2/oauth/clients/:id', async (req, res) => {
-			Support.assert(Support.admin(req.ctx), 'Owner or admin access required', 403);
-			const client = await OAuthClient.findOneAndDelete({ _id: Support.id(req.params.id), account: req.ctx.account, registration_source: 'manual' }).lean(); Support.assert(client, 'OAuth client not found', 404);
-			const grants = await Integration.find({ account: req.ctx.account, client: client.client_id, kind: 'oauth', revoked: false }).select('_id').lean(); const ids = grants.map(grant => grant._id);
-			await Integration.updateMany({ _id: { $in: ids } }, { $set: { revoked: true } }); if (ids.length) await IntegrationToken.deleteMany({ grant: { $in: ids } }); res.json({ deleted: req.params.id });
-		});
+		app.delete('/api/v2/oauth/clients/:id', async (req, res) => res.json(await Auth.deleteOAuthClient(req.ctx, req.params.id)));
 	}
 	static async run(operation, ctx, params, body, query, session) {
 		const id = params.id;

@@ -3,7 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import express from 'express';
-import { mongoose, Account, Library, User, Member, Integration, ApiAudit, OAuthClient, Migration } from '../model/index.js';
+import { mongoose, Account, Library, User, Member, Integration, IntegrationToken, ApiAudit, OAuthClient, Migration } from '../model/index.js';
 import { Support } from '../services/support.js';
 import { Auth } from '../services/auth.js';
 import { Libraries } from '../services/libraries.js';
@@ -193,6 +193,29 @@ test('confidential manual OAuth clients require their one-time secret and stay a
 	assert.ok((await Auth.exchangeIntegration({ ...exchange, client_secret: client.client_secret })).access_token);
 	await assert.rejects(Auth.approveIntegration(ApiFixture.outsider.user, { ...request, account: ApiFixture.outsider.account }), /another account/);
 	const member = await ApiFixture.user(ApiFixture.owner.account, 'member'); await assert.rejects(Auth.createOAuthClient(member, { client_name: 'Denied', redirect_uris: ['https://example.test/member'], token_endpoint_auth_method: 'none' }), /admin access/i);
+});
+test('manual OAuth client deletion rolls back on failure and fences pending code exchanges', async t => {
+	const owner = ApiFixture.owner;
+	const client = await Auth.createOAuthClient(owner, { client_name: 'Removal test', redirect_uris: ['https://example.test/callback'], token_endpoint_auth_method: 'none' });
+	const verifier = Support.token();
+	const request = { client_id: client.client_id, redirect_uri: client.redirect_uris[0], response_type: 'code', state: Support.token(), code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'), resource: Auth.apiResource(), scope: 'content:read', account: owner.account };
+	const exchange = async () => ({ grant_type: 'authorization_code', code: new URL(await Auth.approveIntegration(owner.user, request)).searchParams.get('code'), code_verifier: verifier, client_id: client.client_id, redirect_uri: request.redirect_uri, resource: request.resource });
+	const token = await Auth.exchangeIntegration(await exchange());
+	const pending = await exchange();
+	const fail = t.mock.method(IntegrationToken, 'deleteMany', async () => { throw new Error('Token cleanup unavailable'); });
+	await assert.rejects(Auth.deleteOAuthClient(owner, client.id), /Token cleanup unavailable/);
+	fail.mock.restore();
+	assert.ok(await OAuthClient.exists({ _id: client.id }));
+	assert.ok(await Auth.integration('Bearer ' + token.access_token));
+	const authenticate = Auth.authenticateOAuthClient;
+	t.mock.method(Auth, 'authenticateOAuthClient', async body => {
+		const authenticated = await authenticate(body);
+		await Auth.deleteOAuthClient(owner, client.id);
+		return authenticated;
+	});
+	await assert.rejects(Auth.exchangeIntegration(pending), /Unregistered client/);
+	assert.equal(await Integration.countDocuments({ client: client.client_id, revoked: false }), 0);
+	await assert.rejects(Auth.integration('Bearer ' + token.access_token), error => error.status === 401);
 });
 test('personal-token migration is repeatable and normalizes legacy grants', async () => {
 	const legacy = await Integration.create({ account: ApiFixture.owner.account, user: ApiFixture.owner.user, name: 'Legacy', kind: 'pat', scopes: ['content:read'], hash: Support.hash(Support.token()), expires: new Date(Date.now() + 86400000) });
