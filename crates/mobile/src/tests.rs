@@ -197,9 +197,17 @@ fn operation_receipts_expire_after_thirty_days_but_keep_recent_idempotency() {
 fn identities_cannot_mix_accounts_or_server_origins() {
     let fixture = Fixture::new();
     let request = json!({"action":"bind","server":"https://example.test","account":"account-one"});
-    fixture.call(request.clone()).unwrap(); fixture.call(request).unwrap();
+    let check = json!({"action":"check_binding","server":"https://example.test","account":"account-one"});
+    assert!(fixture.call(check.clone()).is_err());
+    assert_eq!(Database::open(fixture.private.path()).unwrap().meta("mobile_identity").unwrap(), None);
+    fixture.call(request.clone()).unwrap();
+    fixture.call(check).unwrap();
+    let draft = json!({"text":"Keep my draft"});
+    fixture.call(json!({"action":"draft","draft":draft})).unwrap();
     assert!(fixture.call(json!({"action":"bind","server":"https://other.test","account":"account-one"})).is_err());
     assert!(fixture.call(json!({"action":"bind","server":"https://example.test","account":"account-two"})).is_err());
+    fixture.call(request).unwrap();
+    assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["draft"], draft);
 }
 
 #[test]

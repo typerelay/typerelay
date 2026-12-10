@@ -71,10 +71,16 @@ impl Mobile {
         let _ = Self::prune_receipts(&db);
         let result = match action {
             "state" => Self::state(&db)?,
-            "bind" => {
+            "bind" | "check_binding" => {
                 let identity = json!({"server":Self::text(request,"server")?,"account":Self::text(request,"account")?});
+                let transaction = db.connection.unchecked_transaction()?;
                 if let Some(previous) = db.meta("mobile_identity")? { ensure!(previous == identity, "Sign out before switching accounts; pending drafts belong to the previous account."); }
-                db.set_meta("mobile_identity", &identity)?; json!({})
+                else {
+                    ensure!(action == "bind", "Sign in again to connect this device.");
+                    db.set_meta("mobile_identity", &identity)?;
+                }
+                transaction.commit()?;
+                json!({})
             }
             "resolve" => {
                 let id = Self::text(request, "id")?;
@@ -247,7 +253,7 @@ impl Mobile {
             libraries.push(library);
         }
         let snapshot_libraries = libraries.iter().cloned().map(|mut library| { library.as_object_mut().unwrap().remove("editor_revision"); library }).collect::<Vec<_>>();
-        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot_libraries)?)), "libraries": libraries, "pending": db.pending()?.len(), "conflicts": db.meta("conflicts")?.unwrap_or(json!([])), "draft": db.meta("mobile_draft")?, "last_failure":db.meta("last_failure")?});
+        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot_libraries)?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts": db.meta("conflicts")?.unwrap_or(json!([])), "draft": db.meta("mobile_draft")?, "last_failure":db.meta("last_failure")?});
         transaction.commit()?;
         Ok(result)
     }

@@ -5,6 +5,7 @@ import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import type { Tokens } from './types';
 import { Native } from './native';
 import { Preview } from './preview';
+type Pending = { server: string; verifier: string; state: string; created: number };
 export class Auth {
  static callback = Preview.enabled ? `${location.origin}${import.meta.env.BASE_URL}oauth/callback` : 'com.typerelay.mobile://oauth/callback';
  static client = 'typerelay-mobile';
@@ -26,7 +27,11 @@ export class Auth {
   await SecureStorage.setKeyPrefix('typerelay_mobile_');
   Auth.server = await SecureStorage.get('server') as string || '';
   Auth.lastServer = await SecureStorage.get('lastServer') as string || Auth.server;
-  Auth.tokens = await SecureStorage.get('tokens') as Tokens | null;
+  const tokens = await SecureStorage.get('tokens') as Tokens | null;
+  if (tokens && !Preview.enabled) {
+   try { await Native.call('check_binding', { server: Auth.server, account: tokens.account }); Auth.tokens = tokens; }
+   catch (error) { Auth.onError(error); }
+  } else Auth.tokens = tokens;
   const handle = Auth.handle = async (url: string) => {
    if (!Auth.isCallback(url) || Auth.completed.has(url)) return;
    const attempt = Auth.androidAttempt;
@@ -96,7 +101,7 @@ export class Auth {
  static async complete(value: string) {
   const version = Auth.version;
   if (!Auth.isCallback(value)) throw new Error('Invalid sign-in callback');
-  const url = new URL(value); const pending = await SecureStorage.get('pending') as any;
+  const url = new URL(value); const pending = await SecureStorage.get('pending') as Pending | null;
   if (!pending || Date.now() - pending.created > 900000 || url.searchParams.getAll('state').length !== 1 || url.searchParams.get('state') !== pending.state) throw new Error('Sign-in expired or state mismatch. Sign in again.');
   if (url.searchParams.has('error')) throw new Error('Sign-in was cancelled.');
   if (url.searchParams.getAll('code').length !== 1) throw new Error('Missing sign-in code');
@@ -104,12 +109,16 @@ export class Auth {
   const tokens = await Auth.tokenRequest(pending.server, { grant_type: 'authorization_code', client_id: Auth.client, redirect_uri: Auth.callback, code_verifier: pending.verifier, code: url.searchParams.get('code')! }, version);
   let connectedVersion: number;
   try { connectedVersion = await Auth.write(version, async () => {
+   const current = await SecureStorage.get('pending') as Pending | null;
+   Auth.assert(version);
+   if (current?.state !== pending.state) throw new Error('Sign-in expired or state mismatch. Sign in again.');
    const previousServer = Auth.server; const previousTokens = Auth.tokens;
    try {
-    await Native.call('bind', { server: pending.server, account: tokens.account, ...(Preview.enabled ? { access_token: tokens.access_token } : {}) });
-    Auth.assert(version); await SecureStorage.set('server', pending.server); Auth.assert(version);
+    await SecureStorage.set('server', pending.server); Auth.assert(version);
     await SecureStorage.set('tokens', tokens as any); Auth.assert(version);
     await SecureStorage.remove('pending'); Auth.assert(version);
+    // Persist credentials before pinning the native database to a first account.
+    await Native.call('bind', { server: pending.server, account: tokens.account, ...(Preview.enabled ? { access_token: tokens.access_token } : {}) }); Auth.assert(version);
     Auth.tokens = tokens; Auth.server = pending.server; Auth.refresh = null; return ++Auth.version;
    } catch (error) {
     if (version === Auth.version) {

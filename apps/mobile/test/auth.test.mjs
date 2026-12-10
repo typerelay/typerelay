@@ -122,12 +122,41 @@ test('native bind failure is visible after browser dismissal and a fresh sign-in
 
 for (const boundary of ['server', 'tokens', 'pending']) for (const reconnect of [false, true]) test('failed finalization restores credentials at ' + boundary + ', reconnect=' + reconnect, async () => {
  const f = fixture(); if (reconnect) { f.Auth.server = 'https://old.test'; f.Auth.tokens = tokens; f.storage.set('server', f.Auth.server); f.storage.set('tokens', tokens); }
+ const call = f.Native.call; let identity = reconnect ? tokens.account : null;
+ f.Native.call = async (action, values) => { await call(action); assert.equal(action, 'bind'); if (identity && identity !== values.account) throw new Error('Account already bound'); identity = values.account; };
  const method = boundary === 'pending' ? 'remove' : 'set'; const original = f.SecureStorage[method]; let fail = true;
  f.SecureStorage[method] = async (key, value) => { await original(key, value); if (key === boundary && fail) { fail = false; throw new Error('Secure storage failure'); } };
  const login = assert.rejects(f.Auth.complete(callback), /Secure storage failure/); await tick(); f.requests[0]({ status: 200, data: { ...tokens, access_token: 'new-access' } }); await login;
- assert.deepEqual(f.events, ['close', 'bind']); assert.equal(f.storage.has('pending'), false); assert.equal(f.revocations.length, 1);
+ assert.deepEqual(f.events, ['close']); assert.equal(f.storage.has('pending'), false); assert.equal(f.revocations.length, 1);
  assert.equal(f.storage.get('tokens')?.access_token, reconnect ? 'access' : undefined); assert.equal(f.storage.get('server'), reconnect ? 'https://old.test' : undefined);
  assert.equal(f.Auth.tokens?.access_token, reconnect ? 'access' : undefined);
+ assert.equal(identity, reconnect ? tokens.account : null);
+ if (!reconnect) {
+  f.storage.set('pending', { server: 'https://new.test', state: 'retry', verifier: 'retry-verifier', created: Date.now() });
+  const retry = f.Auth.complete(callback.replace('expected', 'retry')); await tick(); f.requests[1]({ status: 200, data: { ...tokens, account: 'new' } }); await retry;
+  assert.equal(identity, 'new'); assert.equal(f.Auth.server, 'https://new.test'); assert.equal(f.Auth.tokens.account, 'new');
+ }
+});
+
+test('a superseded token exchange preserves the newer sign-in', async () => {
+ const f = fixture(); const initial = assert.rejects(f.Auth.complete(callback), /state mismatch/); await tick();
+ Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams, Capacitor: { getPlatform: () => 'ios' } });
+ await f.Auth.begin('https://new.test'); const current = f.storage.get('pending');
+ f.requests[0]({ status: 200, data: tokens }); await initial;
+ assert.equal(f.storage.get('pending'), current); assert.deepEqual(f.actions, []); assert.equal(f.revocations.length, 1);
+ const retry = f.Auth.complete(callback.replace('expected', current.state)); await tick(); f.requests[1]({ status: 200, data: { ...tokens, account: 'new' } }); await retry;
+ assert.equal(f.Auth.server, 'https://new.test'); assert.equal(f.Auth.tokens.account, 'new'); assert.deepEqual(f.actions, ['bind']);
+});
+
+test('startup keeps interrupted credentials from replacing a differently bound native account', async () => {
+ const f = fixture(); const errors = [];
+ f.App = { addListener: async () => {}, getLaunchUrl: async () => null }; f.SecureStorage.setKeyPrefix = async () => {};
+ f.Auth.onError = error => errors.push(error);
+ f.storage.set('server', 'https://new.test'); f.storage.set('tokens', { ...tokens, account: 'new' });
+ f.Native.call = async action => { f.actions.push(action); throw new Error('Account already bound'); };
+ await f.Auth.initialize(async () => {});
+ assert.deepEqual(f.actions, ['check_binding']); assert.match(errors[0].message, /already bound/);
+ await assert.rejects(f.Auth.access(), /Sign in first/);
 });
 
 test('sign-out while reading pending authorization does not dismiss another browser session', async () => {

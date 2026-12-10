@@ -230,7 +230,7 @@ impl Sync {
         let db = Database::open(&self.directory)?;
         db.cleanup()?;
         self.legacy(credentials, &db)?;
-        let cursor = if db.pending()?.is_empty() && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
+        let cursor = if !db.has_pending()? && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
         let response = self.request(credentials, reqwest::Method::GET, &format!("sync?cursor={cursor}"), None)?;
         ensure!(response["protocol"] == 6, "Server upgrade required: sync protocol 6");
         let usage_identity = response.get("statistics_identity").filter(|value| value["user"].is_string() && value["account"].is_string()).map(|value| json!({"server":credentials.server,"account":value["account"],"user":value["user"]}));
@@ -242,7 +242,7 @@ impl Sync {
         db.apply(&response, None)?;
         db.set_meta("sync_protocol", &json!(6))?;
 		self.upload_assets(credentials,&db)?;
-        while let Some((seq, mut operation)) = db.pending()?.into_iter().next() {
+        while let Some((seq, mut operation)) = db.next_pending()? {
             let id = operation["library"].as_str().context("Missing library")?;
 			let result=if operation["kind"]=="merge_synced"{(||->Result<Value>{if operation.get("trash_body").is_none(){let moved=self.request(credentials,reqwest::Method::POST,"snippets/batch",Some(&operation["move_body"]))?;db.apply(&moved,None)?;let source=operation["source"].as_str().context("Missing merge source")?;let library=moved["libraries"].as_array().and_then(|rows|rows.iter().find(|library|library["_id"]==source)).context("Merge response omitted source library")?;operation["trash_body"]=json!({"operation_id":operation["trash_operation_id"],"target":{"type":"library","id":source,"library":source,"revision":library["revision"]},"action":"trash"});db.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1",rusqlite::params![seq,operation.to_string()])?;}self.request(credentials,reqwest::Method::POST,"trash/action",Some(&operation["trash_body"]))})()}else{let path=match operation["kind"].as_str(){Some("personal")=>format!("snippets/{}/personal-abbreviation",operation["snippet"].as_str().context("Missing snippet")?),Some("create")=>"libraries".to_owned(),Some("edit"|"merge_local")=>format!("libraries/{id}/snippets"),Some("trash")=>"trash/action".into(),Some("batch")=>"snippets/batch".into(),Some("resolve")=>format!("conflicts/{}",operation["conflict"].as_str().context("Missing conflict")?),_=>anyhow::bail!("Unknown pending operation")};self.request(credentials,reqwest::Method::POST,&path,Some(&operation["body"]))};
             match result {
@@ -262,7 +262,7 @@ impl Sync {
                 }
             }
         }
-        let cursor = if db.pending()?.is_empty() && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
+        let cursor = if !db.has_pending()? && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
 		let response=self.request(credentials,reqwest::Method::GET,&format!("sync?cursor={cursor}"),None)?;self.download_assets(credentials,&db,&response)?;db.apply(&response,None)?;
         if let Some(identity) = usage_identity {
             loop {
@@ -319,7 +319,7 @@ impl Sync {
                 if cleanup.elapsed() > Duration::from_secs(3600) { let _ = db.cleanup(); cleanup = Instant::now(); }
                 if !sync.path("credentials.json").exists() { continue; }
                 let next = fs::read(sync.path("request")).unwrap_or_default();
-                let pending = db.pending().is_ok_and(|rows| !rows.is_empty());
+                let pending = db.has_pending().unwrap_or(false);
                 // After a failed cycle the pending fast path is suspended and retries back off exponentially, so one queued operation cannot re-run a full cycle every 2 seconds.
                 if next != request || last.elapsed() >= Duration::from_secs(30).max(Self::failure_backoff(failures)) || (pending && failures == 0 && last.elapsed() >= Duration::from_secs(2)) {
                     request = next;

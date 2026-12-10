@@ -347,6 +347,16 @@ impl Database {
         let mut statement = self.connection.prepare("SELECT seq,operation FROM outbox ORDER BY seq")?;
         statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?.map(|row| { let (seq, text) = row?; Ok((seq, serde_json::from_str(&text)?)) }).collect()
     }
+    pub fn next_pending(&self) -> Result<Option<(i64, Value)>> {
+        let Some((seq, text)) = self.connection.query_row("SELECT seq,operation FROM outbox ORDER BY seq LIMIT 1", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).optional()? else { return Ok(None); };
+        Ok(Some((seq, serde_json::from_str(&text)?)))
+    }
+    pub fn has_pending(&self) -> Result<bool> {
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM outbox)", [], |row| row.get(0))?)
+    }
+    pub fn pending_count(&self) -> Result<i64> {
+        Ok(self.connection.query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))?)
+    }
 	pub fn put_asset(&self,metadata:&Value,data:&[u8],uploaded:bool)->Result<()> {let id=metadata["id"].as_str().context("Missing asset ID")?;ensure!(id.len()==64&&id.bytes().all(|byte|byte.is_ascii_hexdigit()),"Invalid asset ID");ensure!(data.len()<=2*1048576,"Asset exceeds 2 MiB");self.connection.execute("INSERT INTO assets(id,mime_type,size,width,height,animated,source_urls,data,uploaded,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET mime_type=excluded.mime_type,size=excluded.size,width=excluded.width,height=excluded.height,animated=excluded.animated,source_urls=(SELECT json_group_array(value) FROM (SELECT value FROM json_each(assets.source_urls) WHERE type='text' UNION ALL SELECT DISTINCT value FROM json_each(excluded.source_urls) WHERE type='text' AND value NOT IN (SELECT value FROM json_each(assets.source_urls) WHERE type='text'))),data=excluded.data,uploaded=MAX(assets.uploaded,excluded.uploaded)",params![id,metadata["mime_type"].as_str().context("Missing asset MIME")?,data.len() as i64,metadata["width"].as_i64().unwrap_or(0),metadata["height"].as_i64().unwrap_or(0),metadata["animated"].as_bool().unwrap_or(false),metadata["source_urls"].to_string(),data,uploaded,Utc::now().timestamp()])?;Ok(())}
 	pub fn asset(&self,id:&str)->Result<Option<(Value,Vec<u8>)>> {self.connection.query_row("SELECT mime_type,size,width,height,animated,source_urls,data,uploaded FROM assets WHERE id=?1",[id],|row|{let sources:String=row.get(5)?;Ok((json!({"id":id,"mime_type":row.get::<_,String>(0)?,"size":row.get::<_,i64>(1)?,"width":row.get::<_,i64>(2)?,"height":row.get::<_,i64>(3)?,"animated":row.get::<_,bool>(4)?,"source_urls":serde_json::from_str::<Value>(&sources).unwrap_or(json!([])),"uploaded":row.get::<_,bool>(7)?}),row.get(6)?))}).optional().map_err(Into::into)}
 	pub fn delete_asset(&self,id:&str)->Result<()> {self.connection.execute("DELETE FROM assets WHERE id=?1",[id])?;Ok(())}
@@ -581,8 +591,11 @@ impl Database {
     }
     pub fn export_entries(&self, name: &str, entries: &[Match], destination: &Path) -> Result<()> {
         let manifest = Bridge::export(entries)?;
-        if !destination.to_string_lossy().ends_with(".typerelay.zip") { return Paths::atomic_write(destination, manifest.as_bytes(), true); }
         let ids: std::collections::BTreeSet<String> = entries.iter().flat_map(|entry| entry.value()["content"]["assets"].as_array().cloned().unwrap_or_default()).filter_map(|id| id.as_str().map(str::to_owned)).collect();
+        if !destination.to_string_lossy().ends_with(".typerelay.zip") {
+            ensure!(ids.is_empty(), "Export a .typerelay.zip bundle to preserve images");
+            return Paths::atomic_write(destination, manifest.as_bytes(), true);
+        }
         ensure!(ids.len() <= 998 && manifest.len() <= 16 * 1048576, "Bundle exceeds import limits");
         let mut metadata = serde_json::Map::new();
         let mut total = manifest.len();
@@ -1223,6 +1236,26 @@ mod tests {
         fn entry(trigger: &str, text: &str) -> Match { Match { variables: Default::default(), trigger: trigger.into(), replace: text.into(), ..Match::default() } }
     }
     #[test]
+    fn oldest_pending_reads_one_row_in_transaction_order() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        assert!(!db.has_pending().unwrap());
+        assert!(db.next_pending().unwrap().is_none());
+        let transaction = db.connection.unchecked_transaction().unwrap();
+        let first = json!({"kind":"create"});
+        db.queue(&first).unwrap();
+        db.connection.execute("INSERT INTO outbox(operation) VALUES('invalid JSON')", []).unwrap();
+        assert!(db.has_pending().unwrap());
+        assert_eq!(db.pending_count().unwrap(), 2);
+        let (seq, operation) = db.next_pending().unwrap().unwrap();
+        assert_eq!(operation, first);
+        db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq]).unwrap();
+        assert!(db.has_pending().unwrap());
+        assert!(db.next_pending().is_err());
+        transaction.rollback().unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert!(db.next_pending().unwrap().is_none());
+    }
+    #[test]
     fn code_optional_trigger_roundtrip_move_and_trash() {
         let fixture = Fixture::new(); let db = fixture.db();
         let file = db.create("Code").unwrap();
@@ -1451,7 +1484,29 @@ mod tests {
         assert_eq!(db.records("222222222222222222222222").unwrap()[0]["id"], source.ids[0]);
     }
 	#[test]
-	fn rich_text_assets_and_bundle_round_trip_without_inline_binary(){let source=tempfile::tempdir().unwrap();let db=Database::open(source.path()).unwrap();let png=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();use base64::Engine as _;let id=format!("{:x}",sha2::Sha256::digest(&png));use sha2::Digest as _;let metadata=json!({"id":id.clone(),"mime_type":"image/png","size":png.len(),"width":1,"height":1,"animated":false,"source_urls":[]});db.put_asset(&metadata,&png,false).unwrap();let file=db.create("Rich").unwrap();let markdown=format!("# Hello\n\n<img src=\"typerelay-asset:{id}\" alt=\"dot\">");let entry=Match{trigger:"rich".into(),replace:markdown.clone(),kind:"rich_text".into(),..Default::default()};db.edit(&file,None,Some(entry)).unwrap();let bundle=source.path().join("rich.typerelay.zip");db.export("Rich",&bundle).unwrap();let destination=tempfile::tempdir().unwrap();let target=Database::open(destination.path()).unwrap();let imported=target.import_bundle("Imported",&bundle).unwrap();assert_eq!(imported.entries[0].replace,markdown);assert!(target.asset(&id).unwrap().is_some());assert!(std::fs::metadata(bundle).unwrap().len()<100_000);}
+	fn rich_text_assets_and_bundle_round_trip_without_inline_binary() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let source = tempfile::tempdir().unwrap(); let db = Database::open(source.path()).unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let id = format!("{:x}", sha2::Sha256::digest(&png));
+        let metadata = json!({"id":id,"mime_type":"image/png","size":png.len(),"width":1,"height":1,"animated":false,"source_urls":[]});
+        db.put_asset(&metadata, &png, false).unwrap();
+        let file = db.create("Rich").unwrap();
+        let markdown = format!("# Hello\n\n<img src=\"typerelay-asset:{id}\" alt=\"dot\">");
+        let entry = Match { trigger: "rich".into(), replace: markdown.clone(), kind: "rich_text".into(), ..Default::default() };
+        db.edit(&file, None, Some(entry.clone())).unwrap();
+        let yaml = source.path().join("missing-directory/rich.yml");
+        assert!(db.export("Rich", &yaml).unwrap_err().to_string().contains(".typerelay.zip"));
+        assert!(!yaml.parent().unwrap().exists());
+        let bundle = source.path().join("rich.typerelay.zip");
+        db.export("Rich", &bundle).unwrap();
+        let destination = tempfile::tempdir().unwrap(); let target = Database::open(destination.path()).unwrap();
+        let imported = target.import_bundle("Imported", &bundle).unwrap();
+        assert_eq!(imported.entries, vec![entry]);
+        assert_eq!(target.asset(&id).unwrap().unwrap().1, png);
+        assert!(std::fs::metadata(bundle).unwrap().len() < 100_000);
+    }
 
     #[test]
     fn usage_queue_survives_restart_and_isolates_accounts() {
