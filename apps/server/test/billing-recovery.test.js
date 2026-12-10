@@ -1,0 +1,125 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Account } from '../model/index.js';
+import { AccountAccess } from '../services/account_access.js';
+import { Billing } from '../services/billing.js';
+
+for (const path of ['retry', 'cancel', 'external', 'seats', 'price', 'deadline', 'edited', 'edited-cancel']) test('interrupted schedule creation: ' + path, async t => {
+	let now = 150000;
+	t.mock.method(Date, 'now', () => now);
+	t.mock.method(Billing, 'enabled', () => true);
+	const account = new Account({ plan: 'team', billing: { status: 'active', stripe_customer_id: 'cus', stripe_subscription_id: 'sub' } });
+	const subscription = { id: 'sub', customer: 'cus', status: 'active', schedule: null, metadata: Billing.metadata(account, 'team'), items: { data: [{ price: { id: 'current' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
+	const schedule = { id: 'sched', customer: 'cus', status: 'active', created: 99, phases: [{}], metadata: {} };
+	t.mock.method(Billing, 'account', async () => account.toObject());
+	t.mock.method(Billing, 'planFromSubscription', () => 'team');
+	t.mock.method(Billing, 'configuredPrice', async () => ({ id: 'renewal' }));
+	t.mock.method(Billing, 'validateChangeUsage', async () => {});
+	t.mock.method(AccountAccess, 'acquire', async () => {});
+	t.mock.method(AccountAccess, 'write', async (_, action) => action({}));
+	t.mock.method(Account, 'updateOne', async (_, update) => {
+		for (const [field, value] of Object.entries(update.$set)) account.set(field, value);
+		for (const field of Object.keys(update.$unset || {})) account.set(field, undefined);
+		return { matchedCount: 1 };
+	});
+	let key;
+	let failEvents = true;
+	let updates = 0;
+	let releases = 0;
+	const stripe = { subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: {
+		create: async (params, options) => {
+			assert.equal(params.from_subscription, 'sub');
+			assert.equal(account.billing.scheduled_change.request.key, options.idempotencyKey);
+			assert.equal(account.billing.scheduled_change.pending, true);
+			if (!key) key = options.idempotencyKey;
+			assert.equal(options.idempotencyKey, key);
+			subscription.schedule = schedule.id;
+			throw new Error('schedule already attached');
+		},
+		retrieve: async () => schedule,
+		update: async (id, params, options) => {
+			assert.equal(account.billing.scheduled_change.schedule_id, id);
+			assert.equal(options.idempotencyKey, 'configure-' + key);
+			assert.equal(params.phases[1].items[0].quantity, 2);
+			schedule.metadata = params.metadata;
+			schedule.phases = params.phases;
+			updates++;
+			throw new Error('update response lost');
+		},
+		release: async (id, _, options) => {
+			assert.equal(account.billing.scheduled_change.schedule_id, id);
+			assert.equal(options.idempotencyKey, 'release-' + key);
+			schedule.status = 'released';
+			releases++;
+			if (path === 'cancel') throw new Error('release response lost');
+		},
+	}, events: { list: async function* () {
+		if (failEvents) throw new Error('event unavailable');
+		yield { request: { idempotency_key: path === 'external' ? 'another-operation' : key }, data: { object: schedule } };
+	} } };
+	const change = () => Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe });
+	const cancel = () => Billing.cancelChange(account._id, { stripe });
+	await assert.rejects(change(), /event unavailable/);
+	assert.equal(account.billing.scheduled_change.schedule_id, undefined);
+	failEvents = false;
+	if (path === 'retry') {
+		await assert.rejects(change(), /update response lost/);
+		now = 201000;
+		subscription.items.data[0].quantity = 2;
+		assert.equal((await change()).scheduled_change.pending, false);
+		assert.equal(updates, 1);
+		assert.equal(releases, 0);
+	} else if (path === 'cancel') {
+		await assert.rejects(cancel(), /release response lost/);
+		assert.equal((await cancel()).canceled, true);
+		assert.equal(releases, 1);
+		assert.equal(updates, 0);
+	} else if (path.startsWith('edited')) {
+		schedule.phases.push({ items: [{ price: 'manual', quantity: 9 }] });
+		if (path === 'edited-cancel') assert.equal((await cancel()).canceled, true);
+		else await assert.rejects(change(), /changed in Stripe/);
+		assert.equal(releases + updates, 0);
+	} else if (['seats', 'price', 'deadline'].includes(path)) {
+		if (path === 'seats') subscription.items.data[0].quantity++;
+		if (path === 'price') subscription.items.data[0].price.id = 'another-price';
+		if (path === 'deadline') now = 200000;
+		await assert.rejects(change(), error => error.code === 'billing_change_expired');
+		assert.equal(releases, 1);
+		assert.equal(updates, 0);
+	} else {
+		await assert.rejects(change(), /Another Stripe schedule/);
+		assert.equal(updates + releases, 0);
+	}
+	if (path !== 'retry') assert.equal(account.billing.scheduled_change?.plan, undefined);
+});
+
+test('initial Free retry adopts only the owned zero-price subscription after a lost response', async t => {
+	t.mock.property(process, 'env', { ...process.env, STRIPE_SECRET_KEY: 'test', STRIPE_FREE_PRICE_ID: 'price_free' });
+	t.mock.method(Billing, 'enabled', () => true);
+	t.mock.method(Billing, 'configuredPrice', async () => ({ id: 'price_free' }));
+	const account = { _id: 'account', billing: { stripe_customer_id: 'customer' } };
+	let confirmed;
+	t.mock.method(Account, 'updateOne', async (filter, update) => {
+		assert.equal(filter['billing.free_restore_from'], 'initial');
+		confirmed = update.$set['billing.stripe_free_subscription_id'];
+		return { matchedCount: 1 };
+	});
+	let created;
+	let creates = 0;
+	const metadata = { ...Billing.metadata(account, 'free'), restored_from: 'initial' };
+	const stripe = { subscriptions: {
+		list: async () => ({ data: [{ id: 'paid', metadata, items: { data: [{ price: { id: 'price_paid' } }] } }, ...(created ? [created] : [])] }),
+		create: async (params, options) => {
+			assert.equal(options.idempotencyKey, 'typerelay-free-account-initial');
+			assert.deepEqual(params.metadata, metadata);
+			creates++;
+			created = { id: 'owned', metadata, items: { data: [{ price: { id: 'price_free' } }] } };
+			throw new Error('response lost');
+		},
+	} };
+	const attempt = () => Billing.ensureFreeSubscription(account, null, { restoredFrom: 'initial', stripe });
+	await assert.rejects(attempt(), /response lost/);
+	assert.equal(await attempt(), 'owned');
+	assert.equal(confirmed, 'owned');
+	assert.equal(creates, 1);
+});

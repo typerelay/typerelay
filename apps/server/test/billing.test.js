@@ -232,6 +232,41 @@ test('new Free account gets one Stripe customer and tracking subscription', asyn
 	assert.equal(calls[2][1].items[0].price, 'price_free');
 });
 
+test('initial Free setup retries a failed customer creation', async () => {
+	const owner = await User.create({ email: randomUUID() + '@example.test', name: 'Retry signup' });
+	const account = await Account.create({ name: 'Interrupted signup' });
+	await Member.create({ account: account._id, user: owner._id, role: 'owner' });
+	let fail = true;
+	const stripe = { prices: Fixture.prices, customers: { create: async params => {
+		assert.equal(params.id, String(account._id));
+		if (fail) throw new Error('customer unavailable');
+		return { id: params.id };
+	} }, subscriptions: { list: async () => ({ data: [] }), create: async (params, options) => {
+		assert.equal(options.idempotencyKey, 'typerelay-free-' + account._id + '-initial');
+		return { id: 'sub_first_retry' };
+	} } };
+	await assert.rejects(Billing.initializeAccount(account, owner, { stripe }), /customer unavailable/);
+	const pending = await Billing.account(account._id);
+	assert.ok(pending.billing.free_restore_at instanceof Date);
+	fail = false;
+	await Billing.restoreFreeSubscription(account._id, pending.billing.free_restore_at, { stripe });
+	assert.equal((await Billing.account(account._id, null, true)).billing.stripe_free_subscription_id, 'sub_first_retry');
+});
+test('the scheduler backfills missing Free tracking for older eligible accounts only', async t => {
+	const accounts = await Account.create([
+		{ name: 'Old signup' }, { name: 'Old paid', plan: 'pro', billing: { stripe_subscription_id: 'sub_paid_old', status: 'active' } },
+		{ name: 'Suspended', is_active: false }, { name: 'Deleting', deletion: { requested_at: new Date() } },
+		{ name: 'Already tracked', billing: { stripe_free_subscription_id: 'sub_existing' } },
+	]);
+	const ids = accounts.map(account => account._id);
+	const update = Account.updateMany.bind(Account);
+	t.mock.method(Account, 'updateMany', (filter, change) => update({ ...filter, _id: { $in: ids } }, change));
+	const queued = [];
+	t.mock.method(Billing, 'restoreFreeSubscription', async id => { queued.push(String(id)); });
+	await Billing.restorePendingFree();
+	assert.deepEqual(queued.filter(id => ids.some(item => String(item) === id)), [String(ids[0])]);
+	assert.equal((await Account.findById(ids[0]).select('+billing.free_restore_from').lean()).billing.free_restore_from, 'initial');
+});
 test('Checkout uses dynamic payment methods and approved Team quantity', async () => {
 	const account = await Billing.account(Fixture.account._id, null, true);
 	await Account.updateOne({ _id: account._id }, { $set: { 'billing.stripe_customer_id': String(account._id) } });
@@ -259,13 +294,14 @@ test('Team seat capacity includes accepted members and live invitations', async 
 	assert.doesNotThrow(() => Billing.assertTeam(ctx));
 });
 
-test('Team to Pro downgrade uses a renewal subscription schedule', async () => {
+test('Team to Pro downgrade uses a renewal subscription schedule', async t => {
+	t.mock.method(Date, 'now', () => 150000);
 	const account = await Account.create({ name: 'Scheduled Team', plan: 'team', billing: { stripe_customer_id: 'cus_team', stripe_subscription_id: 'sub_team', status: 'active', price_id: 'price_team', seat_quantity: 5 } });
 	const owner = await User.create({ email: `${randomUUID()}@example.test`, name: 'Scheduled owner' });
 	await Member.create({ account: account._id, user: owner._id, role: 'owner' });
 	let phases;
 	const subscription = { id: 'sub_team', customer: 'cus_team', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ id: 'si_team', price: { id: 'price_team' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
-	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => ({ id: 'sched', current_phase: { start: 100 } }), update: async (id, input) => { assert.equal(id, 'sched'); phases = input.phases; return { id }; } } };
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { retrieve: async id => ({ id, customer: subscription.customer, status: 'active', phases: [{}] }), create: async () => { subscription.schedule = 'sched'; return { id: 'sched', current_phase: { start: 100 } }; }, update: async (id, input) => { assert.equal(id, 'sched'); phases = input.phases; return { id }; } } };
 	const result = await Billing.change(account._id, { plan: 'pro', seats: 1 }, { stripe, returnUrl: 'https://app.typerelay.com/#settings-subscription' });
 	assert.equal(result.scheduled_change.plan, 'pro');
 	assert.equal(result.scheduled_change.seat_quantity, 1);
@@ -450,14 +486,15 @@ test('Stripe confirmation configurations restrict the target price and Pro seat 
 	await assert.rejects(Billing.changePortalConfiguration(stripe, 'pro', 3), error => error.code === 'billing_mismatch');
 });
 
-test('scheduled seat reductions reserve capacity during Stripe calls and can be canceled', async () => {
+test('scheduled seat reductions reserve capacity during Stripe calls and can be canceled', async t => {
+	t.mock.method(Date, 'now', () => 150000);
 	const account = await Account.create({ name: 'Seat reduction', plan: 'pro', billing: { stripe_customer_id: 'cus_seats', stripe_subscription_id: 'sub_seats', status: 'active', price_id: 'price_pro', seat_quantity: 5 } });
 	const owner = await User.create({ email: `${randomUUID()}@example.test`, name: 'Seat owner' });
 	await Member.create({ account: account._id, user: owner._id, role: 'owner' });
 	const ctx = await Fixture.context(account, owner);
 	const subscription = { id: 'sub_seats', customer: 'cus_seats', status: 'active', metadata: Billing.metadata(account, 'pro'), items: { data: [{ id: 'si_seats', price: { id: 'price_pro' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
 	let released = false;
-	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => ({ id: 'sched_seats', current_phase: { start: 100 } }), retrieve: async () => ({ id: 'sched_seats', customer: 'cus_seats', status: 'active' }), release: async () => { released = true; }, update: async (id, input) => { await assert.rejects(Team.invite(ctx, `${randomUUID()}@example.test`), error => error.code === 'plan_limit'); assert.equal(input.phases[1].items[0].quantity, 1); } } };
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => { subscription.schedule = 'sched_seats'; return { id: 'sched_seats', current_phase: { start: 100 } }; }, retrieve: async () => ({ id: 'sched_seats', customer: 'cus_seats', status: 'active' }), release: async () => { released = true; }, update: async (id, input) => { await assert.rejects(Team.invite(ctx, `${randomUUID()}@example.test`), error => error.code === 'plan_limit'); assert.equal(input.phases[1].items[0].quantity, 1); } } };
 	await Billing.change(account._id, { plan: 'pro', seats: 1 }, { stripe });
 	assert.equal(Billing.seatCapacity(await Billing.account(account._id)), 1);
 	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 4 }, { stripe }), error => error.code === 'billing_change_scheduled');
@@ -695,7 +732,7 @@ test('canceled paid subscriptions retry a lost Stripe response across concurrent
 		create: async (params, options) => {
 			assert.equal(options.idempotencyKey, 'typerelay-free-' + account._id + '-sub_paid_retry');
 			creates++;
-			created = { id: 'sub_restored', ...params };
+			created = { id: 'sub_restored', ...params, items: { data: [{ price: { id: 'price_free' } }] } };
 			throw new Error('response lost');
 		},
 	} };
@@ -779,12 +816,13 @@ test('legacy Team keeps five included seats until explicitly moved to per-user p
 	await assert.rejects(Support.context(String(members[4].user), String(account._id)), error => error.code === 'plan_limit');
 });
 
-test('already-applied legacy schedules are released while future changes remain protected', async () => {
+test('already-applied legacy schedules are released while future changes remain protected', async t => {
+	t.mock.method(Date, 'now', () => 250000);
 	const account = await Account.create({ name: 'Orphaned schedule', plan: 'pro', billing: { stripe_customer_id: 'cus_orphan', stripe_subscription_id: 'sub_orphan', status: 'active', seat_quantity: 3 } });
 	const subscription = { id: 'sub_orphan', customer: 'cus_orphan', status: 'active', schedule: 'sched_orphan', metadata: Billing.metadata(account, 'pro'), items: { data: [{ id: 'si_orphan', price: { id: 'price_pro' }, quantity: 3, current_period_start: 200, current_period_end: 300 }] } };
 	const schedule = { id: 'sched_orphan', customer: 'cus_orphan', status: 'active', end_behavior: 'release', current_phase: { start_date: 100 }, phases: [{ start_date: 100 }, { start_date: 200, metadata: Billing.metadata(account, 'pro'), items: [{ price: 'price_pro', quantity: 3 }] }] };
 	const released = [];
-	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => structuredClone(subscription) }, subscriptionSchedules: { retrieve: async () => schedule, release: async id => { released.push(id); subscription.schedule = null; }, create: async () => ({ id: 'sched_next', current_phase: { start_date: 200 } }), update: async () => ({ id: 'sched_next' }) } };
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => structuredClone(subscription) }, subscriptionSchedules: { retrieve: async id => id === 'sched_orphan' ? schedule : { id, customer: subscription.customer, status: 'active', phases: [{}] }, release: async id => { released.push(id); subscription.schedule = null; }, create: async () => { subscription.schedule = 'sched_next'; return { id: 'sched_next', current_phase: { start_date: 200 } }; }, update: async () => ({ id: 'sched_next' }) } };
 	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe }), error => error.code === 'billing_change_scheduled');
 	assert.deepEqual(released, []);
 	schedule.current_phase.start_date = 200;
@@ -793,13 +831,14 @@ test('already-applied legacy schedules are released while future changes remain 
 	assert.equal(result.scheduled_change.schedule_id, 'sched_next');
 });
 
-test('moving legacy included seats to fewer per-user seats waits for renewal and preserves the current quantity', async () => {
+test('moving legacy included seats to fewer per-user seats waits for renewal and preserves the current quantity', async t => {
+	t.mock.method(Date, 'now', () => 150000);
 	const account = await Account.create({ name: 'Legacy seat migration', plan: 'team', billing: { stripe_customer_id: 'cus_migrate', stripe_subscription_id: 'sub_migrate', status: 'active', seat_quantity: 1, price_id: 'price_old_team' } });
 	const price = { id: 'price_old_team', currency: 'usd', billing_scheme: 'tiered', tiers_mode: 'graduated', recurring: { interval: 'month', interval_count: 1, usage_type: 'licensed' }, metadata: { catalog: Billing.catalogName, catalog_version: '2026-09', plan_key: 'team' } };
 	const subscription = { id: 'sub_migrate', customer: 'cus_migrate', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ id: 'si_migrate', price, quantity: 1, current_period_start: 100, current_period_end: 200 }] } };
 	let phases;
 	const released = [];
-	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => { subscription.schedule = 'sched_migrate'; return { id: 'sched_migrate', current_phase: { start_date: 100 } }; }, update: async (id, input) => { phases = input.phases; }, release: async id => { released.push(id); } } };
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { retrieve: async id => ({ id, customer: subscription.customer, status: 'active', phases: [{}] }), create: async () => { subscription.schedule = 'sched_migrate'; return { id: 'sched_migrate', current_phase: { start_date: 100 } }; }, update: async (id, input) => { phases = input.phases; }, release: async id => { released.push(id); } } };
 	const result = await Billing.change(account._id, { plan: 'team', seats: 1 }, { stripe });
 	assert.equal(result.scheduled_change.seat_quantity, 1);
 	assert.equal(result.scheduled_change.price_id, 'price_team');

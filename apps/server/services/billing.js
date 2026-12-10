@@ -1,7 +1,7 @@
 import Stripe from 'stripe';
 import { hostedServers } from '../public/server-region.js';
 import { AccountAccess } from './account_access.js';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mongoose, Account, Device, Library, Member, Snippet, Ticket, User } from '../model/index.js';
 import { Helpmonks } from './helpmonks.js';
 import { Support } from './support.js';
@@ -107,7 +107,7 @@ export class Billing {
 
 	static async account(id, session = null, secrets = false) {
 		let query = Support.transactionRead(Account.findById(id).session(session || null), session);
-		if (secrets) query = query.select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id +billing.scheduled_change.schedule_id +billing.checkout.session_id +white_label.cloudflare_hostname_id +white_label.logo.storage_key +white_label.favicon.storage_key +white_label.login_logo.storage_key');
+		if (secrets) query = query.select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id +billing.scheduled_change.schedule_id +billing.scheduled_change.request +billing.checkout.session_id +white_label.cloudflare_hostname_id +white_label.logo.storage_key +white_label.favicon.storage_key +white_label.login_logo.storage_key');
 		const account = await query.lean();
 		if (account) AccountAccess.assert(account);
 		return account;
@@ -226,7 +226,7 @@ export class Billing {
 	static async ensureFreeSubscription(account, user = null, options = {}) {
 		if (account?.deletion?.requested_at || account?.is_active === false) return null;
 		if (!Billing.enabled() || !process.env.STRIPE_SECRET_KEY || !Billing.priceId('free')) return null;
-		account = account?.billing?.stripe_customer_id !== undefined ? account : await Billing.account(account._id || account, null, true);
+		if (!options.restoredFrom && account?.billing?.stripe_customer_id === undefined) account = await Billing.account(account._id || account, null, true);
 		if (!account || account.billing?.stripe_free_subscription_id) return account?.billing?.stripe_free_subscription_id || null;
 		if (account.billing?.stripe_subscription_id && ['active', 'trialing', 'past_due'].includes(account.billing.status)) return null;
 		if (!account.billing?.stripe_customer_id) user ||= await Billing.owner(account._id);
@@ -234,10 +234,17 @@ export class Billing {
 		const customer = await Billing.ensureCustomer(account, user, { stripe });
 		const price = await Billing.configuredPrice(stripe, 'free');
 		const restoredFrom = options.restoredFrom;
-		const existing = await stripe.subscriptions.list({ customer, price: price.id, status: 'active', limit: restoredFrom ? 100 : 1 });
 		const metadata = Billing.metadata(account, 'free');
 		if (restoredFrom) metadata.restored_from = restoredFrom;
-		const previous = existing.data.find(item => !restoredFrom || item.metadata?.restored_from === restoredFrom || (restoredFrom === 'legacy' && item.metadata?.catalog === Billing.catalogName && item.metadata.account_id === String(account._id)));
+		let previous; let after;
+		do {
+			const page = await stripe.subscriptions.list({ customer, status: 'active', ...(restoredFrom ? { limit: 100 } : { price: price.id, limit: 1 }), ...(after && { starting_after: after }) });
+			previous = page.data.find(item => {
+				const stored = item.metadata;
+				return !restoredFrom || (Billing.isFreeSubscription(item) && stored?.catalog === metadata.catalog && stored.account_id === metadata.account_id && stored.plan_key === 'free' && (stored.restored_from === restoredFrom || (!stored.restored_from && ['initial', 'legacy'].includes(restoredFrom))));
+			});
+			after = page.has_more && page.data.at(-1)?.id;
+		} while (!previous && after);
 		const subscription = previous || await stripe.subscriptions.create({ customer, items: [{ price: price.id, quantity: 1 }], metadata }, restoredFrom ? { idempotencyKey: `typerelay-free-${account._id}-${restoredFrom}` } : undefined);
 		if (restoredFrom) return Billing.settleFreeRestore(account, subscription.id, restoredFrom, stripe);
 		await Account.updateOne({ _id: account._id }, { $set: { 'billing.stripe_free_subscription_id': subscription.id } });
@@ -258,8 +265,11 @@ export class Billing {
 		return AccountAccess.run(id, async () => {
 			const account = await Account.findOneAndUpdate({ _id: id, ...AccountAccess.available, plan: 'free', 'billing.free_restore_at': { $lte: now } }, { $set: { 'billing.free_restore_at': new Date(+now + 5 * 60000) } }, { returnDocument: 'after' }).select('+billing.stripe_customer_id +billing.stripe_free_subscription_id +billing.free_restore_from').lean();
 			if (!account) return;
-			if (account.billing.stripe_free_subscription_id) await Billing.cancelFreeSubscription(account, options);
-			await Billing.ensureFreeSubscription(account, null, { ...options, restoredFrom: account.billing.free_restore_from });
+			if (account.billing.stripe_free_subscription_id) {
+				if (account.billing.free_restore_from === 'initial') return Billing.settleFreeRestore(account, account.billing.stripe_free_subscription_id, 'initial', options.stripe || Billing.stripe());
+				await Billing.cancelFreeSubscription(account, options);
+			}
+			return Billing.ensureFreeSubscription(account, options.user, { ...options, restoredFrom: account.billing.free_restore_from });
 		});
 	}
 
@@ -267,6 +277,7 @@ export class Billing {
 		if (!Billing.enabled() || !process.env.STRIPE_SECRET_KEY || !Billing.priceId('free')) return;
 		// Older cancellation webhooks cleared the paid reference without recording a retry.
 		await Account.updateMany({ ...AccountAccess.available, plan: 'free', 'billing.status': 'canceled', 'billing.stripe_customer_id': { $type: 'string' }, 'billing.stripe_subscription_id': null, 'billing.stripe_free_subscription_id': null, 'billing.free_restore_from': null, 'billing.free_restore_at': null }, { $set: { 'billing.free_restore_from': 'legacy', 'billing.free_restore_at': now } });
+		await Account.updateMany(Billing.missingInitialFree(), { $set: { 'billing.free_restore_from': 'initial', 'billing.free_restore_at': now } });
 		const accounts = await Account.find({ ...AccountAccess.available, 'billing.free_restore_at': { $lte: now } }).sort({ 'billing.free_restore_at': 1 }).select('_id').limit(25).lean();
 		for (const account of accounts) {
 			try { await Billing.restoreFreeSubscription(account._id, now, options); }
@@ -284,14 +295,16 @@ export class Billing {
 		return true;
 	}
 
-	static async initializeAccount(account, user, options = {}) {
-		return AccountAccess.run(account._id || account, () => Billing.provisionBilling(account, user, options));
+	static missingInitialFree() {
+		return { ...AccountAccess.available, plan: 'free', 'billing.stripe_subscription_id': null, 'billing.stripe_free_subscription_id': null, 'billing.free_restore_from': null, 'billing.free_restore_at': null, 'billing.status': { $ne: 'canceled' } };
 	}
-	static async provisionBilling(account, user, options = {}) {
-		if (!Billing.enabled() || !process.env.STRIPE_SECRET_KEY) return null;
-		account = await Billing.account(account._id || account, null, true);
-		await Billing.ensureCustomer(account, user, options);
-		return Billing.ensureFreeSubscription(account, user, options);
+
+	static async initializeAccount(account, user, options = {}) {
+		if (!Billing.enabled()) return null;
+		const id = account._id || account;
+		const now = new Date();
+		await Account.updateOne({ _id: id, ...Billing.missingInitialFree() }, { $set: { 'billing.free_restore_from': 'initial', 'billing.free_restore_at': now } });
+		return await Billing.restoreFreeSubscription(id, now, { ...options, user }) || (await Billing.account(id, null, true))?.billing?.stripe_free_subscription_id || null;
 	}
 
 	static checkoutSeats(plan, value) {
@@ -432,6 +445,12 @@ export class Billing {
 		await Billing.validateChangeUsage(account, target, seats);
 		if (!account.billing?.stripe_subscription_id || !['active', 'past_due', 'trialing'].includes(account.billing.status)) throw Billing.error(409, 'No paid subscription to change', 'subscription_missing');
 		const stripe = options.stripe || Billing.stripe();
+		const reserved = account.billing?.scheduled_change;
+		if (reserved?.plan === target && reserved.seat_quantity === seats && !reserved.cancel_requested) {
+			if (reserved.pending) return Billing.finishChange(account, reserved, stripe);
+			const { request, ...confirmed } = reserved;
+			return { scheduled_change: confirmed };
+		}
 		let subscription = await stripe.subscriptions.retrieve(account.billing.stripe_subscription_id);
 		let item = Billing.validateSubscription(account, subscription);
 		const currency = subscription.currency || item.price.currency;
@@ -459,41 +478,152 @@ export class Billing {
 			const session = await stripe.billingPortal.sessions.create({ customer: account.billing.stripe_customer_id, configuration, return_url: options.returnUrl, flow_data: { type: 'subscription_update_confirm', subscription_update_confirm: { subscription: subscription.id, items: [{ id: item.id, price: price.id, quantity: seats }] }, after_completion: { type: 'redirect', redirect: { return_url: options.returnUrl } } } });
 			return { url: session.url };
 		}
-		const periodEnd = Number(item.current_period_end || subscription.current_period_end);
-		if (!periodEnd) throw Billing.error(409, 'Stripe subscription period is unavailable', 'billing_mismatch');
-		const schedule = await stripe.subscriptionSchedules.create({ from_subscription: subscription.id });
-		const currentStart = Number(schedule.current_phase?.start_date || item.current_period_start || subscription.current_period_start);
-		const scheduled = { plan: target, price_id: price.id, seat_quantity: seats, effective_at: new Date(periodEnd * 1000), schedule_id: schedule.id, pending: true };
-		try {
-			await AccountAccess.write(account._id, async session => {
-				const current = await Billing.account(account._id, session, true);
-				if (current.billing?.scheduled_change?.plan || current.billing?.stripe_subscription_id !== subscription.id) throw Billing.error(409, 'Subscription changed; refresh and try again', 'billing_change_scheduled');
-				await Billing.validateChangeUsage(current, target, seats, session);
-				await Account.updateOne({ _id: account._id }, { $set: { 'billing.scheduled_change': scheduled } }, { session });
-			});
-		} catch (error) {
-			await stripe.subscriptionSchedules.release(schedule.id);
+		const scheduled = { plan: target, price_id: price.id, seat_quantity: seats, effective_at: new Date(Number(item.current_period_end || subscription.current_period_end) * 1000), pending: true, next_attempt_at: new Date(Date.now() + 300000) };
+		scheduled.request = Billing.scheduleRequest(account, scheduled, subscription);
+		await AccountAccess.write(account._id, async session => {
+			const current = await Billing.account(account._id, session, true);
+			if (current.billing?.scheduled_change?.plan || current.billing?.stripe_subscription_id !== subscription.id || current.billing.revision !== account.billing.revision) throw Billing.error(409, 'Subscription changed; refresh and try again', 'billing_change_scheduled');
+			await Billing.validateChangeUsage(current, target, seats, session);
+			await Account.updateOne({ _id: account._id }, { $set: { 'billing.scheduled_change': scheduled } }, { session });
+		});
+		return Billing.finishChange(account, scheduled, stripe);
+	}
+
+	static scheduleRequest(account, scheduled, subscription) {
+		const item = Billing.validateSubscription(account, subscription);
+		const start = Number(item.current_period_start || subscription.current_period_start);
+		const end = +scheduled.effective_at / 1000;
+		if (!start || !end || end <= start || end !== Number(item.current_period_end || subscription.current_period_end)) throw Billing.error(409, 'Subscription period changed; cancel this request and try again', 'billing_mismatch');
+		const current = { items: [{ price: item.price.id, quantity: Number(item.quantity || account.billing.seat_quantity || 1) }], start_date: start, end_date: end, ...(subscription.trial_end > Date.now() / 1000 ? { trial_end: subscription.trial_end } : {}), proration_behavior: 'none', metadata: subscription.metadata };
+		const next = { items: [{ price: scheduled.price_id, quantity: scheduled.seat_quantity }], start_date: end, duration: { interval: 'month', interval_count: 1 }, proration_behavior: 'none', metadata: Billing.metadata(account, scheduled.plan) };
+		return { key: scheduled.schedule_id || randomUUID(), subscription: subscription.id, period_start: start, phases: [current, next] };
+	}
+
+	static async createChangeSchedule(request, stripe) {
+		try { return await stripe.subscriptionSchedules.create({ from_subscription: request.subscription }, { idempotencyKey: request.key }); }
+		catch (error) {
+			// After Stripe forgets a key, only its creation event proves who attached this schedule.
+			const subscription = await stripe.subscriptions.retrieve(request.subscription);
+			const attached = subscription.schedule?.id || subscription.schedule;
+			if (!attached) throw error;
+			const schedule = await stripe.subscriptionSchedules.retrieve(attached);
+			const events = stripe.events.list({ type: 'subscription_schedule.created', created: { gte: schedule.created - 60, lte: schedule.created + 60 } });
+			for await (const event of events) {
+				if (event.data.object.id === attached) return event.request?.idempotency_key === request.key ? schedule : null;
+			}
 			throw error;
 		}
-		// Reserve capacity before Stripe changes. On uncertain failure retain it until cancellation, so invitations cannot exceed the future seat count.
-		await stripe.subscriptionSchedules.update(schedule.id, { end_behavior: 'release', phases: [{ items: [{ price: item.price.id, quantity: currentQuantity }], start_date: currentStart, end_date: periodEnd, ...(subscription.trial_end && subscription.trial_end > Date.now() / 1000 ? { trial_end: subscription.trial_end } : {}), proration_behavior: 'none', metadata: subscription.metadata }, { items: [{ price: price.id, quantity: seats }], start_date: periodEnd, duration: { interval: 'month', interval_count: 1 }, proration_behavior: 'none', metadata: Billing.metadata(account, target) }] });
-		scheduled.pending = false;
-		await Account.updateOne({ _id: account._id, 'billing.scheduled_change.schedule_id': schedule.id }, { $set: { 'billing.scheduled_change.pending': false } });
-		return { scheduled_change: scheduled };
+	}
+
+	static async finishChange(account, scheduled, stripe) {
+		let request = scheduled.request;
+		const lock = { _id: account._id };
+		if (request) lock['billing.scheduled_change.request.key'] = request.key;
+		else lock['billing.scheduled_change.schedule_id'] = scheduled.schedule_id;
+		let schedule;
+		if (scheduled.schedule_id) {
+			schedule = await stripe.subscriptionSchedules.retrieve(scheduled.schedule_id);
+			if (String(schedule.customer?.id || schedule.customer) !== String(account.billing.stripe_customer_id)) throw Billing.error(409, 'Schedule ownership mismatch', 'billing_mismatch');
+		} else {
+			schedule = await Billing.createChangeSchedule(request, stripe);
+			if (!schedule) {
+				await Account.updateOne(lock, { $set: { 'billing.scheduled_change': null } });
+				if (scheduled.cancel_requested) return { canceled: true };
+				throw Billing.error(409, 'Another Stripe schedule is attached to this subscription', 'billing_change_scheduled');
+			}
+		}
+		const id = schedule.id;
+		let stored = true;
+		if (!scheduled.schedule_id) {
+			if (schedule.current_phase?.start_date && schedule.current_phase.start_date < request.phases[0].end_date) request.phases[0].start_date = schedule.current_phase.start_date;
+			const receipt = await Account.updateOne(lock, { $set: { 'billing.scheduled_change.schedule_id': id, 'billing.scheduled_change.request': request } });
+			stored = Boolean(receipt.matchedCount);
+			// An idempotent create can return an old response even after someone edits the schedule in Stripe.
+			schedule = await stripe.subscriptionSchedules.retrieve(id);
+		}
+		const finished = ['released', 'completed', 'canceled', 'aborted'].includes(schedule.status);
+		const last = schedule.phases?.at(-1);
+		const matches = schedule.phases?.length === 2 && last?.metadata?.catalog === Billing.catalogName && last.metadata.account_id === String(account._id) && last.start_date === +scheduled.effective_at / 1000 && last.items?.length === 1 && (last.items[0].price?.id || last.items[0].price) === scheduled.price_id && Number(last.items[0].quantity ?? 1) === scheduled.seat_quantity;
+		const configured = matches && (!request || schedule.metadata?.typerelay_change === request.key);
+		const external = schedule.phases?.length > 1 && !configured;
+		if (!stored || finished || scheduled.cancel_requested || external) {
+			if (!finished && !external) await stripe.subscriptionSchedules.release(id, {}, { idempotencyKey: 'release-' + (request?.key || id) });
+			await Account.updateOne(lock, { $set: { 'billing.scheduled_change': null } });
+			if (external && !scheduled.cancel_requested) throw Billing.error(409, 'The schedule was changed in Stripe. Review it there.', 'billing_change_scheduled');
+			return { canceled: true };
+		}
+		if (!request) {
+			if (configured) {
+				await Account.updateOne({ ...lock, 'billing.scheduled_change.cancel_requested': { $ne: true } }, { $set: { 'billing.scheduled_change.pending': false }, $unset: { 'billing.scheduled_change.next_attempt_at': '' } });
+				return { scheduled_change: { ...scheduled, pending: false } };
+			}
+			// Older pending records already have a provider receipt. Persist the exact update before retrying.
+			const subscription = await stripe.subscriptions.retrieve(account.billing.stripe_subscription_id);
+			const item = Billing.validateSubscription(account, subscription);
+			const end = Number(item.current_period_end || subscription.current_period_end);
+			if (end * 1000 !== +scheduled.effective_at || Date.now() >= end * 1000 || item.price.id !== account.billing.price_id || Number(item.quantity ?? 1) !== account.billing.seat_quantity) {
+				await Billing.expireChange(lock, id, id, stripe);
+				return { canceled: true };
+			}
+			request = Billing.scheduleRequest(account, scheduled, subscription);
+		}
+		const receipt = await Account.updateOne({ ...lock, 'billing.stripe_subscription_id': request.subscription, 'billing.scheduled_change.cancel_requested': { $ne: true } }, { $set: { 'billing.scheduled_change.schedule_id': id, 'billing.scheduled_change.request': request } });
+		if (!receipt.matchedCount) {
+			// A concurrent cancellation owns releasing configured phases. Only discard an untouched draft here.
+			if (schedule.phases?.length === 1 && !schedule.metadata?.typerelay_change) await stripe.subscriptionSchedules.release(id, {}, { idempotencyKey: 'release-' + request.key });
+			await Account.updateOne({ ...lock, 'billing.scheduled_change.cancel_requested': { $ne: true } }, { $set: { 'billing.scheduled_change': null } });
+			return { canceled: true };
+		}
+		if (schedule.metadata?.typerelay_change !== request.key) {
+			const current = await stripe.subscriptions.retrieve(request.subscription);
+			const item = Billing.validateSubscription(account, current);
+			const phase = request.phases[0];
+			const attached = current.schedule?.id || current.schedule;
+			const samePeriod = Number(item.current_period_start || current.current_period_start) === request.period_start && Number(item.current_period_end || current.current_period_end) === phase.end_date;
+			const sameItem = item.price.id === phase.items[0].price && Number(item.quantity ?? 1) === phase.items[0].quantity;
+			if (schedule.phases?.length > 1 || attached !== id || !['active', 'trialing', 'past_due'].includes(current.status) || !samePeriod || !sameItem || Date.now() >= phase.end_date * 1000) {
+				await Billing.expireChange(lock, id, request.key, stripe);
+			} else {
+				await stripe.subscriptionSchedules.update(id, { end_behavior: 'release', metadata: { typerelay_change: request.key }, phases: request.phases }, { idempotencyKey: 'configure-' + request.key });
+			}
+		}
+		await Account.updateOne({ ...lock, 'billing.scheduled_change.cancel_requested': { $ne: true } }, { $set: { 'billing.scheduled_change.pending': false }, $unset: { 'billing.scheduled_change.next_attempt_at': '' } });
+		return { scheduled_change: { plan: scheduled.plan, price_id: scheduled.price_id, seat_quantity: scheduled.seat_quantity, effective_at: scheduled.effective_at, schedule_id: id, pending: false } };
+	}
+
+	static async expireChange(lock, id, key, stripe) {
+		// Another worker may have applied the change between the schedule and subscription reads.
+		const latest = await stripe.subscriptionSchedules.retrieve(id);
+		if (latest.metadata?.typerelay_change === key) return;
+		if (['active', 'not_started'].includes(latest.status) && latest.phases?.length === 1 && !latest.metadata?.typerelay_change) await stripe.subscriptionSchedules.release(id, {}, { idempotencyKey: 'release-' + key });
+		await Account.updateOne(lock, { $set: { 'billing.scheduled_change': null } });
+		throw Billing.error(409, 'The subscription or renewal changed. Request the change again.', 'billing_change_expired');
 	}
 
 	static async cancelChange(accountId, options = {}) {
 		if (!Billing.enabled()) throw Billing.error(404, 'Billing is not available', 'not_found');
 		const account = await Billing.account(accountId, null, true);
 		await AccountAccess.acquire(account._id);
-		const id = account.billing?.scheduled_change?.schedule_id;
-		if (!id) throw Billing.error(409, 'No scheduled change to cancel', 'billing_change_missing');
-		const stripe = options.stripe || Billing.stripe();
-		const schedule = await stripe.subscriptionSchedules.retrieve(id);
-		if (String(schedule.customer?.id || schedule.customer) !== String(account.billing.stripe_customer_id)) throw Billing.error(409, 'Schedule ownership mismatch', 'billing_mismatch');
-		if (['active', 'not_started'].includes(schedule.status)) await stripe.subscriptionSchedules.release(id);
-		await Account.updateOne({ _id: account._id, 'billing.scheduled_change.schedule_id': id }, { $set: { 'billing.scheduled_change': null } });
+		const scheduled = account.billing?.scheduled_change;
+		if (!scheduled?.plan) throw Billing.error(409, 'No scheduled change to cancel', 'billing_change_missing');
+		const lock = scheduled.request ? { 'billing.scheduled_change.request.key': scheduled.request.key } : { 'billing.scheduled_change.schedule_id': scheduled.schedule_id };
+		const result = await Account.updateOne({ _id: account._id, ...lock }, { $set: { 'billing.scheduled_change.cancel_requested': true, 'billing.scheduled_change.pending': true, 'billing.scheduled_change.next_attempt_at': new Date(Date.now() + 300000) } });
+		if (result.matchedCount) await Billing.finishChange(account, { ...scheduled, cancel_requested: true }, options.stripe || Billing.stripe());
 		return { canceled: true };
+	}
+
+	static async retryScheduledChanges(now = new Date(), options = {}) {
+		if (!Billing.enabled()) return;
+		const due = { ...AccountAccess.available, 'billing.scheduled_change.pending': true, $or: [{ 'billing.scheduled_change.next_attempt_at': { $lte: now } }, { 'billing.scheduled_change.next_attempt_at': null }] };
+		const accounts = await Account.find(due).sort({ 'billing.scheduled_change.next_attempt_at': 1 }).select('_id').limit(25).lean();
+		for (const { _id } of accounts) {
+			try {
+				await AccountAccess.run(_id, async () => {
+					const current = await Account.findOneAndUpdate({ _id, ...due }, { $set: { 'billing.scheduled_change.next_attempt_at': new Date(+now + 300000) } }, { returnDocument: 'after' }).select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.scheduled_change.schedule_id +billing.scheduled_change.request').lean();
+					if (current) await Billing.finishChange(current, current.billing.scheduled_change, options.stripe || Billing.stripe());
+				});
+			} catch (error) { console.error(`Scheduled subscription change retry failed for ${_id}: ${error.message}`); }
+		}
 	}
 
 	static async startTrial(accountId, now = new Date()) {
@@ -556,7 +686,7 @@ export class Billing {
 		const appliedSchedule = account.billing?.scheduled_change?.plan === plan && Number(account.billing.scheduled_change.seat_quantity) === Number(item.quantity || 1) && (!account.billing.scheduled_change.price_id || account.billing.scheduled_change.price_id === item.price.id) && (!account.billing.scheduled_change.effective_at || new Date(account.billing.scheduled_change.effective_at) <= now);
 		if (active) Object.assign(update, { 'billing.checkout': null, 'billing.free_restore_from': null, 'billing.free_restore_at': null });
 		await Billing.updateSubscription(account, update);
-		if (appliedSchedule) {
+		if (appliedSchedule && account.billing.scheduled_change.schedule_id) {
 			const schedule = subscription.schedule?.id || subscription.schedule;
 			if (schedule && schedule === account.billing.scheduled_change.schedule_id) await (options.stripe || Billing.stripe()).subscriptionSchedules.release(schedule);
 			await Account.updateOne({ _id: account._id, 'billing.scheduled_change.schedule_id': account.billing.scheduled_change.schedule_id }, { $set: { 'billing.scheduled_change': null } });
