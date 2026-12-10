@@ -222,5 +222,22 @@ test('reused form and Save carry the active Managani feature and section', async
 		assert.equal(form.elements.kind.value, 'personal');
 		await client.onSubmit({ target: form, submitter: button, preventDefault() {} });
 		assert.equal(saved.at(-1), 'personal');
+		let finishUpload;
+		client.richView = { pending: new Set([new Promise(resolve => { finishUpload = resolve; })]) };
+		let finishSave;
+		client.submit = fields => { saved.push(fields.get('kind')); return new Promise(resolve => { finishSave = resolve; }); };
+		const saving = client.onSubmit({ target: form, submitter: button, preventDefault() {} });
+		assert.equal(modal.inert, true);
+		assert.equal(await client.form('move', {}, record), false);
+		await client.onSubmit({ target: form, submitter: button, preventDefault() {} });
+		form.elements.kind.value = 'uploaded';
+		finishUpload();
+		await new Promise(resolve => setImmediate(resolve));
+		assert.equal(saved.at(-1), 'uploaded');
+		finishSave(true);
+		await saving;
+		assert.equal(modal.inert, false);
+		assert.equal(modal.classList.contains('show'), false);
+
 	} finally { dom.window.close(); }
 });

@@ -582,3 +582,18 @@ test('regional sign-in uses the chosen origin and restores saved custom origins'
   assert.equal(custom.value, 'invalid');
  } finally { f.dom.window.close(); }
 });
+
+for (const mode of ['copy', 'insert']) test('cancel during preparation discards the pending ' + mode, async () => {
+ const f = await Fixture.create();
+ try {
+  const original = f.panel.invoke;
+  let finish;
+  f.panel.invoke = (name, args) => name === 'prepare_template' ? new Promise(resolve => { finish = resolve; }) : original(name, args);
+  const preparing = f.panel.start(Fixture.hit('cancelled'), mode);
+  f.panel.cancel();
+  finish({ fields: [] });
+  await preparing;
+  assert.equal(f.panel.filling, null);
+  assert.equal(f.calls.some(call => ['copy_snippet', 'insert'].includes(call.name)), false);
+ } finally { f.dom.window.close(); }
+});

@@ -58,6 +58,7 @@ export class RichEditor {
 			this.pending.add(action);
 			action.catch(error => options.onError?.(error)).finally(() => this.pending.delete(action));
 		};
+		toolbar.querySelector('[data-rich-image-file]')?.addEventListener('change', event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) track(this.files([file])); }, { signal });
 		toolbar.addEventListener('mousedown', event => { if (event.target.closest('button')) event.preventDefault(); }, { signal });
 		toolbar.addEventListener('click', event => track(this.command(event)), { signal });
 		host.addEventListener('paste', event => { const files = this.clipboardFiles(event.clipboardData); if (files.length) { event.preventDefault(); event.stopImmediatePropagation(); track(this.files(files)); } }, { capture: true, signal });

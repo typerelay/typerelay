@@ -130,6 +130,35 @@ test('metadata pages and individual libraries avoid all snippet reads', async t 
 	assert.equal(row.permissions.read, true);
 });
 
+test('snippet pages render only returned rows and preserve cross-library personal collisions', async t => {
+	const ctx = ApiFixture.owner;
+	const [shared, own] = await Library.insertMany(['Shared page', 'Other page'].map((name, i) => ({ account: ctx.account, creator: ctx.user, name, shared: !i })));
+	const ids = Array.from({ length: 5 }, () => randomUUID()).sort();
+	const snippets = ids.map((id, index) => ({ account: ctx.account, library: index === 4 ? own._id : shared._id, id, trigger: 'page' + index, content: { version: 1, type: 'plain_text', text: String(index) }, state: index === 3 ? 'trashed' : 'active', expires_at: new Date(Date.now() + 86400000), revision: 2 }));
+	await mongoose.models.Snippet.insertMany(snippets);
+	await mongoose.models.PersonalAbbreviation.create({ account: ctx.account, user: ctx.user, snippet: ids[0], trigger: 'page4', revision: 1 });
+	const render = t.mock.method(Libraries, 'richHtml');
+	t.mock.method(Libraries, 'hydrate', () => assert.fail('full library hydration'));
+	const url = '/libraries/' + shared.id + '/snippets';
+	const first = await ApiFixture.request(url + '?limit=1');
+	assert.equal(first.status, 200);
+	assert.equal(first.value.next_cursor, ids[0]);
+	assert.equal(first.value.items[0].abbreviation_collision, true);
+	assert.equal(first.value.items[0].effective_trigger, 'page4');
+	const last = await ApiFixture.request(url + '?limit=2&cursor=' + ids[0]);
+	assert.deepEqual(last.value.items.map(row => row.id), ids.slice(1, 3));
+	assert.equal(last.value.next_cursor, null);
+	assert.deepEqual((await ApiFixture.request(url + '/' + ids[0])).value, first.value.items[0]);
+	assert.equal((await ApiFixture.request(url + '/' + ids[3])).status, 404);
+	assert.deepEqual(render.mock.calls.map(call => call.arguments[0].length), [1, 2, 1]);
+
+	const find = t.mock.method(mongoose.models.Snippet, 'find');
+	const trash = await Libraries.trash(ctx);
+	const query = find.mock.calls.find(call => call.arguments[0].state === 'trashed').result;
+	assert.deepEqual(query.projection(), { library: 1, id: 1, title: 1, trigger: 1, revision: 1, expires_at: 1, _id: 0 });
+	assert.ok(trash.some(row => row.id === ids[3] && row.name === 'page3'));
+});
+
 test('metadata pagination applies library sharing before taking the page', async () => {
 	const account = new mongoose.Types.ObjectId();
 	const user = new mongoose.Types.ObjectId();

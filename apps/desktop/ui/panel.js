@@ -93,15 +93,18 @@ class Panel {
 	activate(mode){this.action(async()=>{const sequence=this.sequence;if(this.searchTask)await this.searchTask;else if(!this.rows.length&&this.query.value)await this.search(sequence);if(sequence===this.sequence&&!this.searching&&this.rows.length)await this.start(this.rows[this.index],mode);});}
 	insert(){this.activate('insert');}
 	copy(){this.activate('copy');}
-	cancel(){if(!document.querySelector('#suggestions-view').hidden)this.suggestions.cancel();this.cancelAi();this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-preview').textContent='';this.invoke('dismiss');}
+	cancel(){if(!document.querySelector('#suggestions-view').hidden){if(this.suggestions.saving)return;this.suggestions.cancel();}this.openSequence++;this.sequence++;this.cancelAi();this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-preview').textContent='';this.invoke('dismiss');}
 	answers(){return Object.fromEntries([...document.querySelectorAll('[data-answer]')].map(field=>[field.dataset.answer,field.value]));}
 	async start(hit,mode){
 		this.cancelAi();
 		if(!hit)return;
+		const view=this.openSequence;
 		const result=await this.invoke('prepare_template',{hit});
+		if(view!==this.openSequence)return;
 		this.filling=hit;this.fillMode=mode;this.fillResult=result;
 		if(!result.fields.length){await this.commit();return;}
 		await this.invoke('set_prompt_view',{enabled:true});
+		if(view!==this.openSequence)return;
 		document.querySelector('#search-view').hidden=true;document.querySelector('#settings-view').hidden=true;document.querySelector('#fill-view').hidden=false;
 		const container=document.querySelector('#fill-fields');container.replaceChildren();
 		for(const name of result.fields){const field=result.template.variables[name];const row=document.querySelector('#fill-field').content.firstElementChild.cloneNode(true);const input=row.querySelector(field.multiline?'textarea':'input');row.querySelector('input').hidden=field.multiline;row.querySelector('textarea').hidden=!field.multiline;input.id='fill-'+name;input.dataset.answer=name;input.value=field.default;input.required=field.required;row.querySelector('label').htmlFor=input.id;row.querySelector('label').textContent=field.label+(field.required?' *':'');container.append(row);}
@@ -109,11 +112,11 @@ class Panel {
 		const keys=this.keyNames(result);
 		const counts=[result.enter_actions&&result.enter_actions+' Enter',result.tab_actions&&result.tab_actions+' Tab'].filter(Boolean).join(' and ');
 		document.querySelector('#fill-actions').textContent=result.cursor?(mode==='copy'?'Copy omits cursor positioning.':'Cursor returns to the marked position after insertion.'):keys?(mode==='copy'?'Copy omits '+keys+' key actions.':'Includes '+counts+' keypress'+((result.enter_actions||0)+(result.tab_actions||0)>1?'es.':'.')):'';
-		await this.previewFill();container.querySelector('[data-answer]')?.focus();
+		await this.previewFill();if(view===this.openSequence)container.querySelector('[data-answer]')?.focus();
 	}
 	keyNames(result){return [result.enter_actions&&'Enter',result.tab_actions&&'Tab'].filter(Boolean).join(' and ');}
 	async previewFill(){const hit=this.filling;if(!hit)return;const sequence=++this.fillSequence;try{const result=await this.invoke('prepare_template',{hit,values:this.answers()});if(this.filling!==hit||sequence!==this.fillSequence)return;document.querySelector('#fill-preview').textContent=result.cursor?result.text.slice(0,result.cursor.utf16)+'▏ [Cursor position]'+result.text.slice(result.cursor.utf16):result.steps.map(step=>step.kind==='enter'?'⏎ [Enter key]':step.kind==='tab'?'⇥ [Tab key]':step.text).join('');}catch(error){await this.reportStatus(error);}}
-	async commit(){const hit=this.filling;if(!hit)return;const values=this.answers();const copied=this.fillMode==='copy';const result=await this.invoke(copied?'copy_snippet':'insert',{hit,values});this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-view').hidden=true;await this.invoke('set_prompt_view',{enabled:false});if(copied){document.querySelector('#search-view').hidden=false;const omissions=result??this.fillResult;const keys=this.keyNames(omissions);await this.notify(omissions.cursor?'Copied text. Cursor positioning was omitted.':keys?'Copied text. '+keys+' key actions were omitted.':'Copied');}}
+	async commit(){const view=this.openSequence;const hit=this.filling;if(!hit)return;const values=this.answers();const copied=this.fillMode==='copy';const result=await this.invoke(copied?'copy_snippet':'insert',{hit,values});if(view!==this.openSequence)return;this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-view').hidden=true;await this.invoke('set_prompt_view',{enabled:false});if(copied&&view===this.openSequence){document.querySelector('#search-view').hidden=false;const omissions=result??this.fillResult;const keys=this.keyNames(omissions);await this.notify(omissions.cursor?'Copied text. Cursor positioning was omitted.':keys?'Copied text. '+keys+' key actions were omitted.':'Copied');}}
 
 }
 new Panel();

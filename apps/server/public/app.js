@@ -67,6 +67,7 @@ class TypeRelay {
 			if (event.target.id === 'yaml-file' && event.target.files[0]) document.querySelector('#yaml').value = await event.target.files[0].text();
 			if (event.target.hasAttribute('data-white-label-file') && event.target.files[0]) await this.whiteLabelUpload(event.target).catch(error => this.toast(error.message, 'error'));
 		});
+		document.querySelector('#form-modal')?.addEventListener('hide.bs.modal', event => { if (this.submitting) event.preventDefault(); });
 		document.querySelector('#form-modal')?.addEventListener('hidden.bs.modal', () => {
 			const modal = document.querySelector('#form-modal');
 			if (modal.dataset.preserveEditor === 'true') { delete modal.dataset.preserveEditor; return; }
@@ -389,7 +390,6 @@ class TypeRelay {
 			if (version !== this.codeVersion || !document.querySelector('#snippet-type')) return;
 			if (!this.richView) {
 				this.richView = new RichEditor(document.querySelector('#replace'), document.querySelector('#rich-editor'), document.querySelector('#rich-toolbar'), { readonly: !!this.codeReadonly, upload: file => this.assetFile(file), remote: url => this.request('assets/remote', 'POST', { url }), refresh: id => this.request('assets/' + id + '/refresh', 'POST', {}), onError: error => this.toast(error.message, 'error') });
-				document.querySelector('[data-rich-image-file]').addEventListener('change', async event => { const file = event.target.files[0]; if (!file) return; try { const asset = await this.assetFile(file); this.richView.editor.chain().focus().setImage({ src: 'typerelay-asset:' + asset.id, alt: file.name }).run(); } catch (error) { this.toast(error.message, 'error'); } finally { event.target.value = ''; } });
 			}
 			return;
 		}
@@ -428,10 +428,11 @@ class TypeRelay {
 		}
 	}
 	async form(kind, params, submit) {
+		if (this.submitting) return false;
 		const version = this.formVersion = (this.formVersion || 0) + 1;
 		const template = document.createElement('template');
 		template.innerHTML = await this.request('forms/' + kind + '?' + new URLSearchParams(params), 'GET', null, true);
-		if (version !== this.formVersion) return false;
+		if (version !== this.formVersion || this.submitting) return false;
 		const [title, feature, section] = {
 			library: ['Library', 'libraries', 'library_form'],
 			snippet: ['Snippet', 'snippets', 'snippet_editor'],
@@ -441,7 +442,7 @@ class TypeRelay {
 			snippetslab: ['Import SnippetsLab', 'import', 'snippet_import'],
 			import: ['Import snippets', 'import', 'snippet_import'],
 		}[kind];
-		this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null; this.codeReadonly = false;
+		this.submit = null; this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null; this.codeReadonly = false;
 		const modal = document.querySelector('#form-modal');
 		Object.assign(modal.dataset, { managaniFeature: feature, managaniSection: section, managaniLabel: title });
 		document.querySelector('#form-title').textContent = title;
@@ -449,13 +450,13 @@ class TypeRelay {
 		document.querySelector('#record-form button[type="submit"]').disabled = ['snippetslab', 'import'].includes(kind) || (kind === 'move' && !document.querySelector('#destination-library option'));
 		document.querySelector('#record-form button[type="submit"]').textContent = kind === 'move' ? 'Move' : ['import', 'snippetslab'].includes(kind) ? 'Import' : 'Save';
 		await this.codeEditor();
-		if (version !== this.formVersion) return false;
+		if (version !== this.formVersion || this.submitting) return false;
 		document.querySelector('#record-form button[type=submit]').hidden = false;
 		document.querySelector('#record-form [data-bs-dismiss=modal]').textContent = 'Cancel';
 		const settings = document.querySelector('#settings');
 		this.returnSettings = settings.classList.contains('show');
 		if (this.returnSettings) await new Promise(resolve => { settings.addEventListener('hidden.bs.modal', resolve, { once: true }); bootstrap.Modal.getInstance(settings).hide(); });
-		if (version !== this.formVersion) return false;
+		if (version !== this.formVersion || this.submitting) return false;
 		this.submit = submit;
 		this.formOperation = crypto.randomUUID();
 		bootstrap.Modal.getOrCreateInstance(modal).show();
@@ -487,13 +488,19 @@ class TypeRelay {
 		if (abbreviation) Abbreviation.field(abbreviation);
 		if (form.id === 'profile-form' && this.profileSaving) return;
 		if (form.id === 'profile-form') this.profileSaving = true;
-		const data = new FormData(form);
+		const record = form.id === 'record-form';
+		if (record && (this.submitting || !this.submit)) return;
+		const modal = record && document.querySelector('#form-modal');
+		const version = record && (this.formVersion = (this.formVersion || 0) + 1);
+		if (record) { this.submitting = true; modal.inert = true; }
 		const button = event.submitter;
 		let restoreSubmitFocus = button === document.activeElement;
 		const trackSubmitFocus = event => { if (event.target !== button && event.target !== document.body) restoreSubmitFocus = false; };
 		if (restoreSubmitFocus) document.addEventListener('focusin', trackSubmitFocus);
 		if (button) button.disabled = true;
 		try {
+			if (record && this.richView?.pending) await Promise.all(this.richView.pending);
+			const data = new FormData(form);
 			if (billingForm) {
 				const checkout = form.hasAttribute('data-billing-checkout');
 				const result = await this.request(checkout ? 'billing/checkout' : 'billing/change', 'POST', { plan: form.dataset.plan, seats: Number(data.get('seats')) });
@@ -535,9 +542,12 @@ class TypeRelay {
 				if (!id) { form.reset(); form.classList.add('d-none'); }
 				this.toast('Group saved');
 			}
-			if (form.id === 'record-form') { this.submitting = true; if (await this.submit(data) !== false) { bootstrap.Modal.getInstance(document.querySelector('#form-modal')).hide(); this.toast('Saved'); } }
+			if (record && await this.submit(data) !== false && version === this.formVersion) {
+				this.submitting = false; modal.inert = false;
+				bootstrap.Modal.getInstance(modal).hide(); this.toast('Saved');
+			}
 		} catch (error) { const warning = form.querySelector('#import-error'); if (warning) { warning.textContent = error.message; warning.hidden = false; warning.scrollIntoView?.({ block: 'nearest' }); } this.toast(error.message, 'error'); }
-		finally { this.submitting = false; if (form.id === 'profile-form') this.profileSaving = false; if (button) button.disabled = false; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
+		finally { if (record) { this.submitting = false; modal.inert = false; } if (form.id === 'profile-form') this.profileSaving = false; if (button) button.disabled = false; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
 	}
 	async confirm(title) { return (await Swal.fire({ title, icon: 'warning', showCancelButton: true, allowOutsideClick: false, allowEscapeKey: false, confirmButtonText: 'Confirm' })).isConfirmed; }
 	async snippet(id, value, snapshot = null) {

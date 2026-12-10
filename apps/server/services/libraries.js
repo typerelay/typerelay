@@ -19,20 +19,28 @@ export class Libraries {
 		return Support.transactionRead(PersonalAbbreviation.find({ account: ctx.account, user: ctx.user, snippet: { $in: snippets.map(snippet => snippet.id) } }).select('snippet trigger revision conflicts -_id').session(session).lean(), session);
 	}
 	static async personalize(ctx, libraries, session = null) {
-		const personal = new Map((await Libraries.personalState(ctx, session)).map(row => [row.snippet, row]));
-		const counts = new Map();
-		const visible = (await Support.transactionRead(Library.find({ account: ctx.account, state: 'active' }).session(session).lean(), session)).filter(library => Support.access(ctx, library).read);
-		const shared = new Set(visible.filter(library => library.shared).map(library => String(library._id)));
-		for (const snippet of await Support.transactionRead(Snippet.find({ library: { $in: visible.map(library => library._id) }, state: 'active' }).select('id library trigger').session(session).lean(), session)) {
-			const effective = (shared.has(String(snippet.library)) ? personal.get(snippet.id)?.trigger : null) ?? snippet.trigger;
-			if (effective) counts.set(effective, (counts.get(effective) || 0) + 1);
-		}
+		const selected = libraries.flatMap(library => library.snippets);
+		if (!selected.length) return libraries;
+		const overrides = await Support.transactionRead(PersonalAbbreviation.find({ account: ctx.account, user: ctx.user }).select('snippet trigger revision conflicts -_id').session(session).lean(), session);
+		const personal = new Map(overrides.map(row => [row.snippet, row]));
 		for (const library of libraries) for (const snippet of library.snippets) {
 			const override = library.shared ? personal.get(snippet.id) : null;
 			snippet.personal = override || { snippet: snippet.id, trigger: null, revision: 0, conflicts: [] };
 			snippet.effective_trigger = override?.trigger ?? snippet.trigger;
+			snippet.abbreviation_collision = false;
 		}
-		for (const library of libraries) for (const snippet of library.snippets) snippet.abbreviation_collision = (counts.get(snippet.effective_trigger) || 0) > 1;
+		const triggers = new Set(selected.map(snippet => snippet.effective_trigger).filter(Boolean));
+		if (!triggers.size) return libraries;
+		const visible = (await Support.transactionRead(Library.find({ account: ctx.account, state: 'active' }).session(session).lean(), session)).filter(library => Support.access(ctx, library).read);
+		const shared = new Set(visible.filter(library => library.shared).map(library => String(library._id)));
+		const ids = overrides.filter(row => triggers.has(row.trigger)).map(row => row.snippet);
+		const filter = { library: { $in: visible.map(library => library._id) }, state: 'active', $or: [{ trigger: { $in: [...triggers] } }, { id: { $in: ids } }] };
+		const counts = new Map();
+		for (const row of await Support.transactionRead(Snippet.find(filter).select('id library trigger').session(session).lean(), session)) {
+			const effective = (shared.has(String(row.library)) ? personal.get(row.id)?.trigger : null) ?? row.trigger;
+			counts.set(effective, (counts.get(effective) || 0) + 1);
+		}
+		for (const snippet of selected) snippet.abbreviation_collision = triggers.has(snippet.effective_trigger) && counts.get(snippet.effective_trigger) > 1;
 		return libraries;
 	}
 	static async personal(ctx, id, body, session) {
@@ -603,7 +611,7 @@ export class Libraries {
 		const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: { $ne: 'purged' } }).session(session || null).lean(), session);
 		const editable = libraries.filter(library => library.state === 'active' && Support.access(ctx, library).edit);
 		const entries = new Map();
-		for (const entry of await Support.transactionRead(Snippet.find({ account: ctx.account, library: { $in: editable.map(library => library._id) }, state: 'trashed', expires_at: { $gt: now } }).session(session || null).lean(), session)) { const key = String(entry.library); if (!entries.has(key)) entries.set(key, []); entries.get(key).push(entry); }
+		for (const entry of await Support.transactionRead(Snippet.find({ account: ctx.account, library: { $in: editable.map(library => library._id) }, state: 'trashed', expires_at: { $gt: now } }).select('library id title trigger revision expires_at -_id').session(session || null).lean(), session)) { const key = String(entry.library); if (!entries.has(key)) entries.set(key, []); entries.get(key).push(entry); }
 		for (const library of libraries) {
 			const access = Support.access(ctx, library);
 			if (!access.read) continue;

@@ -7,7 +7,7 @@ import { Security } from '../services/security.js';
 import { Support, Yaml } from '../services/support.js';
 import { Libraries } from '../services/libraries.js';
 import { Team } from '../services/team.js';
-import { Integration, IntegrationToken, ApiAudit, Member, Account, Library, Device, Conflict, Operation, OAuthClient } from '../model/index.js';
+import { Integration, IntegrationToken, ApiAudit, Member, Account, Library, Snippet, Device, Conflict, Operation, OAuthClient } from '../model/index.js';
 import { operations } from './catalog.js';
 import { Billing } from '../services/billing.js';
 import { ApiRateLimit } from '../rate_limit.js';
@@ -157,8 +157,26 @@ export class PublicApi {
 			}
 			case 'create_library': return { library: await Libraries.create(ctx, body, session) };
 			case 'update_library': return Libraries.settings(ctx, id, body, session);
-			case 'list_snippets': return PublicApi.page((await Libraries.get(ctx, id)).snippets, query);
-			case 'get_snippet': { const snippet = (await Libraries.get(ctx, id)).snippets.find(item => item.id === params.snippet); Support.assert(snippet, 'Snippet not found', 404); return snippet; }
+			case 'list_snippets':
+			case 'get_snippet': {
+				const library = await Libraries.raw(ctx, id);
+				Support.assert(library.state === 'active', 'Library not found', 404);
+				const single = operation === 'get_snippet';
+				const limit = single ? 1 : PublicApi.pageLimit(query);
+				const filter = { library: library._id, state: 'active' };
+				if (single) filter.id = params.snippet;
+				else if (query.cursor) filter.id = { $gt: String(query.cursor) };
+				const rows = await Snippet.find(filter).sort({ id: 1 }).limit(single ? 1 : limit + 1).lean();
+				const hasMore = rows.length > limit;
+				if (hasMore) rows.pop();
+				if (single) Support.assert(rows.length, 'Snippet not found', 404);
+				if (rows.length) {
+					const html = await Libraries.richHtml(rows);
+					library.snippets = rows.map((row, index) => Libraries.entry(row, html[index]));
+					await Libraries.personalize(ctx, [library]);
+				}
+				return single ? library.snippets[0] : { items: library.snippets || [], next_cursor: hasMore ? rows.at(-1).id : null };
+			}
 			case 'create_snippet':
 			case 'update_snippet': {
 				Support.assert(Number.isInteger(body.base_revision), 'Library base_revision required');

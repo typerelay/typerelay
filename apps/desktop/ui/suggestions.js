@@ -76,17 +76,27 @@ export class Suggestions {
 	}
 	empty(){document.querySelector('#suggestions-empty').hidden=this.rows.size>0;}
 	async edit(id){
-		if(this.draft&&this.draft.id!==id){const answer=await Swal.fire({title:'Replace this draft?',text:'Your unsaved edits will be discarded.',showCancelButton:true,confirmButtonText:'Replace',reverseButtons:true});if(!answer.isConfirmed)return;}
+		if(this.saving)return;
+		if(this.draft&&this.draft.id!==id){const answer=await Swal.fire({title:'Replace this draft?',text:'Your unsaved edits will be discarded.',showCancelButton:true,confirmButtonText:'Replace',reverseButtons:true});if(!answer.isConfirmed||this.saving)return;}
 		const row=this.rows.get(id);if(!row)return;const sequence=++this.editSequence;const epoch=this.epoch;const libraries=await this.invoke('libraries');if(sequence!==this.editSequence||epoch!==this.epoch||!this.rows.has(id))return;if(!libraries.length)throw Error('Create a writable library in Typerelay first. Your suggestion is kept.');
 		this.draft={...row};document.querySelector('#suggestion-title').value='';document.querySelector('#suggestion-abbreviation').value='';document.querySelector('#suggestion-text').value=row.text;
 		const select=document.querySelector('#suggestion-library');for(const option of [...select.options].slice(1))option.remove();for(const library of libraries){const option=document.querySelector('#suggestion-library-option').content.firstElementChild.cloneNode(true);option.value=library.id;option.textContent=library.name+' · '+(library.shared?'Shared':library.synced?'Synced':'Local only');select.append(option);}select.value='';
 		this.reviewScroll=document.querySelector('#suggestions-view').scrollTop;document.querySelector('#suggestion-review').hidden=true;document.querySelector('#suggestion-editor').hidden=false;document.querySelector('#suggestions-view').scrollTop=0;document.querySelector('#suggestion-abbreviation').focus({preventScroll:true});
 	}
-	cancel(){this.editSequence++;const id=this.draft?.id;this.draft=null;document.querySelector('#suggestion-editor').hidden=true;document.querySelector('#suggestion-review').hidden=false;document.querySelector('#suggestion-text').value='';const node=[...this.list.children].find(node=>node.dataset.id===id);(node?.querySelector('.suggestion-create')||document.querySelector('#suggestion-heading')).focus({preventScroll:true});document.querySelector('#suggestions-view').scrollTop=this.reviewScroll;}
+	cancel(reset=false){if(this.saving&&!reset)return;this.editSequence++;const id=this.draft?.id;this.draft=null;document.querySelector('#suggestion-editor').hidden=true;document.querySelector('#suggestion-review').hidden=false;document.querySelector('#suggestion-text').value='';const node=[...this.list.children].find(node=>node.dataset.id===id);(node?.querySelector('.suggestion-create')||document.querySelector('#suggestion-heading')).focus({preventScroll:true});document.querySelector('#suggestions-view').scrollTop=this.reviewScroll;}
 	async save(){
-		if(!this.draft)return;const draft={replace:document.querySelector('#suggestion-text').value,title:document.querySelector('#suggestion-title').value,trigger:document.querySelector('#suggestion-abbreviation').value,type:'plain_text',language:'plain_text',variables:{}};
-		const result=await this.invoke('save',{id:this.draft.id,revision:this.rows.get(this.draft.id)?.revision??this.draft.revision,library:document.querySelector('#suggestion-library').value,draft});this.change(result);this.cancel();await Swal.fire({toast:true,position:'bottom-end',icon:'success',title:'Snippet saved',showConfirmButton:false,timer:2000});
+		if(!this.draft||this.saving)return;
+		const current=this.draft;
+		const editor=document.querySelector('#suggestion-editor');
+		const draft={replace:document.querySelector('#suggestion-text').value,title:document.querySelector('#suggestion-title').value,trigger:document.querySelector('#suggestion-abbreviation').value,type:'plain_text',language:'plain_text',variables:{}};
+		this.editSequence++;this.saving=true;editor.inert=true;
+		try {
+			const result=await this.invoke('save',{id:current.id,revision:this.rows.get(current.id)?.revision??current.revision,library:document.querySelector('#suggestion-library').value,draft});
+			this.change(result);
+		} finally {this.saving=false;editor.inert=false;}
+		if(this.draft===current)this.cancel();
+		await Swal.fire({toast:true,position:'bottom-end',icon:'success',title:'Snippet saved',showConfirmButton:false,timer:2000});
 	}
-	forgotten(epoch){if(epoch<this.epoch)return;this.epoch=epoch;this.sequence++;for(const node of [...this.list.children])node.remove();this.rows.clear();this.revisions.clear();this.updated.clear();this.cancel();this.empty();}
+	forgotten(epoch){if(epoch<this.epoch)return;this.epoch=epoch;this.sequence++;for(const node of [...this.list.children])node.remove();this.rows.clear();this.revisions.clear();this.updated.clear();this.cancel(true);this.empty();}
 	async forget(){const answer=await Swal.fire({title:'Forget learned text?',text:'Delete observed candidates, counts, and ignored phrases on this device. Saved snippets are kept. Observation continues if enabled.',showCancelButton:true,confirmButtonText:'Forget',reverseButtons:true});if(!answer.isConfirmed)return;const result=await this.invoke('forget');this.forgotten(result.epoch);}
 }
