@@ -302,6 +302,7 @@ fn mobile_sync_retries_a_lost_server_response_without_persisting_credentials() {
         while requests < 5 {
             assert!(Instant::now() < deadline, "Mock sync server timed out");
             let (mut stream, _) = match listener.accept() { Ok(value) => value, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => { std::thread::sleep(Duration::from_millis(5)); continue; }, Err(error) => panic!("{error}") };
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut bytes = Vec::new(); let mut byte = [0];
             // Skip connections that close early or come from other local programs probing ports.
