@@ -199,18 +199,19 @@ export class MobileApp {
  static save = async () => {
   const editor = MobileApp.$('editor-content'); editor.inert = true; MobileApp.editorSaving = true;
   try {
-  await MobileApp.persistDraft(); const selectedKind = MobileApp.input('snippet-type').value; const template = selectedKind !== 'code' ? await MobileApp.template.content() : null;
-  const replace = MobileApp.richView?.content() ?? MobileApp.input('replace').value; const variables = template?.variables || {};
-  const dynamic = selectedKind !== 'code' && (selectedKind === 'rich_text' || Object.keys(variables).length > 0 || /(^|[^\\])\{\{/.test(replace));
-  const storedKind = selectedKind === 'plain_text' && dynamic ? 'template' : selectedKind;
-  const entry = { trigger: MobileApp.input('trigger').value, title: MobileApp.input('title').value, type: storedKind, language: MobileApp.input('language').value, replace, variables };
-  if (selectedKind === 'rich_text') {
-   const preview = await Native.call('render', { content: { type: selectedKind, version: 2, markdown: entry.replace, variables: entry.variables }, preview: true });
-   const images = new DOMParser().parseFromString(preview.html, 'text/html').querySelectorAll('img[src]');
-   for (const url of new Set([...images].map(image => image.getAttribute('src')!).filter(url => /^(https?:|data:image\/(png|jpeg|webp|gif);base64,)/i.test(url)))) { const asset = /^https?:/i.test(url) ? await MobileApp.remoteImage('assets/remote', { url }) : await Native.call('asset_import', { base64: url.slice(url.indexOf(',') + 1) }); entry.replace = entry.replace.replaceAll(url, `typerelay-asset:${asset.id}`).replaceAll(url.replaceAll('&', '&amp;'), `typerelay-asset:${asset.id}`); }
-   if (MobileApp.richView && entry.replace !== MobileApp.richView.content()) { MobileApp.richView.editor.commands.setContent(entry.replace, { contentType: 'markdown' }); await MobileApp.persistDraft(); }
-  }
-  await Native.call('save', { ...MobileApp.editing, entry }); MobileApp.editing = null; MobileApp.editorDirty = false; await Native.call('draft', { draft: null });
+   if (MobileApp.richView) await Promise.all(MobileApp.richView.pending);
+   await MobileApp.persistDraft(); const selectedKind = MobileApp.input('snippet-type').value; const template = selectedKind !== 'code' ? await MobileApp.template.content() : null;
+   const replace = MobileApp.richView?.content() ?? MobileApp.input('replace').value; const variables = template?.variables || {};
+   const dynamic = selectedKind !== 'code' && (selectedKind === 'rich_text' || Object.keys(variables).length > 0 || /(^|[^\\])\{\{/.test(replace));
+   const storedKind = selectedKind === 'plain_text' && dynamic ? 'template' : selectedKind;
+   const entry = { trigger: MobileApp.input('trigger').value, title: MobileApp.input('title').value, type: storedKind, language: MobileApp.input('language').value, replace, variables };
+   if (selectedKind === 'rich_text') {
+    const preview = await Native.call('render', { content: { type: selectedKind, version: 2, markdown: entry.replace, variables: entry.variables }, preview: true });
+    const images = new DOMParser().parseFromString(preview.html, 'text/html').querySelectorAll('img[src]');
+    for (const url of new Set([...images].map(image => image.getAttribute('src')!).filter(url => /^(https?:|data:image\/(png|jpeg|webp|gif);base64,)/i.test(url)))) { const asset = /^https?:/i.test(url) ? await MobileApp.remoteImage('assets/remote', { url }) : await Native.call('asset_import', { base64: url.slice(url.indexOf(',') + 1) }); entry.replace = entry.replace.replaceAll(url, `typerelay-asset:${asset.id}`).replaceAll(url.replaceAll('&', '&amp;'), `typerelay-asset:${asset.id}`); }
+    if (MobileApp.richView && entry.replace !== MobileApp.richView.content()) { MobileApp.richView.editor.commands.setContent(entry.replace, { contentType: 'markdown' }); await MobileApp.persistDraft(); }
+   }
+   await Native.call('save', { ...MobileApp.editing, entry }); MobileApp.editing = null; MobileApp.editorDirty = false; await Native.call('draft', { draft: null });
   } finally { editor.inert = false; MobileApp.editorSaving = false; }
   Modal.getInstance(MobileApp.$('form-modal'))?.hide(); await MobileApp.load(); MobileApp.switchScreen('snippets'); MobileApp.toast('Snippet saved'); void MobileApp.sync().catch(MobileApp.error);
  };

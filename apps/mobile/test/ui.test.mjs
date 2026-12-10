@@ -111,7 +111,13 @@ test('a resumed stale draft saves as new without overwriting the original or dup
   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static editorDirty = true; static template = { variables: { name: { required: true } }, content: async () => ({ variables: { name: { required: true } } }) }; static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } static async load() {} static switchScreen() {} static toast() {} static async sync() {} ' + methods + '}'));
   const app = dom.window.MobileApp; app.editing = { library: 'library', id: 'original', record_revision: 1, revision: 1, operation_id: 'old-operation' };
   const saveButton = dom.window.document.querySelector('#save'); saveButton.disabled = true; await app.saveAsNew(); assert.equal(app.editing.id, 'original'); assert.equal(saves.length, 0); saveButton.disabled = false;
-  await assert.rejects(app.save(), /This snippet changed/); assert.equal(dom.window.document.getElementById('editor-content').inert, false); assert.equal(app.editorSaving, false); assert.equal(saves[0].id, 'original'); assert.equal(saves[0].record_revision, 1);
+  let finishEdit;
+  app.richView = { pending: [new Promise(resolve => { finishEdit = resolve; })], content: () => app.input('replace').value };
+  const attempt = app.save();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saves.length, 0);
+  assert.equal(dom.window.document.getElementById('editor-content').inert, true);
+  finishEdit(); await assert.rejects(attempt, /This snippet changed/); assert.equal(dom.window.document.getElementById('editor-content').inert, false); assert.equal(app.editorSaving, false); assert.equal(saves[0].id, 'original'); assert.equal(saves[0].record_revision, 1);
   const copy = app.saveAsNew(); await app.saveAsNew(); await assert.rejects(copy, /Connection unavailable/);
   assert.equal(dom.window.document.querySelector('#save').disabled, false); assert.equal(saves.length, 2); const pending = saves[1]; assert.equal(pending.id, undefined); assert.equal(pending.record_revision, undefined); assert.notEqual(pending.operation_id, 'old-operation');
   assert.equal(pending.entry.trigger, ''); assert.equal(pending.entry.replace, 'Hello {{name}}'); assert.equal(pending.entry.variables.name.required, true);

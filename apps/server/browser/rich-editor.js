@@ -51,10 +51,17 @@ export class RichEditor {
 			onSelectionUpdate: () => this.refresh(),
 		});
 		field.hidden = true; host.hidden = false; toolbar.hidden = false;
-		toolbar.addEventListener('mousedown', event => { if (event.target.closest('button')) event.preventDefault(); });
-		toolbar.addEventListener('click', event => this.command(event).catch(error => options.onError?.(error)));
-		host.addEventListener('paste', event => { const files = this.clipboardFiles(event.clipboardData); if (files.length) { event.preventDefault(); event.stopImmediatePropagation(); this.files(files).catch(error => options.onError?.(error)); } }, true);
-		host.addEventListener('drop', event => { if ([...(event.dataTransfer?.files || [])].some(file => file.type.startsWith('image/'))) { event.preventDefault(); this.files(event.dataTransfer.files).catch(error => options.onError?.(error)); } });
+		this.listeners = new window.AbortController();
+		const { signal } = this.listeners;
+		this.pending = new Set();
+		const track = action => {
+			this.pending.add(action);
+			action.catch(error => options.onError?.(error)).finally(() => this.pending.delete(action));
+		};
+		toolbar.addEventListener('mousedown', event => { if (event.target.closest('button')) event.preventDefault(); }, { signal });
+		toolbar.addEventListener('click', event => track(this.command(event)), { signal });
+		host.addEventListener('paste', event => { const files = this.clipboardFiles(event.clipboardData); if (files.length) { event.preventDefault(); event.stopImmediatePropagation(); track(this.files(files)); } }, { capture: true, signal });
+		host.addEventListener('drop', event => { if ([...(event.dataTransfer?.files || [])].some(file => file.type.startsWith('image/'))) { event.preventDefault(); track(this.files(event.dataTransfer.files)); } }, { signal });
 		this.refresh();
 	}
 	clipboardFiles(data) { const files = [...(data?.files || [])]; if (!files.some(file => file.type.startsWith('image/'))) for (const item of data?.items || []) { const file = item.kind === 'file' && item.type.startsWith('image/') ? item.getAsFile() : null; if (file) files.push(file); } return files.filter(file => file.type.startsWith('image/')); }
@@ -127,5 +134,5 @@ export class RichEditor {
 	content() { if (!this.source) this.field.value = this.serializeMarkdown(); return this.field.value; }
 	setReadonly(readonly) { this.options.readonly = readonly; this.editor.setEditable(!readonly); }
 	refresh() { for (const button of this.toolbar.querySelectorAll('[data-rich-command]')) { const command = button.dataset.richCommand; const active = ['bold', 'italic', 'underline', 'strike', 'code', 'bulletList', 'orderedList', 'taskList', 'blockquote', 'codeBlock'].includes(command) && this.editor.isActive(command); button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); } const tableTools = this.toolbar.querySelector('[data-rich-table-tools]'); if (tableTools) tableTools.hidden = !this.editor.isActive('table'); const source = this.toolbar.querySelector('[data-rich-command="source"]'); if (source) { source.classList.toggle('active', this.source); source.textContent = this.source ? 'V' : 'M↓'; source.setAttribute('aria-label', this.source ? 'Use visual editor' : 'Edit Markdown'); source.title = this.source ? 'Use visual editor' : 'Edit Markdown'; } }
-	destroy() { this.editor.destroy(); this.field.hidden = false; this.fieldAnchor.before(this.field); this.fieldAnchor.remove(); this.host.replaceChildren(); this.toolbar.hidden = true; }
+	destroy() { this.listeners.abort(); this.editor.destroy(); this.field.hidden = false; this.fieldAnchor.before(this.field); this.fieldAnchor.remove(); this.host.replaceChildren(); this.toolbar.hidden = true; }
 }

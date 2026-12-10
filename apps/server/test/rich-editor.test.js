@@ -93,6 +93,17 @@ test('TipTap rich editor round-trips GFM, raw HTML, asset images and source mode
 		document.querySelector('#insert-variable').click();
 		assert.equal(field.value, 'Some{{key:tab}} text');
 		assert.equal(TemplateRuntime.preview({ steps: [{ kind: 'text', text: 'A' }, { kind: 'tab' }, { kind: 'text', text: 'B' }, { kind: 'enter' }] }), 'A⇥ [Tab key]B⏎ [Enter key]');
+		delete editor.files;
+		editor.editor.commands.setContent('Before paste', { contentType: 'markdown' });
+		let finishUpload;
+		editor.options.upload = () => new Promise(resolve => { finishUpload = resolve; });
+		const paste = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+		Object.defineProperty(paste, 'clipboardData', { value: { files: [pasted] } });
+		editor.host.dispatchEvent(paste);
+		assert.equal(editor.pending.size, 1);
+		finishUpload({ id: 'b'.repeat(64) });
+		await Promise.all(editor.pending);
+		assert.match(editor.content(), new RegExp('typerelay-asset:' + 'b'.repeat(64)));
 		editor.setReadonly(true); assert.equal(editor.editor.isEditable, false);
 	} finally { editor.destroy(); assert.equal(field.parentNode, originalParent); dom.window.close(); }
 });
