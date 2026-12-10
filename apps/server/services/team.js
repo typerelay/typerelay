@@ -8,9 +8,10 @@ import { Billing } from './billing.js';
 import { Security } from './security.js';
 
 export class Team {
+	static profileFields = 'name email avatar_style last_login';
 	static async list(ctx) {
 		const members = await Member.find({ account: ctx.account }).lean();
-		const users = await User.find({ _id: { $in: members.map(member => member.user) } }).lean();
+		const users = await User.find({ _id: { $in: members.map(member => member.user) } }).select(Team.profileFields).lean();
 		return { invitations: Support.admin(ctx) ? await Ticket.find({ account: ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email expires').lean() : [], members: members.map(member => ({ ...member, profile: users.find(user => Support.equal(user._id, member.user)) })), groups: await Group.find({ account: ctx.account }).lean() };
 	}
 	static async invite(ctx, email) {
@@ -19,6 +20,8 @@ export class Team {
 		email = Support.text(email, 254).toLowerCase();
 		Support.assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Invalid email');
 		const { token, invitation, pending } = await AccountAccess.write(ctx.account, async session => {
+			const user = await Support.transactionRead(User.findOne({ email }).select('_id').lean(), session);
+			Support.assert(!user || !await Support.transactionRead(Member.exists({ account: ctx.account, user: user._id }), session), 'User is already a member of this account', 409);
 			const filter = { account: ctx.account, kind: 'invite', email };
 			const now = new Date();
 			const active = await Support.transactionRead(Ticket.find({ ...filter, expires: { $gt: now } }).sort({ _id: -1 }).select('hash data expires').lean(), session);
@@ -57,7 +60,7 @@ export class Team {
 		const result = await AccountAccess.write(ctx.account, async session => {
 			await Ticket.deleteMany({ account: ctx.account, kind: 'invite', email }, { session });
 			await Billing.assertSeatCapacity(ctx, 1, session);
-			let user = await User.findOneAndUpdate({ email, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
+			let user = await User.findOneAndUpdate({ email, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).select(Team.profileFields).lean();
 			Support.assert(user || !await User.exists({ email }).session(session).read('primary'), 'Account deletion requested', 409);
 			Support.assert(!user || !await Member.exists({ account: ctx.account, user: user._id }).session(session).read('primary'), 'User is already a member of this account', 409);
 			let temporaryPassword;

@@ -164,11 +164,11 @@ export class Auth {
 	static async sendConfirmation(user) {
 		const token = Support.token();
 		await mongoose.connection.transaction(async session => {
-			const current = await User.findOneAndUpdate({ _id: user._id, email_confirm_by: { $gt: new Date() }, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
+			const current = await User.findOneAndUpdate({ _id: user._id, $or: [{ email_confirm_by: { $gt: new Date() } }, { email_confirmation_retained: true, email_confirm_by: { $ne: null } }], 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
 			Support.assert(current, 'Your email address is already confirmed', 409);
 			const recent = await Ticket.exists({ kind: 'email-confirm', 'data.user': String(current._id), _id: { $gt: mongoose.Types.ObjectId.createFromTime(Math.floor(Date.now() / 1000) - 60) } }).session(session).read('primary');
 			Support.assert(!recent, 'A confirmation email was just sent. Wait a minute before sending another.', 429);
-			await Ticket.create([{ hash: Support.hash(token), kind: 'email-confirm', email: current.email, data: { user: String(current._id) }, expires: current.email_confirm_by }], { session });
+			await Ticket.create([{ hash: Support.hash(token), kind: 'email-confirm', email: current.email, data: { user: String(current._id) }, expires: current.email_confirmation_retained ? new Date(Date.now() + Auth.confirmWindow) : current.email_confirm_by }], { session });
 			user = current;
 		});
 		await AdminSettings.send('email-confirmation', user.email, { url: Auth.origin + '/auth/confirm-email?token=' + token, name: user.name });
@@ -184,7 +184,7 @@ export class Auth {
 		return { user: ticket.data.user, ...(confirmed.account?.acquisition?.transaction_id ? { signup_account: String(confirmed.account._id) } : {}) };
 	}
 	static async markConfirmed(userId, email, session, reset = false) {
-		const user = await User.findOneAndUpdate({ _id: userId, email, email_confirm_by: { $ne: null }, 'deletion.requested_at': null }, reset ? { $unset: { email_confirm_by: 1, password: 1, totp_secret: 1, totp_step: 1 }, $set: { totp_enabled: false }, $inc: { auth_version: 1 } } : { $unset: { email_confirm_by: 1 } }, { session, returnDocument: 'after' }).lean();
+		const user = await User.findOneAndUpdate({ _id: userId, email, email_confirm_by: { $ne: null }, 'deletion.requested_at': null }, reset ? { $unset: { email_confirm_by: 1, email_confirmation_retained: 1, password: 1, totp_secret: 1, totp_step: 1 }, $set: { totp_enabled: false }, $inc: { auth_version: 1 } } : { $unset: { email_confirm_by: 1, email_confirmation_retained: 1 } }, { session, returnDocument: 'after' }).lean();
 		if (!user) return {};
 		if (reset) { await Device.updateMany({ user: user._id }, { $set: { revoked: true } }, { session }); await Integration.updateMany({ user: user._id }, { $set: { revoked: true } }, { session }); await Passkey.deleteMany({ user: user._id }, { session }); }
 		await Ticket.deleteMany({ kind: 'email-confirm', 'data.user': String(user._id) }, { session });

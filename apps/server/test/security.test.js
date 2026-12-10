@@ -236,6 +236,13 @@ test('team admins directly add new or existing users without replacing existing 
 	const existing = await User.create({ email: randomUUID() + '@example.test', name: 'Existing User', password: existingPassword.hash });
 	const linked = await Team.add(ctx, { name: '', email: existing.email, password: 'replacement-password', send_welcome_email: false });
 	assert.equal(linked.temporary_password, undefined); assert.equal(linked.member.profile.name, 'Existing User');
+	const publicFields = ['_id', 'name', 'email', 'avatar_style', 'last_login'].sort();
+	assert.deepEqual(Object.keys(linked.member.profile).sort(), publicFields);
+	await User.updateOne({ _id: existing._id }, { $set: { 'deletion.review_accounts': [new Account()._id], totp_enabled: true } });
+	const listed = (await Team.list(ctx)).members.find(member => String(member.user) === String(existing._id));
+	assert.deepEqual(Object.keys(listed.profile).sort(), publicFields);
+	await assert.rejects(Team.invite(ctx, existing.email), { status: 409, message: 'User is already a member of this account' });
+	assert.equal(await Ticket.exists({ account: account._id, email: existing.email, kind: 'invite' }), null);
 	assert.ok(await bcrypt.compare(existingPassword.password, (await User.findById(existing._id).select('+password').lean()).password));
 });
 test('unconfirmed signups get access, confirm once through the form, and existing addresses get no session', async () => {
@@ -322,7 +329,16 @@ test('unconfirmed signups are purged silently after the deadline; confirmed and 
 	assert.ok(summary.deleted >= 1 && summary.kept >= 1);
 	const marked = await User.findById(expired._id).lean(); assert.ok(marked.deletion.requested_at); assert.equal(marked.deletion.silent, true);
 	const owned = await Member.findOne({ user: expired._id, role: 'owner' }).lean(); assert.ok((await Account.findById(owned.account).lean()).deletion.requested_at);
-	assert.equal((await User.findById(joined._id).lean()).email_confirm_by, undefined, 'a user in another team keeps the account');
+	const retained = await User.findById(joined._id).lean();
+	assert.equal(retained.email_confirmation_retained, true);
+	await assert.rejects(Security.assertConfirmed(joined._id, 'inviting a member'), { status: 403 });
+	assert.equal((await AdminAccounts.expireUnconfirmed()).kept, 0);
+	await Ticket.deleteMany({ kind: 'email-confirm', email: joined.email });
+	await Auth.sendConfirmation(retained);
+	const link = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === joined.email));
+	await Auth.confirmSignup(link.searchParams.get('token'));
+	await Security.assertConfirmed(joined._id, 'inviting a member');
+	assert.equal((await User.findById(joined._id).lean()).email_confirmation_retained, undefined);
 	for (const user of [confirmed, fresh]) assert.equal((await User.findById(user._id).lean()).deletion?.requested_at, undefined);
 	for (let index = 0; index < 5 && await User.exists({ _id: expired._id }); index++) await AdminAccounts.recover();
 	assert.equal(await User.exists({ _id: expired._id }), null);

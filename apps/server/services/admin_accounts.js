@@ -8,6 +8,7 @@ import { Security } from './security.js';
 import { Billing } from './billing.js';
 import { WhiteLabel } from './white_label.js';
 import { Libraries } from './libraries.js';
+import { SignupNotifications } from './signup_notifications.js';
 import { StarterContent } from './starter_content.js';
 
 export class AdminAccounts {
@@ -165,16 +166,16 @@ export class AdminAccounts {
 		const summary = { checked: 0, deleted: 0, kept: 0 };
 		// Bounded batches keep one run short while still keeping up with bursts of signups.
 		for (let batch = 0; batch < 20; batch++) {
-			const users = await Models.User.find({ email_confirm_by: { $lte: now }, 'deletion.requested_at': null }).select('_id').limit(25).lean();
+			const users = await Models.User.find({ email_confirm_by: { $lte: now }, email_confirmation_retained: { $ne: true }, 'deletion.requested_at': null }).select('_id').limit(25).lean();
 			if (!users.length) break;
 			for (const { _id } of users) {
 				summary.checked++;
 				try { await Models.mongoose.connection.transaction(async session => {
-					const user = await Models.User.findOneAndUpdate({ _id, email_confirm_by: { $lte: now }, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
+					const user = await Models.User.findOneAndUpdate({ _id, email_confirm_by: { $lte: now }, email_confirmation_retained: { $ne: true }, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
 					if (!user) return;
 					const memberships = await Models.Member.find({ user: _id }).session(session).read('primary').lean();
 					const solo = memberships.length === 1 && memberships[0].role === 'owner' && await Models.Member.countDocuments({ account: memberships[0].account }).session(session).read('primary') === 1;
-					if (!solo) { await Models.User.updateOne({ _id }, { $unset: { email_confirm_by: 1 } }, { session }); summary.kept++; return; }
+					if (!solo) { await Models.User.updateOne({ _id }, { $set: { email_confirmation_retained: true } }, { session }); summary.kept++; return; }
 					await AdminAccounts.markUserDeletion(user, memberships, session, true);
 					summary.deleted++;
 				}); } catch (error) { summary.failed = (summary.failed || 0) + 1; console.error(`Unconfirmed signup cleanup will retry: ${error.message}`); }
@@ -228,7 +229,7 @@ export class AdminAccounts {
 				const grants = await Models.Integration.find({ user: userId }).select('_id').session(session).read('primary').lean();
 				await Models.IntegrationToken.deleteMany({ grant: { $in: grants.map(grant => grant._id) } }, { session });
 				for (const name of ['Member', 'Passkey', 'Device', 'Integration', 'PersonalAbbreviation', 'Conflict', 'Operation', 'UsageEvent', 'StatisticsPreference', 'AiSetting', 'AiUsage', 'AiRequest', 'SsoLog', 'ApiAudit', 'SignupNotification']) await Models[name].deleteMany({ user: userId }, { session });
-				await Models.OAuthClient.deleteMany({ created_by: userId }, { session });
+				await Models.OAuthClient.updateMany({ created_by: userId }, { $unset: { created_by: '' } }, { session });
 				await Models.Ticket.deleteMany({ $or: [{ email: user.email }, { 'data.user': { $in: [user._id, String(user._id)] } }] }, { session });
 				await Models.MigrationBackup.deleteMany({ $or: [{ 'payload.user': { $in: [user._id, String(user._id)] } }, { 'payload.creator': { $in: [user._id, String(user._id)] } }, { source_collection: 'users', 'payload._id': { $in: [user._id, String(user._id)] } }] }, { session });
 				if (!user.deletion.silent) await Models.Ticket.create([{ hash: 'deletion-complete-' + userId, kind: 'deletion-complete', email: user.email, data: {} }], { session });
@@ -317,12 +318,37 @@ export class AdminAccounts {
 			throw error;
 		} finally { clearInterval(heartbeat); await Models.Account.updateOne(lock, { $unset: { 'deletion.lease': '', 'deletion.lease_until': '' } }); }
 	}
+	static async sendDeletionConfirmations(clock = () => new Date()) {
+		const now = clock();
+		const due = time => ({ kind: 'deletion-complete', 'data.next_attempt_at': { $not: { $gt: time } } });
+		const max = SignupNotifications.maxAttempts;
+		const failure = { $set: { kind: 'deletion-mail-failed', 'data.failed_at': now, expires: new Date(+now + 30 * 86400000) }, $unset: { email: '', 'data.next_attempt_at': '' } };
+		// A sender can disappear after its final claim. Retire the address once its lease expires.
+		const exhausted = await Models.Ticket.updateMany({ ...due(now), 'data.attempts': { $gte: max } }, failure);
+		if (exhausted.modifiedCount) console.error(`Deletion confirmation outcome unknown for ${exhausted.modifiedCount} expired deliveries`);
+		for (let i = 0; i < 25; i++) {
+			const started = clock();
+			const ticket = await Models.Ticket.findOneAndUpdate({ ...due(started), 'data.attempts': { $not: { $gte: max } } }, { $inc: { 'data.attempts': 1 }, $set: { 'data.next_attempt_at': new Date(+started + SignupNotifications.retryDelay) } }, { sort: { 'data.next_attempt_at': 1, _id: 1 }, returnDocument: 'after' }).lean();
+			if (!ticket) break;
+			try {
+				await Auth.mail.sendMail({ to: ticket.email, messageId: `<typerelay-deletion-${ticket._id}@typerelay.com>`, subject: 'Your Typerelay account has been deleted', text: 'Your Typerelay sign-in and personal data have been deleted. Accounts you owned have been deleted and their subscriptions canceled. Libraries you created, including shared libraries, have been deleted. Personal contributions in other people’s libraries have been reviewed before completing this request. Legally required billing records and backup retention remain subject to our Privacy Policy: https://typerelay.com/privacy-policy/' });
+			} catch {
+				if (ticket.data.attempts === max) {
+					await Models.Ticket.updateOne({ _id: ticket._id, kind: 'deletion-complete', 'data.attempts': max }, failure);
+					console.error('Account deletion confirmation delivery exhausted');
+				} else console.error('Account deletion confirmation will retry');
+				continue;
+			}
+			// A confirmed delivery also settles an earlier attempt that completed after its lease.
+			await Models.Ticket.deleteOne({ _id: ticket._id });
+		}
+	}
 	static async recover() {
 		const accounts = await Models.Account.find({ 'deletion.requested_at': { $ne: null }, 'deletion.stage': { $ne: 'failed' } }).select('_id').limit(25).lean();
 		for (const account of accounts) { try { await AdminAccounts.purge(account._id); } catch { /* Failure is durable and visible to the administrator. */ } }
 		const users = await Models.User.find({ 'deletion.requested_at': { $type: 'date' }, 'deletion.next_attempt_at': { $lte: new Date() }, $or: [{ 'deletion.review_accounts': { $size: 0 } }, { 'deletion.reviewed_at': { $ne: null } }] }).sort({ 'deletion.next_attempt_at': 1 }).select('_id').limit(25).lean();
 		for (const user of users) { try { await Models.User.updateOne({ _id: user._id }, { $set: { 'deletion.next_attempt_at': new Date(Date.now() + 300000) } }); await AdminAccounts.purgeUser(user._id); } catch { console.error('Personal account deletion will retry'); } }
-		for (const ticket of await Models.Ticket.find({ kind: 'deletion-complete' }).limit(25).lean()) { try { await Auth.mail.sendMail({ to: ticket.email, subject: 'Your Typerelay account has been deleted', text: 'Your Typerelay sign-in and personal data have been deleted. Accounts you owned have been deleted and their subscriptions canceled. Libraries you created, including shared libraries, have been deleted. Personal contributions in other people’s libraries have been reviewed before completing this request. Legally required billing records and backup retention remain subject to our Privacy Policy: https://typerelay.com/privacy-policy/' }); await Models.Ticket.deleteOne({ _id: ticket._id }); } catch { console.error('Account deletion confirmation will retry'); } }
+		await AdminAccounts.sendDeletionConfirmations();
 		return { checked: accounts.length + users.length };
 	}
 }

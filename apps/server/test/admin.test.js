@@ -272,6 +272,8 @@ test('personal deletion revokes access, waits for owned-account cleanup and eras
 	const owned = await M.Account.create({ name: 'Owned deletion fixture' });
 	const other = await M.Account.create({ name: 'Former team fixture' });
 	await M.Member.create([{ account: owned._id, user: user._id, role: 'owner' }, { account: other._id, user: owner._id, role: 'owner' }]);
+	const client = await M.OAuthClient.create({ account: other._id, created_by: user._id, client_id: randomUUID(), registration_source: 'manual' });
+	const grant = await M.Integration.create({ account: other._id, user: owner._id, kind: 'oauth', client: client.client_id });
 	const removed = await M.Library.create({ account: other._id, creator: user._id, name: 'Shared library to erase', shared: true, state: 'active' });
 	const retained = await M.Library.create({ account: other._id, creator: owner._id, name: 'Other owner library', state: 'active' });
 	await M.MigrationBackup.create([{ key: 'deletion-snippet-backup', source_collection: 'snippets', payload: { library: removed._id, content: 'legacy private content' } }, { key: 'deletion-operation-backup', source_collection: 'operations', payload: { user: owner._id, result: { library: { _id: String(removed._id), content: 'legacy content' } } } }]);
@@ -294,6 +296,10 @@ test('personal deletion revokes access, waits for owned-account cleanup and eras
 	await AdminAccounts.reviewUserDeletion(String(user._id), String(user._id));
 	await AdminAccounts.purgeUser(user._id);
 	assert.equal(await M.User.exists({ _id: user._id }), null);
+	const survivingClient = await M.OAuthClient.findById(client._id).lean();
+	assert.equal(String(survivingClient.account), String(other._id));
+	assert.equal(survivingClient.created_by, undefined);
+	assert.equal((await M.Integration.findById(grant._id).lean()).revoked, false);
 	assert.equal(await M.Library.exists({ _id: removed._id }), null);
 	assert.equal(await M.MigrationBackup.exists({ 'payload.library': removed._id }), null);
 	assert.equal(await M.MigrationBackup.exists({ 'payload.result.library._id': String(removed._id) }), null);
@@ -305,6 +311,49 @@ test('personal deletion revokes access, waits for owned-account cleanup and eras
 	assert.ok(await M.Library.exists({ _id: retained._id }));
 	assert.ok(await M.Ticket.exists({ email: user.email, kind: 'deletion-complete' }));
 	await AdminAccounts.purgeUser(user._id);
+});
+
+test('deletion confirmation claims survive failure and deduplicate overlapping workers', async t => {
+	const now = new Date();
+	const job = await M.Ticket.create({ kind: 'deletion-complete', hash: randomUUID(), email: 'lost@example.test' });
+	const sent = [];
+	const mail = t.mock.method(Auth.mail, 'sendMail', async message => {
+		if (message.to !== job.email) return;
+		sent.push(message.messageId);
+		await AdminAccounts.sendDeletionConfirmations(() => now);
+		throw new Error('SMTP outcome unknown');
+	});
+	await AdminAccounts.sendDeletionConfirmations(() => now);
+	assert.equal(sent.length, 1);
+	const claimed = await M.Ticket.findById(job._id).lean();
+	assert.equal(claimed.data.attempts, 1);
+	mail.mock.mockImplementation(async message => { sent.push(message.messageId); });
+	await Promise.all([AdminAccounts.sendDeletionConfirmations(() => claimed.data.next_attempt_at), AdminAccounts.sendDeletionConfirmations(() => claimed.data.next_attempt_at)]);
+	assert.deepEqual(sent, [`<typerelay-deletion-${job._id}@typerelay.com>`, sent[0]]);
+	assert.equal(await M.Ticket.exists({ _id: job._id }), null);
+
+	const expired = await M.Ticket.create({ kind: 'deletion-complete', hash: randomUUID(), email: job.email, data: { attempts: 10, next_attempt_at: now } });
+	await AdminAccounts.sendDeletionConfirmations(() => now);
+	const failed = await M.Ticket.findById(expired._id).lean();
+	assert.equal(failed.kind, 'deletion-mail-failed');
+	assert.equal(failed.email, undefined);
+	assert.ok(failed.expires > now);
+	assert.equal(sent.length, 2);
+});
+
+test('failed deletion notices leave room in the next batch for deliverable mail', async t => {
+	const now = new Date();
+	const address = 'deliver-' + randomUUID() + '@example.test';
+	const notices = Array.from({ length: 26 }, (_, i) => ({ kind: 'deletion-complete', hash: randomUUID(), email: i === 25 ? address : 'invalid@example.test' }));
+	const records = await M.Ticket.insertMany(notices);
+	const send = t.mock.method(Auth.mail, 'sendMail', async message => { if (message.to !== address) throw new Error('SMTP unavailable'); });
+	try {
+		await AdminAccounts.sendDeletionConfirmations(() => now);
+		assert.equal(send.mock.callCount(), 25);
+		await AdminAccounts.sendDeletionConfirmations(() => now);
+		assert.equal(send.mock.callCount(), 26);
+		assert.equal(await M.Ticket.exists({ _id: records[25]._id }), null);
+	} finally { await M.Ticket.deleteMany({ _id: { $in: records.map(row => row._id) } }); }
 });
 
 test('account deletion requires fresh personal login, explicit identity confirmation and CSRF', async () => {
