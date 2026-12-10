@@ -730,12 +730,10 @@ impl Database {
         ensure!(!self.synced(&file.id)?, "Library already enrolled");
         self.connection.execute("UPDATE snippets SET data=json_set(data,'$.local_trash',json('true')) WHERE library=?1 AND json_extract(data,'$.state')='trashed'", [&file.id])?;
         // A server creates the library and its active snippets at revision one.
-        self.connection.execute("UPDATE snippets SET data=json_set(data,'$.revision',1) WHERE library=?1 AND json_extract(data,'$.state')='active' AND json_extract(data,'$.revision')<>1", [&file.id])?;
+        let revised = self.connection.execute("UPDATE snippets SET data=json_set(data,'$.revision',1) WHERE library=?1 AND json_extract(data,'$.state')='active' AND json_extract(data,'$.revision') IS NOT 1", [&file.id])? != 0;
         let records: Vec<Value> = self.records(&file.id)?.into_iter().filter(|record| record["state"] == "active").collect();
         self.queue(&json!({"kind":"create","library":file.id,"keeps_local_trash":true,"body":{"operation_id":Uuid::new_v4().to_string(),"name":name,"snippets":records}}))?;
-        let mut library = self.library(&file.id)?;
-        library["revision"] = json!(1);
-        self.put_library(&library, &file.name, true)?;
+        self.connection.execute("UPDATE libraries SET data=json_set(data,'$.revision',1),synced=1,version=version+?2 WHERE id=?1", params![file.id,revised])?;
         transaction.commit()?;
         Ok(())
     }
@@ -1608,6 +1606,7 @@ mod tests {
             let mut local = db.editor_id(&local.id).unwrap();
             if enroll {
                 db.enroll(&local.name).unwrap();
+                local = db.editor_id(&local.id).unwrap();
                 local = db.edit(&local, Some(0), Some(entry.clone())).unwrap();
             }
             let draft = crate::drafts::Draft::new(&local, Some(0), entry.clone(), None);
@@ -1657,6 +1656,7 @@ mod tests {
             db.edit_move(&db.editor_id(source).unwrap(), 0, edited.clone(), &local.id).unwrap();
             local = db.editor_id(&local.id).unwrap();
             db.enroll(&local.name).unwrap();
+            local = db.editor_id(&local.id).unwrap();
             local = db.edit(&local, Some(1), Some(edited.clone())).unwrap();
             let draft = crate::drafts::Draft::new(&local, Some(1), edited, None);
             db.put_draft(&Value::Null, &draft, None).unwrap();
