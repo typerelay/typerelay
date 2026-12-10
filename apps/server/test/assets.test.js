@@ -17,6 +17,10 @@ test('animated GIF normalization and sync acceptance use per-frame height and pr
 	assert.deepEqual(accepted, normalized);
 	assert.equal((await sharp(accepted.data, { animated: true }).metadata()).pages, 30);
 	await assert.rejects(Assets.accept({}, input, '0'.repeat(64)), /hash does not match/);
+	const truncated = input.subarray(0, -25);
+	assert.equal((await sharp(truncated, { animated: true }).metadata()).pages, 30);
+	await assert.rejects(Assets.accept({}, truncated, Assets.id(truncated)), error => error.status === 422);
+	await assert.rejects(Assets.normalize(truncated), error => error.status === 422);
 });
 
 test('oversized GIF frames are rejected before saving on normalization and sync', async () => {
@@ -26,6 +30,15 @@ test('oversized GIF frames are rejected before saving on normalization and sync'
 		await assert.rejects(Assets.normalize(input), /Animated image dimensions/);
 		await assert.rejects(Assets.accept({}, input), /Invalid normalized image dimensions/);
 	}
+});
+
+test('sync validates the image pixels before saving a matching hash', async t => {
+	const input = await sharp({ create: { width: 12, height: 12, channels: 4, background: '#125544' } }).png().toBuffer();
+	const truncated = input.subarray(0, input.indexOf(Buffer.from('IDAT')) + 8);
+	assert.equal((await sharp(truncated).metadata()).height, 12);
+	const save = t.mock.method(Assets, 'save', async () => assert.fail('Invalid pixels reached storage'));
+	await assert.rejects(Assets.accept({}, truncated, Assets.id(truncated)), error => error.status === 422);
+	assert.equal(save.mock.callCount(), 0);
 });
 
 test('sync source metadata merges only into visible assets and rejects malformed input', async t => {

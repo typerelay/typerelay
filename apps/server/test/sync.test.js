@@ -140,6 +140,29 @@ test('same snippet and edit/delete retain conflict; explicit resolution', async 
 	assert.equal(resolved.library.snippets.length, 1);
 	assert.equal(await Conflict.findById(conflict._id).lean(), null);
 });
+test('conflict resolution restores the chosen trigger even after the old trigger is reused', async () => {
+	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Restore choices' }))._id);
+	let { library } = await Fixture.create(ctx);
+	const original = library.snippets[0];
+	({ library } = await Fixture.upload(ctx, library, [Fixture.change(original, null)]));
+	const trashed = library.records.find(entry => entry.id === original.id);
+	const draft = { ...Fixture.change(original, 'Offline edit'), value: { trigger: 'renamed', replace: 'Offline edit' } };
+	const { conflicts } = await Fixture.upload(ctx, library, [draft]);
+	const replacement = randomUUID();
+	({ library } = await Fixture.upload(ctx, library, [{ id: replacement, base_revision: null, value: { trigger: original.trigger, replace: 'New snippet' } }]));
+	const resolve = body => Libraries.mutate(ctx, randomUUID(), body, (actor, session) => Libraries.resolve(actor, conflicts[0], body, session));
+	await assert.rejects(resolve({ choice: 'merged', base_revision: library.revision, value: { trigger: original.trigger, replace: 'Colliding choice' } }), /duplicate/i);
+	assert.ok(await Conflict.exists({ _id: conflicts[0] }));
+	assert.equal((await Snippet.findOne({ account: ctx.account, id: original.id }).lean()).state, 'trashed');
+	const result = await resolve({ choice: 'local', base_revision: library.revision });
+	assert.equal(result.library.revision, library.revision + 1);
+	assert.equal(result.library.snippets.find(entry => entry.id === replacement).trigger, original.trigger);
+	const restored = result.library.snippets.find(entry => entry.id === original.id);
+	assert.equal(restored.trigger, 'renamed');
+	assert.equal(restored.replace, 'Offline edit');
+	assert.equal(restored.revision, trashed.revision + 1);
+	assert.equal(await Conflict.exists({ _id: conflicts[0] }), null);
+});
 test('cursor access manifest reflects revocation and library deletion', async () => {
 	let { library } = await Fixture.create(Fixture.owner);
 	({ library } = await Fixture.settings(Fixture.owner, library, { members: [Fixture.member.user] }));
@@ -373,6 +396,30 @@ test('batch moves preserve IDs/order, update both libraries and retry idempotent
 	assert.ok(first.libraries.every(row => row.revision === 2));
 	await assert.rejects(Fixture.upload(ctx, source, [Fixture.change(source.snippets[0], 'Stale edit')]), /moved/);
 	assert.equal(await Snippet.countDocuments({ account: ctx.account, id: source.snippets[0].id }), 1);
+});
+test('moving a snippet with an unpublished conflict preserves its editor audience', async () => {
+	const account = await Account.create({ name: 'Conflict audience' });
+	const ctx = await Fixture.user('owner', account._id);
+	const member = await Fixture.user('member', account._id);
+	const group = await Group.create({ account: ctx.account, name: 'Editors', users: [member.user] });
+	let { library: source } = await Fixture.create(ctx);
+	let { library: destination } = await Fixture.create(ctx, 'matches: []');
+	({ library: source } = await Fixture.settings(ctx, source, { members: [member.user], editable: false }));
+	({ library: destination } = await Fixture.settings(ctx, destination, { groups: [String(group._id)] }));
+	const original = source.snippets[0];
+	await Fixture.upload(ctx, source, [Fixture.change(original, 'Server edit')]);
+	const contested = await Fixture.upload(ctx, source, [Fixture.change(original, 'Unpublished draft')]);
+	source = contested.library;
+	const snippet = source.snippets.find(entry => entry.id === original.id);
+	const move = { action: 'move', source_library: source._id, destination_library: destination._id, items: [{ id: snippet.id, base_revision: snippet.revision }] };
+	const perform = () => Libraries.mutate(ctx, randomUUID(), move, (actor, session) => Libraries.batch(actor, move, session));
+	await assert.rejects(perform(), /more editors/);
+	assert.equal(String((await Conflict.findById(contested.conflicts[0]).lean()).library), source._id);
+	assert.equal((await Libraries.get(ctx, source._id)).revision, source.revision);
+	assert.equal((await Libraries.get(ctx, destination._id)).revision, destination.revision);
+	({ library: source } = await Fixture.settings(ctx, source, { members: [member.user] }));
+	await perform();
+	assert.equal(String((await Conflict.findById(contested.conflicts[0]).lean()).library), destination._id);
 });
 test('incremental sync reports a departure only from the library a snippet last left', async () => {
 	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Departures' }))._id);
@@ -817,6 +864,25 @@ test('near-limit libraries survive web import, restore and a move without counti
 	const move = { action: 'move', source_library: extra._id, destination_library: library._id, items: [{ id: extra.snippets[0].id, base_revision: extra.snippets[0].revision }] };
 	await Libraries.mutate(ctx, randomUUID(), move, (fresh, session) => Libraries.batch(fresh, move, session));
 	assert.equal((await Libraries.get(ctx, library._id)).snippets.length, 17);
+});
+
+test('server creation, sync and moves enforce the canonical size of one library', async () => {
+	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Canonical size limit' }))._id);
+	const entries = Array.from({ length: 17 }, (_, index) => ({ trigger: 'large' + index, replace: 'x'.repeat(64000) }));
+	const create = snippets => {
+		const body = { name: 'Canonical size', snippets };
+		return Libraries.mutate(ctx, randomUUID(), body, async (actor, session) => ({ library: await Libraries.create(actor, body, session) }));
+	};
+	const tooLarge = error => error.status === 409 && /Library exceeds the engine limit/.test(error.message);
+	await assert.rejects(create(entries), tooLarge);
+	assert.equal(await Library.countDocuments({ account: ctx.account }), 0);
+	const { library } = await create(entries.slice(0, 16));
+	const extra = (await create(entries.slice(16))).library;
+	await assert.rejects(Fixture.upload(ctx, library, [{ id: randomUUID(), base_revision: null, value: entries[16] }]), tooLarge);
+	const move = { action: 'move', source_library: extra._id, destination_library: library._id, items: [{ id: extra.snippets[0].id, base_revision: extra.snippets[0].revision }] };
+	await assert.rejects(Libraries.mutate(ctx, randomUUID(), move, (actor, session) => Libraries.batch(actor, move, session)), tooLarge);
+	assert.equal((await Libraries.get(ctx, library._id)).revision, library.revision);
+	assert.equal((await Libraries.get(ctx, extra._id)).snippets[0].id, extra.snippets[0].id);
 });
 
 test('native image source merges are idempotent, visible in sync and isolated by account', async () => {

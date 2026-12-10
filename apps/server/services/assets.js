@@ -31,23 +31,36 @@ export class Assets {
 		const metadata = await image.metadata();
 		Support.assert(metadata.width && metadata.height && metadata.width <= 16384 && (metadata.pageHeight || metadata.height) <= 16384, 'Invalid image dimensions', 400);
 		const animated = detected.mime === 'image/gif' && Number(metadata.pages || 1) > 1;
-		let data; let mimeType;
-		if (animated) { Support.assert(metadata.width <= Assets.maximumDimension && (metadata.pageHeight || metadata.height) <= Assets.maximumDimension, 'Animated image dimensions exceed 2048', 400); data = input; mimeType = 'image/gif'; }
-		else {
-			const pipeline = sharp(input, { limitInputPixels: 4096 * 4096 * 4 }).rotate().resize({ width: Assets.maximumDimension, height: Assets.maximumDimension, fit: 'inside', withoutEnlargement: true });
-			if (metadata.hasAlpha) { data = await pipeline.png({ compressionLevel: 9 }).toBuffer(); mimeType = 'image/png'; }
-			else { data = await pipeline.jpeg({ quality: 86, mozjpeg: true }).toBuffer(); mimeType = 'image/jpeg'; }
+		if (animated) {
+			Support.assert(metadata.width <= Assets.maximumDimension && (metadata.pageHeight || metadata.height) <= Assets.maximumDimension, 'Animated image dimensions exceed 2048', 400);
+			return Assets.accepted(input);
 		}
+		const pipeline = sharp(input, { limitInputPixels: 4096 * 4096 * 4 }).rotate().resize({ width: Assets.maximumDimension, height: Assets.maximumDimension, fit: 'inside', withoutEnlargement: true });
+		const data = metadata.hasAlpha ? await pipeline.png({ compressionLevel: 9 }).toBuffer() : await pipeline.jpeg({ quality: 86, mozjpeg: true }).toBuffer();
 		Support.assert(data.length <= Assets.maximumStored, 'Normalized image exceeds 2 MiB', 413);
-		const normalized = await sharp(data, { animated }).metadata();
-		return { id: Assets.id(data), data, mime_type: mimeType, size: data.length, width: normalized.width, height: normalized.pageHeight || normalized.height, animated };
+		const normalized = await sharp(data).metadata();
+		return { id: Assets.id(data), data, mime_type: metadata.hasAlpha ? 'image/png' : 'image/jpeg', size: data.length, width: normalized.width, height: normalized.height, animated: false };
 	}
 	static async put(ctx, input, sourceUrl = '', session = null) {
 		const asset = await Assets.normalize(input);
 		return Assets.save(ctx, asset, sourceUrl, session);
 	}
-	static async accepted(input,expectedId='') {
-		Support.assert(Buffer.isBuffer(input)&&input.length>0&&input.length<=Assets.maximumStored,'Asset exceeds 2 MiB',413);const detected=await fileTypeFromBuffer(input);Support.assert(detected&&Assets.types.has(detected.mime),'Invalid image asset',415);const metadata=await sharp(input,{animated:true,limitInputPixels:4096*4096*4}).metadata();const height=metadata.pageHeight||metadata.height;Support.assert(metadata.width&&height&&metadata.width<=Assets.maximumDimension&&height<=Assets.maximumDimension,'Invalid normalized image dimensions',400);const asset={id:Assets.id(input),data:input,mime_type:detected.mime,size:input.length,width:metadata.width,height,animated:detected.mime==='image/gif'&&Number(metadata.pages||1)>1};Support.assert(!expectedId||asset.id===expectedId,'Asset hash does not match its URL',409);return asset;
+	static async accepted(input, expectedId = '') {
+		Support.assert(Buffer.isBuffer(input) && input.length > 0 && input.length <= Assets.maximumStored, 'Asset exceeds 2 MiB', 413);
+		const id = Assets.id(input);
+		Support.assert(!expectedId || id === expectedId, 'Asset hash does not match its URL', 409);
+		const detected = await fileTypeFromBuffer(input).catch(() => null);
+		Support.assert(detected && Assets.types.has(detected.mime), 'Invalid image asset', 415);
+		// The GIF decoder can fill in missing pixels in an unterminated animation.
+		Support.assert(detected.mime !== 'image/gif' || input.at(-1) === 0x3b, 'Invalid image asset', 422);
+		const image = sharp(input, { animated: true, limitInputPixels: 4096 * 4096 * 4 });
+		const metadata = await image.metadata().catch(() => null);
+		Support.assert(metadata, 'Invalid image asset', 422);
+		const height = metadata.pageHeight || metadata.height;
+		Support.assert(metadata.width && height && metadata.width <= Assets.maximumDimension && height <= Assets.maximumDimension, 'Invalid normalized image dimensions', 400);
+		// Metadata only reads the headers. Stats consumes the pixels without retaining a decoded buffer.
+		await image.stats().catch(() => Support.assert(false, 'Invalid image asset', 422));
+		return { id, data: input, mime_type: detected.mime, size: input.length, width: metadata.width, height, animated: detected.mime === 'image/gif' && Number(metadata.pages || 1) > 1 };
 	}
 	static async accept(ctx, input, expectedId = '', sourceUrl = '') { return Assets.save(ctx, await Assets.accepted(input, expectedId), sourceUrl); }
 	static quota = { assets: 1000, bytes: 256 * 1048576 };
