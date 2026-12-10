@@ -8,6 +8,12 @@ use typerelay_client::{assets::Assets, config::Match, database::Database, editor
 use typerelay_core::rich_text::{RichRequest, RichText};
 
 pub struct Mobile;
+#[derive(Debug)]
+struct StaleKeyboardSnapshot;
+impl std::fmt::Display for StaleKeyboardSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.write_str("Snippets changed; select again") }
+}
+impl std::error::Error for StaleKeyboardSnapshot {}
 impl Mobile {
     fn text<'a>(request: &'a Value, key: &str) -> Result<&'a str> { request[key].as_str().with_context(|| format!("Missing {key}")) }
     fn receipt_time() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as i64).unwrap_or(i64::MAX) }
@@ -25,7 +31,7 @@ impl Mobile {
         if action == "keyboard" { return Ok(serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?); }
         if action == "keyboard_matches" {
             let snapshot: Value = serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?;
-            ensure!(snapshot["generation"] == request["generation"], "Snippets changed; search again");
+            ensure!(snapshot["generation"] == request["generation"], StaleKeyboardSnapshot);
             return Self::keyboard_matches(&snapshot, request);
         }
         if action == "keyboard_usage" {
@@ -47,7 +53,7 @@ impl Mobile {
         }
         if action == "keyboard_render" {
             let snapshot: Value = serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?;
-            ensure!(snapshot["generation"] == request["generation"], "Snippets changed; select again");
+            ensure!(snapshot["generation"] == request["generation"], StaleKeyboardSnapshot);
             let record = snapshot["libraries"].as_array().context("Invalid snapshot")?.iter().filter(|library| library["_id"] == request["library"]).flat_map(|library| library["records"].as_array().into_iter().flatten()).find(|record| record["id"] == request["id"]).context("Snippet is no longer available")?;
             let content = &record["content"];
             // Only the containing app requests rich clipboard binaries; keyboard insertion stays lightweight.
@@ -277,7 +283,7 @@ impl Mobile {
     }
     pub fn call(directory: &str, shared: &str, request: &str) -> String {
         let result = std::panic::catch_unwind(|| -> Result<Value> { ensure!(request.len() <= 12 * 1048576, "Request too large"); Self::dispatch(Path::new(directory), Path::new(shared), &serde_json::from_str(request)?) });
-        match result { Ok(Ok(value)) => json!({"data":value}), Ok(Err(error)) => json!({"error":error.to_string(),"status":error.downcast_ref::<ServerError>().map(|error|error.status)}), Err(_) => json!({"error":"Native operation failed"}) }.to_string()
+        match result { Ok(Ok(value)) => json!({"data":value}), Ok(Err(error)) => json!({"error":error.to_string(),"status":if error.is::<StaleKeyboardSnapshot>() { Some(409) } else { error.downcast_ref::<ServerError>().map(|error|error.status) }}), Err(_) => json!({"error":"Native operation failed"}) }.to_string()
     }
     /// # Safety
     /// Pointers must be valid NUL-terminated UTF-8 strings, owned by the caller for this call.

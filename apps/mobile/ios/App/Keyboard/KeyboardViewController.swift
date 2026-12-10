@@ -138,14 +138,28 @@ final class KeyboardViewController: UIInputViewController {
         changingHost = true; textDocumentProxy.deleteBackward(); changingHost = false; updateMatches()
     }
     private func refresh() {
-        do { snapshot = try TypeRelayCore.execute(["action": "keyboard"], keyboard: true)["data"] as? [String: Any] ?? [:]; selection = nil; values.removeAll(); showTyping() }
-        catch { matches = []; showTyping(update: false); status.text = "Open TypeRelay and sync your snippets. " + error.localizedDescription; status.isHidden = false }
+        do { try loadSnapshot(); selection = nil; values.removeAll(); showTyping() }
+        catch { snapshot = [:]; matches = []; removeArrangedSubviews(candidateRow); showTyping(update: false); status.text = "Open TypeRelay and sync your snippets. " + error.localizedDescription; status.isHidden = false }
+    }
+    private func loadSnapshot() throws { snapshot = try TypeRelayCore.execute(["action": "keyboard"], keyboard: true)["data"] as? [String: Any] ?? [:] }
+    private func snapshotChanged(_ error: Error) -> Bool { let problem = error as NSError; return problem.domain == "TypeRelay" && problem.code == 409 }
+    private func clearStaleSelection(_ error: Error) -> Bool {
+        guard snapshotChanged(error) else { return false }
+        values.removeAll(); refresh(); status.text = error.localizedDescription; status.isHidden = false
+        return true
     }
     private func context() -> String? { textDocumentProxy.documentContextBeforeInput.map { String($0.suffix(128)) } }
     private func afterContext() -> String? { textDocumentProxy.documentContextAfterInput.map { String($0.prefix(128)) } }
     private func captureAnchor(_ part: String) { anchorContext = context(); anchorAfter = afterContext(); anchorDocument = String(describing: textDocumentProxy.documentIdentifier); anchorFragment = part; anchorValid = (part.isEmpty || anchorContext?.lowercased().hasSuffix(part.lowercased()) == true) && (textDocumentProxy.selectedText?.isEmpty ?? true) }
     private func validAnchor() -> Bool { anchorValid && anchorDocument == String(describing: textDocumentProxy.documentIdentifier) && context() == anchorContext && afterContext() == anchorAfter && (textDocumentProxy.selectedText?.isEmpty ?? true) }
-    private func matchRequest(_ kind: String, _ input: String) throws -> [String: Any] { var request: [String: Any] = ["action": "keyboard_matches", "generation": snapshot["generation"] ?? "", "mode": kind]; request[kind == "typing" ? "context" : "query"] = input; return try TypeRelayCore.execute(request, keyboard: true)["data"] as? [String: Any] ?? [:] }
+    private func matchRequest(_ kind: String, _ input: String) throws -> [String: Any] {
+        var request: [String: Any] = ["action": "keyboard_matches", "generation": snapshot["generation"] ?? "", "mode": kind]; request[kind == "typing" ? "context" : "query"] = input
+        do { return try TypeRelayCore.execute(request, keyboard: true)["data"] as? [String: Any] ?? [:] }
+        catch where snapshotChanged(error) {
+            try loadSnapshot(); request["generation"] = snapshot["generation"] ?? ""
+            return try TypeRelayCore.execute(request, keyboard: true)["data"] as? [String: Any] ?? [:]
+        }
+    }
     private func parseMatch(_ value: [String: Any]) -> SnippetMatch { SnippetMatch(id: value["id"] as? String ?? "", library: value["library"] as? String ?? "", title: value["title"] as? String ?? "", trigger: value["trigger"] as? String ?? "", preview: value["preview"] as? String ?? "") }
     private func resultRow(_ match: SnippetMatch) -> UIButton {
         let label = match.trigger.isEmpty ? match.title : match.trigger
@@ -164,17 +178,18 @@ final class KeyboardViewController: UIInputViewController {
         removeArrangedSubviews(candidateRow); status.isHidden = true; strip.isHidden = false; candidateScroll.isHidden = false
         setAllAction("All") { [weak self] in self?.showSearch(browse: true) }
         do {
+            let generation = snapshot["generation"] as? String
             let result = try matchRequest("typing", context() ?? ""); fragment = result["fragment"] as? String ?? ""
             matches = (result["matches"] as? [[String: Any]] ?? []).map(parseMatch)
             for match in matches { let item = choiceButton("\(match.trigger)  \(match.title)") { [weak self] in self?.select(match, returnMode: .typing) }; item.widthAnchor.constraint(equalToConstant: 148).isActive = true; candidateRow.addArrangedSubview(item) }
-            if autoExpand, let exact = result["exact"] as? [String: Any] { select(parseMatch(exact), returnMode: .typing) }
+            if autoExpand, generation == snapshot["generation"] as? String, let exact = result["exact"] as? [String: Any] { select(parseMatch(exact), returnMode: .typing) }
         } catch { status.text = error.localizedDescription; status.isHidden = false }
         updateLayout()
     }
     private func showTyping(update: Bool = true) { mode = .typing; selection = nil; field = nil; anchorValid = false; browseAll = false; query = ""; typingStack.isHidden = false; overlayStack.isHidden = true; searchPanel.isHidden = true; if update { updateMatches() } else { updateLayout() } }
     private func showSearch(browse: Bool, newSearch: Bool = true) {
         guard textDocumentProxy.isSecureTextEntry != true else { return }
-        if newSearch { captureAnchor(fragment); browseAll = browse; query = "" }
+        if newSearch { captureAnchor(""); browseAll = browse; query = "" }
         mode = .search; selection = nil; field = nil; typingStack.isHidden = false; overlayStack.isHidden = true; searchPanel.isHidden = false; strip.isHidden = true
         updateSearch()
     }
@@ -233,7 +248,7 @@ final class KeyboardViewController: UIInputViewController {
         guard let record = recordFor(match) else { return }
         selection = record; selectionLibrary = match.library; values.removeAll(); previewReturnMode = returnMode
         do { let rendered = try render(preview: true); if !(rendered["fields"] as? [String] ?? []).isEmpty || rendered["html"] != nil || !(rendered["assets"] as? [String] ?? []).isEmpty || !keyActions(rendered).isEmpty { showPreview() } else { insert() } }
-        catch { status.text = error.localizedDescription; status.isHidden = false }
+        catch { if !clearStaleSelection(error) { status.text = error.localizedDescription; status.isHidden = false } }
     }
     private func render(preview: Bool) throws -> [String: Any] { try TypeRelayCore.execute(["action": "keyboard_render", "generation": snapshot["generation"] ?? "", "library": selectionLibrary, "id": selection?["id"] ?? "", "values": values, "preview": preview], keyboard: true)["data"] as? [String: Any] ?? [:] }
     private func keyActions(_ rendered: [String: Any]) -> String { [("enter_actions", "Enter"), ("tab_actions", "Tab")].compactMap { (rendered[$0.0] as? Int ?? 0) > 0 ? $0.1 : nil }.joined(separator: " and ") }
@@ -260,6 +275,7 @@ final class KeyboardViewController: UIInputViewController {
             let cancel = button("Cancel") { [weak self] in self?.values.removeAll(); self?.showTyping() }; overlayFooter.addArrangedSubview(cancel)
             let insert = button("Insert text") { [weak self] in self?.insert() }; insert.isEnabled = supported; overlayFooter.addArrangedSubview(insert)
         } catch {
+            if clearStaleSelection(error) { return }
             let failure = UILabel(); failure.text = error.localizedDescription; failure.numberOfLines = 0; failure.textColor = .systemRed; overlayBody.addArrangedSubview(failure)
             overlayFooter.addArrangedSubview(button("Cancel") { [weak self] in self?.values.removeAll(); self?.showTyping() })
         }
@@ -287,6 +303,6 @@ final class KeyboardViewController: UIInputViewController {
             if let cursor = rendered["cursor"] as? [String: Any], let backward = cursor["backward_utf16"] as? Int { textDocumentProxy.adjustTextPosition(byCharacterOffset: -backward) }
             changingHost = false
             values.removeAll(); selection = nil; field = nil; showTyping()
-        } catch { changingHost = false; showPreview(message: error.localizedDescription) }
+        } catch { changingHost = false; if !clearStaleSelection(error) { showPreview(message: error.localizedDescription) } }
     }
 }
