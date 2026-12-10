@@ -14,13 +14,13 @@ export class Bundles {
 		let total = files['snippets.yml'].length;
 		if (ids.length) {
 			Support.assert((await Assets.visible(ctx, ids)).length === ids.length, 'Asset not found', 404);
-			const cursor = SnippetAsset.find({ account: ctx.account, id: { $in: ids } }).select('+data').lean().cursor({ batchSize: 16 });
+			const cursor = SnippetAsset.find({ account: ctx.account, id: { $in: ids } }).select(Assets.metadataFields + ' data ' + Assets.sourceField(ctx.user, id)).lean().cursor({ batchSize: 16 });
 			let found = 0;
-			try { for await (const asset of cursor) { const data = Buffer.isBuffer(asset.data) ? asset.data : Buffer.from(asset.data?.buffer || asset.data || []); total += data.length; Support.assert(total <= 24 * 1048576, 'Expanded bundle is too large; export a smaller library', 413); files[`assets/${asset.id}`] = new Uint8Array(data); assetMetadata[asset.id] = Assets.metadata({ ...asset, size: data.length }); found++; } }
+			try { for await (const asset of cursor) { const data = Buffer.isBuffer(asset.data) ? asset.data : Buffer.from(asset.data?.buffer || asset.data || []); total += data.length; Support.assert(total <= 24 * 1048576, 'Expanded bundle is too large; export a smaller library', 413); files[`assets/${asset.id}`] = new Uint8Array(data); assetMetadata[asset.id] = Assets.metadata({ ...asset, size: data.length }, Assets.ownedSources(ctx, asset, id)); found++; } }
 			finally { await cursor.close(); }
 			Support.assert(found === ids.length, 'Asset not found', 404);
 		}
-		files['bundle.json'] = strToU8(JSON.stringify({ version: 1, name: library.name, assets: ids, asset_metadata: assetMetadata }));
+		files['bundle.json'] = strToU8(JSON.stringify({ version: 1, name: library.name, assets: ids, asset_metadata: assetMetadata, source_scope: 'library' }));
 		const bytes = Buffer.from(zipSync(files, { level: 6 }));
 		Support.assert(bytes.length <= 16 * 1048576, 'Bundle exceeds 16 MiB; export a smaller library', 413);
 		let expanded = 0;
@@ -28,7 +28,36 @@ export class Bundles {
 		Support.assert(expanded <= 24 * 1048576, 'Expanded bundle is too large; export a smaller library', 413);
 		return { name: `${library.name.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-|-$/g, '') || 'snippets'}.typerelay.zip`, bytes };
 	}
-	static async import(ctx, input) {
+	static async import(ctx, operation, input, apiScope) {
+		Support.assert(Buffer.isBuffer(input) && input.length > 0 && input.length <= 16 * 1048576, 'Choose a TypeRelay bundle up to 16 MiB', 400);
+		let bundle;
+		return Libraries.mutate(ctx, operation, { bundle: Support.hash(input) }, async (actor, session) => {
+			Support.assert(bundle, 'Operation receipt expired; retry the import', 409);
+			for (const { asset, sources } of bundle.assets.values()) await Assets.save(actor, asset, sources, session);
+			const library = await Libraries.create(actor, bundle, session);
+			for (const { asset, proven } of bundle.assets.values()) if (proven.length) await Assets.addSources(actor, asset.id, proven, session, library._id);
+			return { library, ...(apiScope && { api_scope: apiScope }) };
+		}, { prepare: async (actor, budget) => {
+			bundle = await Bundles.parse(input);
+			let total = [...bundle.assets.values()].reduce((sum, { asset }) => sum + asset.size, 0);
+			budget.put = async (_actor, bytes, source) => {
+				const asset = await Assets.normalize(bytes);
+				const previous = bundle.assets.get(asset.id);
+				if (!previous) total += asset.size;
+				Support.assert(total <= 24 * 1048576, 'Expanded bundle is too large', 413);
+				const urls = source ? [source] : [];
+				const sources = [...new Set([...(previous?.sources || []), ...urls])].slice(0, Assets.maxSources);
+				const proven = [...new Set([...(previous?.proven || []), ...urls])].slice(0, Assets.maxSources);
+				bundle.assets.set(asset.id, { asset, sources, proven });
+				return asset;
+			};
+			await Libraries.stage(actor, bundle, budget);
+			const references = new Set(bundle.snippets.flatMap(entry => Libraries.value(entry[Libraries.preparedEntry] || entry).content.assets || []));
+			Support.assert([...references].every(id => bundle.assets.has(id)), 'Bundle is missing a referenced image', 422);
+			for (const id of bundle.assets.keys()) if (!references.has(id)) bundle.assets.delete(id);
+		} });
+	}
+	static async parse(input) {
 		Support.assert(Buffer.isBuffer(input) && input.length > 0 && input.length <= 16 * 1048576, 'Choose a TypeRelay bundle up to 16 MiB', 400);
 		let files;
 		try {
@@ -71,9 +100,16 @@ export class Bundles {
 		Support.assert(Object.keys(files).length <= 1000 && Object.values(files).reduce((total, value) => total + value.length, 0) <= 24 * 1048576, 'Expanded bundle is too large', 413);
 		Support.assert(files['bundle.json'] && files['snippets.yml'], 'Bundle requires bundle.json and snippets.yml', 422);
 		let metadata; try { metadata = JSON.parse(strFromU8(files['bundle.json'])); } catch { Support.assert(false, 'Invalid bundle metadata', 422); }
-		Support.assert(metadata.version === 1 && typeof metadata.name === 'string' && Array.isArray(metadata.assets) && metadata.assets.length <= 998 && new Set(metadata.assets).size === metadata.assets.length, 'Unsupported bundle metadata', 422);
-		for (const id of metadata.assets) { Support.assert(typeof id === 'string' && /^[a-f0-9]{64}$/.test(id) && files[`assets/${id}`], `Bundle asset ${id} is missing`, 422); let saved = metadata.asset_metadata?.[id]; if (!saved && files[`metadata/${id}.json`]) { try { saved = JSON.parse(strFromU8(files[`metadata/${id}.json`])); } catch { Support.assert(false, 'Invalid image metadata', 422); } } const sources = (Array.isArray(saved?.source_urls) ? saved.source_urls : []).filter(source => typeof source === 'string' && source.length <= 2048 && /^https?:\/\//i.test(source) && URL.canParse(source)).slice(-Assets.maxSources); await Assets.accept(ctx, Buffer.from(files[`assets/${id}`]), id, sources); }
+		Support.assert(metadata?.version === 1 && typeof metadata.name === 'string' && Array.isArray(metadata.assets) && metadata.assets.length <= 998 && new Set(metadata.assets).size === metadata.assets.length, 'Unsupported bundle metadata', 422);
 		const parsed = await Yaml.run(strFromU8(files['snippets.yml']));
-		return { name: metadata.name, snippets: parsed.matches };
+		const assets = new Map();
+		for (const id of metadata.assets) {
+			Support.assert(typeof id === 'string' && /^[a-f0-9]{64}$/.test(id) && files[`assets/${id}`], 'Bundle image is missing', 422);
+			let saved = metadata.asset_metadata?.[id];
+			if (!saved && files[`metadata/${id}.json`]) { try { saved = JSON.parse(strFromU8(files[`metadata/${id}.json`])); } catch { Support.assert(false, 'Invalid image metadata', 422); } }
+			const sources = (Array.isArray(saved?.source_urls) ? saved.source_urls : []).filter(source => typeof source === 'string' && source.length <= 2048 && /^https?:\/\//i.test(source) && URL.canParse(source)).slice(-Assets.maxSources);
+			assets.set(id, { asset: await Assets.accepted(files[`assets/${id}`], id), sources, proven: metadata.source_scope === 'library' ? sources : [] });
+		}
+		return { name: metadata.name, snippets: parsed.matches, assets };
 	}
 }

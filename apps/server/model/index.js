@@ -122,7 +122,7 @@ const Snippet = mongoose.model('Snippet', snippetSchema);
 const personalAbbreviationSchema = new mongoose.Schema({ account: { type: objectid, required: true }, user: { type: objectid, required: true }, snippet: { type: String, required: true }, trigger: { type: String, default: null }, revision: { type: Number, default: 0 }, conflicts: { type: [mixed], default: [] } }, { timestamps: true, 'read': 'secondaryPreferred' });
 personalAbbreviationSchema.index({ account: 1, user: 1, snippet: 1 }, { unique: true });
 export const PersonalAbbreviation = mongoose.model('PersonalAbbreviation', personalAbbreviationSchema);
-const snippetAssetSchema = new mongoose.Schema({ account: objectid, id: String, data: { type: Buffer, select: false }, mime_type: String, size: Number, width: Number, height: Number, animated: Boolean, source_urls: [String], staged_by: [objectid], last_referenced_at: Date }, { timestamps: true, 'read': 'secondaryPreferred' });
+const snippetAssetSchema = new mongoose.Schema({ account: objectid, id: String, data: { type: Buffer, select: false }, mime_type: String, size: Number, width: Number, height: Number, animated: Boolean, source_urls: { type: [String], select: false }, sources_by_user: { type: mixed, select: false }, staged_by: [objectid], last_referenced_at: Date }, { timestamps: true, 'read': 'secondaryPreferred' });
 snippetAssetSchema.index({ account: 1, id: 1 }, { unique: true });
 snippetAssetSchema.index({ account: 1, size: 1 });
 snippetAssetSchema.index({ updatedAt: 1, account: 1 });

@@ -37,6 +37,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS recovery(id TEXT PRIMARY KEY,library TEXT,snippet TEXT,data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tui_drafts(id TEXT PRIMARY KEY,identity TEXT NOT NULL,data TEXT NOT NULL);
 			CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,mime_type TEXT NOT NULL,size INTEGER NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,animated INTEGER NOT NULL DEFAULT 0,source_urls TEXT NOT NULL DEFAULT '[]',data BLOB NOT NULL,uploaded INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS library_asset_sources(library TEXT NOT NULL REFERENCES libraries(id) ON UPDATE CASCADE ON DELETE CASCADE,asset TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,urls TEXT NOT NULL,PRIMARY KEY(library,asset));
             CREATE TABLE IF NOT EXISTS snippet_assets(snippet TEXT NOT NULL,asset TEXT NOT NULL,PRIMARY KEY(snippet,asset));
             CREATE INDEX IF NOT EXISTS snippet_asset_asset ON snippet_assets(asset);")?;
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('recovery') WHERE name='reason')",[],|row|row.get::<_,bool>(0))? { connection.execute("ALTER TABLE recovery ADD COLUMN reason TEXT NOT NULL DEFAULT ''",[])?; }
@@ -565,7 +566,10 @@ impl Database {
             self.put_record(library, &record)?;
         }
         self.connection.execute("DELETE FROM base_snippets WHERE (?2 IS NULL AND (library=?1 OR id IN (SELECT id FROM snippets WHERE library=?1))) OR id=?2", params![library,snippet])?;
-        if snippet.is_none() { self.connection.execute("DELETE FROM base_libraries WHERE id=?1", [library])?; }
+        if snippet.is_none() {
+            self.connection.execute("DELETE FROM base_libraries WHERE id=?1", [library])?;
+            self.connection.execute("DELETE FROM library_asset_sources WHERE library=?1", [library])?;
+        }
         self.connection.execute("DELETE FROM recovery WHERE (?2 IS NULL AND (library=?1 OR snippet IN (SELECT id FROM snippets WHERE library=?1))) OR snippet=?2", params![library, snippet])?;
         let mut conflicts = self.meta("conflicts")?.unwrap_or(json!([]));
         if let Some(rows) = conflicts.as_array_mut() { rows.retain(|row| if let Some(id)=snippet {row["snippet"]!=id}else{row["library"]!=library&&!row["snippet"].as_str().is_some_and(|id|purged_ids.contains(id))}); }
@@ -647,9 +651,16 @@ impl Database {
     }
     pub fn export(&self, name: &str, destination: &Path) -> Result<()> {
         let file = self.editor(name)?;
-        self.export_entries(name, &file.entries, destination)
+        self.export_with_sources(name, &file.entries, destination, Some(&file.id))
+    }
+    pub fn export_library(&self, id: &str, destination: &Path) -> Result<()> {
+        let file = self.editor_id(id)?;
+        self.export_with_sources(&file.name, &file.entries, destination, Some(&file.id))
     }
     pub fn export_entries(&self, name: &str, entries: &[Match], destination: &Path) -> Result<()> {
+        self.export_with_sources(name, entries, destination, None)
+    }
+    fn export_with_sources(&self, name: &str, entries: &[Match], destination: &Path, library: Option<&str>) -> Result<()> {
         let manifest = Bridge::export(entries)?;
         let ids: std::collections::BTreeSet<String> = entries.iter().flat_map(|entry| entry.value()["content"]["assets"].as_array().cloned().unwrap_or_default()).filter_map(|id| id.as_str().map(str::to_owned)).collect();
         if !destination.to_string_lossy().ends_with(".typerelay.zip") {
@@ -659,8 +670,15 @@ impl Database {
         ensure!(ids.len() <= 998 && manifest.len() <= 16 * 1048576, "Bundle exceeds import limits");
         let mut metadata = serde_json::Map::new();
         let mut total = manifest.len();
-        for id in &ids { let (asset, bytes) = self.asset(id)?.context("Bundle asset is missing")?; total += bytes.len(); ensure!(total <= 24 * 1048576, "Expanded bundle exceeds 24 MiB"); metadata.insert(id.clone(), asset); }
-        let metadata = serde_json::to_vec(&json!({"version":1,"name":name,"assets":ids,"asset_metadata":metadata}))?;
+        for id in &ids {
+            let (mut asset, bytes) = self.asset(id)?.context("Bundle asset is missing")?;
+            let sources: Option<String> = self.connection.query_row("SELECT urls FROM library_asset_sources WHERE library=?1 AND asset=?2", params![library,id], |row|row.get(0)).optional()?;
+            asset["source_urls"] = sources.map(|urls|serde_json::from_str(&urls)).transpose()?.unwrap_or(json!([]));
+            total += bytes.len();
+            ensure!(total <= 24 * 1048576, "Expanded bundle exceeds 24 MiB");
+            metadata.insert(id.clone(), asset);
+        }
+        let metadata = serde_json::to_vec(&json!({"version":1,"name":name,"assets":ids,"asset_metadata":metadata,"source_scope":"library"}))?;
         ensure!(total + metadata.len() <= 24 * 1048576, "Expanded bundle exceeds 24 MiB");
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -692,6 +710,7 @@ impl Database {
         Bridge::validate(&document.matches)?;
         let ids: std::collections::BTreeSet<String> = document.matches.iter().flat_map(|entry| entry.value()["content"]["assets"].as_array().cloned().unwrap_or_default()).filter_map(|id| id.as_str().map(str::to_owned)).collect();
         let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
+        let mut proven = Vec::new();
         for id in ids {
             let mut bytes = Vec::new();
             archive.by_name(&format!("assets/{id}"))?.take(2 * 1048576 + 1).read_to_end(&mut bytes)?;
@@ -705,9 +724,15 @@ impl Database {
                 expanded += value.len(); ensure!(expanded <= 24 * 1048576, "Expanded bundle exceeds 24 MiB");
                 saved = serde_json::from_str(&value)?;
             }
-            if let Some(sources) = saved["source_urls"].as_array() { ensure!(sources.iter().all(Value::is_string), "Invalid image sources"); asset["source_urls"] = json!(sources); self.put_asset(&asset, &bytes, false)?; }
+            if let Some(sources) = saved["source_urls"].as_array() {
+                ensure!(sources.iter().all(Value::is_string), "Invalid image sources");
+                asset["source_urls"] = json!(sources);
+                self.put_asset(&asset, &bytes, false)?;
+                if metadata["source_scope"] == "library" && !sources.is_empty() { proven.push((id, asset["source_urls"].to_string())); }
+            }
         }
         let imported = self.import(name, &manifest)?;
+        for (asset, sources) in proven { self.connection.execute("INSERT INTO library_asset_sources(library,asset,urls) VALUES(?1,?2,?3)", params![imported.id,asset,sources])?; }
         transaction.commit()?;
         Ok(imported)
     }
@@ -1024,6 +1049,7 @@ impl Database {
                     self.connection.execute("DELETE FROM snippets WHERE library=?1", [&id])?;
                     self.connection.execute("DELETE FROM base_snippets WHERE library=?1", [&id])?;
                     self.connection.execute("DELETE FROM base_libraries WHERE id=?1", [&id])?;
+                    self.connection.execute("DELETE FROM library_asset_sources WHERE library=?1", [&id])?;
                     library["state"] = json!("revoked"); library["permissions"] = json!({"read":false,"edit":false,"manage":false});
                     self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1", params![id,library.to_string()])?;
                 }
@@ -1760,7 +1786,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap(); let db = Database::open(source.path()).unwrap();
         let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
         let id = format!("{:x}", sha2::Sha256::digest(&png));
-        let metadata = json!({"id":id,"mime_type":"image/png","size":png.len(),"width":1,"height":1,"animated":false,"source_urls":[]});
+        let metadata = json!({"id":id,"mime_type":"image/png","size":png.len(),"width":1,"height":1,"animated":false,"source_urls":["https://private.test/hash-only.png"]});
         db.put_asset(&metadata, &png, false).unwrap();
         let file = db.create("Rich").unwrap();
         let markdown = format!("# Hello\n\n<img src=\"typerelay-asset:{id}\" alt=\"dot\">");
@@ -1771,10 +1797,29 @@ mod tests {
         assert!(!yaml.parent().unwrap().exists());
         let bundle = source.path().join("rich.typerelay.zip");
         db.export("Rich", &bundle).unwrap();
+        let urls = |path: &Path| {
+            let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+            let manifest: Value = serde_json::from_reader(archive.by_name("bundle.json").unwrap()).unwrap();
+            manifest["asset_metadata"][&id]["source_urls"].clone()
+        };
+        assert_eq!(urls(&bundle), json!([]));
+        let proven = json!(["https://portable.test/library.png"]);
+        db.connection.execute("INSERT INTO library_asset_sources(library,asset,urls) VALUES(?1,?2,?3)", params![file.id,id,proven.to_string()]).unwrap();
+        let bundle = source.path().join("scoped.typerelay.zip");
+        db.export("Rich", &bundle).unwrap();
+        assert_eq!(urls(&bundle), proven);
+        let unrelated = db.create("Unrelated").unwrap();
+        db.edit(&unrelated, None, Some(Match { trigger: "unrelated".into(), ..entry.clone() })).unwrap();
+        let unrelated_bundle = source.path().join("unrelated.typerelay.zip");
+        db.export("Unrelated", &unrelated_bundle).unwrap();
+        assert_eq!(urls(&unrelated_bundle), json!([]));
         let destination = tempfile::tempdir().unwrap(); let target = Database::open(destination.path()).unwrap();
         let imported = target.import_bundle("Imported", &bundle).unwrap();
         assert_eq!(imported.entries, vec![entry]);
         assert_eq!(target.asset(&id).unwrap().unwrap().1, png);
+        let reexport = destination.path().join("reexport.typerelay.zip");
+        target.export_library(&imported.id, &reexport).unwrap();
+        assert_eq!(urls(&reexport), proven);
         assert!(std::fs::metadata(bundle).unwrap().len() < 100_000);
     }
 

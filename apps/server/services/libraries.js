@@ -468,7 +468,7 @@ export class Libraries {
 				const conflict = await Conflict.findOne({ _id: Support.id(conflictId), account: ctx.account, resolved: false }).lean();
 				if (conflict) { await Libraries.get(ctx, String(conflict.library), null, true); input[Libraries.conflictValue] = await Libraries.prepared(ctx, conflict.local); }
 			}
-			await Libraries.stage(ctx, input, budget);
+			if (options.prepare) await options.prepare(ctx, budget); else await Libraries.stage(ctx, input, budget);
 		}
 		let result;
 		const requested = ctx;
@@ -804,7 +804,7 @@ export class Libraries {
 			const locations = new Map(candidates.length ? (await Snippet.find({ account: ctx.account, id: { $in: [...new Set(candidates.map(item => item.id))] } }).select('id library').session(session).read('primary').lean()).map(record => [record.id, String(record.library)]) : []);
 			const departures = [...new Map(candidates.filter(item => locations.has(item.id) && locations.get(item.id) !== item.library).map(item => [item.library + ':' + item.id, item])).values()];
 			const assetIds = [...new Set([...libraries.flatMap(library => library.records || []).flatMap(record => record.content?.type === 'rich_text' ? record.content.assets : []), ...conflicts.flatMap(conflict => [conflict.local, conflict.base, conflict.server].flatMap(value => value?.content?.type === 'rich_text' ? value.content.assets : []))])];
-			const assets = assetIds.length ? await SnippetAsset.find({ account: ctx.account, id: { $in: assetIds } }).select('id mime_type size width height animated source_urls').session(session).read('primary').lean() : [];
+			const assets = assetIds.length ? (await SnippetAsset.find({ account: ctx.account, id: { $in: assetIds } }).select(Assets.metadataFields + ' ' + Assets.sourceField(ctx.user)).session(session).read('primary').lean()).map(asset => Assets.metadata(asset, Assets.ownedSources(ctx, asset))) : [];
 			result = { ...(personal ? { personal_abbreviations: await Libraries.personalState(ctx, session), capabilities: { personal_abbreviations: 1 } } : {}), protocol: 6, resync, departures, purged, cursor: account.sequence, accessible: visible.map(library => String(library._id)), libraries, assets, tombstones, conflicts, trash: await Libraries.trash(ctx, session) };
 		}, { readConcern: { level: 'snapshot' } });
 		return result;

@@ -829,7 +829,16 @@ test('native image source merges are idempotent, visible in sync and isolated by
 	await Assets.mergeSources(ctx, image.id, sources);
 	await Assets.mergeSources(ctx, image.id, sources);
 	const body = { name: 'Sources', snippets: [{ trigger: 'image', content: { version: 2, type: 'rich_text', markdown: `![](typerelay-asset:${image.id})`, variables: {} } }] };
-	await Libraries.mutate(ctx, randomUUID(), body, async (fresh, session) => ({ library: await Libraries.create(fresh, body, session) }));
+	const { library } = await Libraries.mutate(ctx, randomUUID(), body, async (fresh, session) => ({ library: await Libraries.create(fresh, body, session) }));
+	const reader = await Fixture.user('member', ctx.account);
+	await Fixture.settings(ctx, library, { members: [reader.user], editable: false });
+	await SnippetAsset.updateOne({ account: ctx.account, id: image.id }, { $set: { source_urls: ['https://legacy.test/private.png'] } });
+	assert.deepEqual((await Assets.get(reader, image.id)).source_urls, []);
+	assert.deepEqual((await Libraries.download(reader, 0)).assets.find(asset => asset.id === image.id).source_urls, []);
+	assert.deepEqual((await Assets.presence(reader, [image.id])).assets[0].source_urls, []);
+	const readerUrls = ['https://reader.test/local.png'];
+	await Assets.mergeSources(reader, image.id, readerUrls);
+	assert.deepEqual((await Assets.get(reader, image.id)).source_urls, readerUrls);
 	assert.deepEqual((await Assets.presence(ctx, [image.id])).assets[0].source_urls, sources);
 	assert.deepEqual((await Libraries.download(ctx, 0)).assets.find(asset => asset.id === image.id).source_urls, sources);
 	assert.deepEqual((await Assets.get(ctx, image.id)).source_urls, sources);
