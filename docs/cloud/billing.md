@@ -15,7 +15,7 @@ Both paid plans start at one purchased seat. Pending invitations reserve seats. 
 
 Scheduled reductions reserve the future capacity immediately. Cancel a scheduled change in Subscription before choosing another plan or seat count. Stripe confirms upgrades using the exact plan and seat count selected in TypeRelay. The general customer portal manages invoices, payment details, billing details, and cancellation; plan and seat selection starts in TypeRelay.
 
-Opening Checkout reserves its selected capacity during a trial. Finish the existing checkout or cancel it in Subscription before choosing another quantity. An expired checkout releases its reservation when Stripe reports its expiration.
+Opening Checkout reserves its selected capacity during a trial. Finish the existing checkout or cancel it in Subscription before choosing another quantity. The reservation also clears if checkout expires or its subscription is canceled or expires before activation. You can then start a new checkout.
 
 If retained memberships exceed a plan's capacity, the owner and earliest members within that capacity keep access. Other memberships remain stored and regain access when enough seats become available; a Pro trial never activates more than five people.
 

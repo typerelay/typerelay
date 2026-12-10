@@ -93,7 +93,7 @@ On NadaMini, backend development uses `dbh-run`. Run `dbh-run urls` for the curr
 
 ## Keyboards
 
-The containing app publishes an atomic snapshot. Its generation is derived from content rather than SQLite connection-local counters. Keyboard insertion checks the generation again, rejecting stale selections. Revoked libraries are removed on the next successful sync; a rejected refresh token suspends the keyboard snapshot. Offline devices cannot learn about server revocation immediately.
+The containing app publishes an atomic snapshot. Its generation is derived from content rather than SQLite connection-local counters. The keyboard reloads its snapshot if sync changes the generation during search. Insertion rejects a selection made from an older snapshot. Revoked libraries are removed on the next successful sync; a rejected refresh token suspends the keyboard snapshot. Offline devices cannot learn about server revocation immediately.
 
 iOS reads the App Group snapshot without requesting Full Access. The extension never opens the app database, writes shared files or performs network requests. iOS keyboard insertions do not contribute to usage statistics because shared-container writes require Full Access. Copies from the main app still count. See [Apple’s keyboard access rules](https://developer.apple.com/documentation/uikit/configuring-open-access-for-a-custom-keyboard). Its keys type into the destination app; an exact, unique bare abbreviation expands immediately. Partial or ambiguous abbreviations appear above the keys. Tap the magnifier to search or All to browse snippets. Both keep the keys available. The results area grows as needed and shows a message when no snippets match. Tap Back to return to typing. Direct insertion uses plain text; secure fields and apps rejecting third-party keyboards use the system keyboard. Physical-device verification of read-only App Group access is required.
 
@@ -101,7 +101,7 @@ Android uses an `InputMethodService`. Ordinary keys commit to the destination fi
 
 Keyboards render templates locally without embedding image binaries into HTML/RTF. Images stay in separate snapshot files, preventing large rich snippets from unnecessarily exhausting keyboard memory. The main app provides rich clipboard output and supports image files, remote-image import and refresh. New remote images require a connection; already-cached images work offline.
 
-Desktop Enter actions remain preserved in content but block mobile insertion/copy with an explanation. Mobile expansion uses bare abbreviations without the desktop prefix. The keyboard verifies the destination context before replacing typed text; snippets with prompted fields wait until those fields are complete. Libraries are managed in the web/desktop app.
+Desktop Enter actions remain preserved in content but block mobile insertion/copy with an explanation. Mobile expansion uses bare abbreviations without the desktop prefix. A selection from manual browse or search inserts at the cursor. The keyboard verifies a typed abbreviation before replacing it; snippets with prompted fields wait until those fields are complete. Libraries are managed in the web/desktop app.
 
 The app uses React subscriptions with Pug-rendered fragments, including the existing rich-text and template editor partials. Mutations reconcile individual snippet rows by stable IDs; they preserve filters, focus, scroll and open editor drafts. No full-page or surrounding-panel reload runs after saves or sync.
 

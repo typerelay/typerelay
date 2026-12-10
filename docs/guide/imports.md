@@ -13,7 +13,7 @@ Imports always create private libraries and never replace a matching name. A num
 
 | Format | Status | Notes |
 | --- | --- | --- |
-| TypeRelay bundle | Supported | ZIP manifest plus deduplicated images; preserves rich Markdown, raw HTML, variables, asset hashes and remote-source metadata |
+| TypeRelay bundle | Supported | ZIP manifest plus deduplicated images; preserves rich Markdown, raw HTML, variables, asset hashes and library-specific remote image sources |
 | TypeRelay YAML | Supported | Preserves Text, Rich text without images, Code, Template variables, titles, abbreviations and code language |
 | SnippetsLab JSON library export | Supported | Folders become libraries; fragments become separate snippets; tags, smart groups, shortcuts, pinning and notes are omitted with warnings |
 | Raycast JSON | Supported | Names, text and optional keywords; placeholders remain literal Code marked Needs review, without an abbreviation |
@@ -41,7 +41,9 @@ typerelay export "Imported" ./imported.typerelay.zip
 typerelay import bundle ./imported.typerelay.zip --name "Imported bundle"
 ```
 
-Export refuses to overwrite an existing destination. Use YAML for snippets without binary assets. If a library contains an image, use a `.typerelay.zip` destination. The desktop exporter checks this before writing the file. Editing an export does not synchronize changes or alter the SQLite database. Import it as a new library if you want those changes in TypeRelay.
+Export refuses to overwrite an existing destination. Use YAML for snippets without binary assets. If a library contains an image, use a `.typerelay.zip` destination. The desktop exporter checks this before writing the file. An export includes a remote image URL only when TypeRelay can associate it with both you and the exported library. Images with older, unscoped URLs still export as files.
+
+Editing an export does not synchronize changes or alter the SQLite database. Import it as a new library if you want those changes in TypeRelay.
 
 ## Conflicting abbreviations
 
