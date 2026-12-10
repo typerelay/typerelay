@@ -742,7 +742,10 @@ impl Database {
                 ensure!(sources.iter().all(Value::is_string), "Invalid image sources");
                 asset["source_urls"] = json!(sources);
                 self.put_asset(&asset, &bytes, false)?;
-                if metadata["source_scope"] == "library" && Self::valid_library_sources(&asset["source_urls"]) { proven.push((id, asset["source_urls"].to_string())); }
+                if metadata["source_scope"] == "library" {
+                    let urls = Self::new_asset_sources(&asset["source_urls"], &Value::Null);
+                    if !urls.is_empty() { proven.push((id, json!(urls).to_string())); }
+                }
             }
         }
         let imported = self.import(name, &manifest)?;
@@ -778,7 +781,8 @@ impl Database {
             let (id, urls) = row?;
             if !asset_ids.contains(id.as_str()) { continue; }
             let urls: Value = serde_json::from_str(&urls)?;
-            if Self::valid_library_sources(&urls) { sources.insert(id, urls); }
+            let urls = Self::new_asset_sources(&urls, &Value::Null);
+            if !urls.is_empty() { sources.insert(id, json!(urls)); }
         }
         let mut body = json!({"operation_id":Uuid::new_v4().to_string(),"name":name,"snippets":records});
         if !sources.is_empty() { body["library_asset_sources"] = Value::Object(sources); }
@@ -790,9 +794,6 @@ impl Database {
     fn record_assets(records: &[Value]) -> std::collections::BTreeSet<&str> {
         records.iter().flat_map(|record| record["content"]["assets"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect()
     }
-    fn valid_library_sources(urls: &Value) -> bool {
-        urls.as_array().is_some_and(|urls| !urls.is_empty() && urls.len() <= 10 && urls.iter().all(|url| url.as_str().is_some_and(|url| url.len() <= 2048 && url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))))
-    }
     fn apply_library_asset_sources(&self, response: &Value) -> Result<()> {
         let bindings: std::collections::BTreeMap<_,_> = response["assets"].as_array().into_iter().flatten().filter_map(|asset| Some((asset["id"].as_str()?, asset["library_source_urls"].as_object()?))).collect();
         if bindings.is_empty() { return Ok(()); }
@@ -800,8 +801,10 @@ impl Database {
             let Some(id) = library["_id"].as_str() else { continue; };
             let Some(records) = library["records"].as_array() else { continue; };
             for asset in Self::record_assets(records) {
-                let Some(urls) = bindings.get(asset).and_then(|by_library| by_library.get(id)).filter(|urls| Self::valid_library_sources(urls)) else { continue; };
-                self.connection.execute("INSERT INTO library_asset_sources(library,asset,urls) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM assets WHERE id=?2) AND EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND json_extract(data,'$.state') IN ('active','trashed')) ON CONFLICT(library,asset) DO UPDATE SET urls=excluded.urls", params![id,asset,urls.to_string()])?;
+                let Some(urls) = bindings.get(asset).and_then(|by_library| by_library.get(id)) else { continue; };
+                let urls = Self::new_asset_sources(urls, &Value::Null);
+                if urls.is_empty() { continue; }
+                self.connection.execute("INSERT INTO library_asset_sources(library,asset,urls) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM assets WHERE id=?2) AND EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND json_extract(data,'$.state') IN ('active','trashed')) ON CONFLICT(library,asset) DO UPDATE SET urls=excluded.urls", params![id,asset,json!(urls).to_string()])?;
             }
         }
         Ok(())

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import express from 'express';
 import { strToU8, zipSync } from 'fflate';
-import { mongoose, Account, Library, User, Member, Integration, IntegrationToken, ApiAudit, OAuthClient, Migration, Operation } from '../model/index.js';
+import { mongoose, Account, Library, User, Member, Integration, IntegrationToken, ApiAudit, OAuthClient, Migration, Operation, SnippetAsset } from '../model/index.js';
 import { Support } from '../services/support.js';
 import { Auth } from '../services/auth.js';
 import { Libraries } from '../services/libraries.js';
@@ -43,7 +43,10 @@ test('bundle import rechecks its grant after archive preparation', async t => {
 	const { token, grant } = await Auth.createIntegration(ApiFixture.owner, { name: 'Revoked during bundle import' });
 	const operation = randomUUID();
 	const name = 'Revoked bundle ' + operation;
-	const bytes = zipSync({ 'bundle.json': strToU8(JSON.stringify({ version: 1, name, assets: [] })), 'snippets.yml': strToU8('matches: []') });
+	const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+	const id = Support.hash(image);
+	const manifest = `matches:\n- type: rich_text\n  replace: '![](typerelay-asset:${id})'\n`;
+	const bytes = zipSync({ 'bundle.json': strToU8(JSON.stringify({ version: 1, name, assets: [id] })), 'snippets.yml': strToU8(manifest), [`assets/${id}`]: image });
 	const parse = Bundles.parse;
 	t.mock.method(Bundles, 'parse', async input => {
 		const bundle = await parse(input);
@@ -55,6 +58,7 @@ test('bundle import rechecks its grant after archive preparation', async t => {
 	assert.deepEqual(await response.json(), { error: 'Integration revoked or scope removed' });
 	assert.equal(await Library.countDocuments({ account: grant.account, name }), 0);
 	assert.equal(await Operation.countDocuments({ account: grant.account, operation }), 0);
+	assert.equal(await SnippetAsset.countDocuments({ account: grant.account, id }), 0);
 });
 
 test('public authentication is separate from desktop and scope-limited; no token hashes returned', async () => {
