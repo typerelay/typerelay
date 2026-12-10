@@ -135,10 +135,19 @@ export class Billing {
 		return capacity;
 	}
 
+	static async activeLibraryIds(accountId, session) {
+		const libraries = await Support.transactionRead(Library.find({ account: accountId, state: 'active' }).select('_id').session(session || null).lean(), session);
+		return libraries.map(library => library._id);
+	}
+
+	static snippetCount(accountId, libraryIds, session) {
+		return Snippet.countDocuments({ account: accountId, library: { $in: libraryIds }, state: 'active' }).session(session || null);
+	}
+
 	static async usage(accountId, session = null) {
-		const activeLibraries = await Support.transactionRead(Library.find({ account: accountId, state: 'active' }).select('_id').session(session || null).lean(), session);
+		const activeLibraries = await Billing.activeLibraryIds(accountId, session);
 		const [snippets, people, invitations, machines] = await Promise.all([
-			Snippet.countDocuments({ account: accountId, library: { $in: activeLibraries.map(library => library._id) }, state: 'active' }).session(session || null),
+			Billing.snippetCount(accountId, activeLibraries, session),
 			Member.countDocuments({ account: accountId }).session(session || null),
 			Ticket.countDocuments({ account: accountId, kind: 'invite', 'data.pending_sends': { $ne: 0 }, expires: { $gt: new Date() } }).session(session || null),
 			Device.countDocuments({ account: accountId, revoked: false, client_type: { $ne: 'browser' } }).session(session || null),
@@ -165,9 +174,9 @@ export class Billing {
 	}
 
 	static async assertResourceIncrease(ctx, resource, increase, session = null) {
-		if (!increase) return;
-		const usage = await Billing.usage(ctx.account, session);
-		Billing.assertLimit(ctx, resource, usage[resource], increase);
+		if (increase <= 0 || !ctx.entitlements?.limits?.[resource]) return;
+		const count = resource === 'libraries' ? Library.countDocuments({ account: ctx.account, state: 'active' }).session(session) : Billing.snippetCount(ctx.account, await Billing.activeLibraryIds(ctx.account, session), session);
+		Billing.assertLimit(ctx, resource, await Support.transactionRead(count, session), increase);
 	}
 
 	static async assertDeviceEnrollment(ctx, session = null, client = 'typerelay-desktop') {
@@ -693,10 +702,22 @@ export class Billing {
 		account.billing.revision = revision + 1;
 	}
 
+	// A pending paid checkout must not consume the remaining no-card trial.
+	static async keepTrial(account, subscription, options) {
+		const terminal = Billing.terminalSubscription(subscription.status);
+		if ((!terminal && subscription.status !== 'incomplete') || !Billing.baseEntitlements(account).trial) return false;
+		if (terminal) {
+			await Billing.releaseSubscriptionCheckout(account, subscription, options);
+			if (account.billing.stripe_subscription_id === subscription.id) await Account.updateOne({ _id: account._id, 'billing.stripe_subscription_id': subscription.id, 'billing.trial_source': 'no_card' }, { $unset: { 'billing.stripe_subscription_id': '' }, $inc: { 'billing.revision': 1 } });
+		}
+		return true;
+	}
+
 	static async applySubscription(account, subscription, options = {}) {
 		const item = Billing.validateSubscription(account, subscription);
 		const plan = Billing.planFromSubscription(subscription);
 		if (plan === 'free') return account;
+		if (await Billing.keepTrial(account, subscription, options)) return account;
 		if (account.billing?.stripe_subscription_id !== subscription.id && Billing.terminalSubscription(subscription.status)) {
 			await Billing.releaseSubscriptionCheckout(account, subscription, options);
 			return account;
@@ -764,9 +785,17 @@ export class Billing {
 			if (account.billing?.stripe_subscription_id && account.billing.stripe_subscription_id !== object.id) return { handled: false };
 			const current = await stripe.subscriptions.retrieve(object.id);
 			await Billing.applySubscription(account, current, { stripe });
-		} else if (event.type === 'customer.subscription.deleted' && !Billing.isFreeSubscription(object)) {
+		} else if (event.type === 'customer.subscription.deleted' && Billing.isFreeSubscription(object)) {
+			if (account.billing?.stripe_free_subscription_id !== object.id) return { handled: false };
+			Billing.validateSubscription(account, object);
+			const current = { _id: account._id, 'deletion.requested_at': null, 'billing.stripe_free_subscription_id': object.id };
+			const result = await Account.updateOne({ ...current, plan: 'free', 'billing.free_restore_at': null }, { $unset: { 'billing.stripe_free_subscription_id': '' }, $set: { 'billing.free_restore_from': object.id, 'billing.free_restore_at': new Date() }, $inc: { 'billing.revision': 1 } });
+			// A paid upgrade or an existing restore owns the next action. Only remove the old receipt.
+			if (!result.matchedCount) await Account.updateOne({ ...current, $or: [{ plan: { $ne: 'free' } }, { 'billing.free_restore_at': { $type: 'date' } }] }, { $unset: { 'billing.stripe_free_subscription_id': '' } });
+		} else if (event.type === 'customer.subscription.deleted') {
 			if (account.billing?.stripe_subscription_id !== object.id && (!account.billing?.checkout?.session_id || object.metadata?.catalog !== Billing.catalogName || object.metadata?.account_id !== String(account._id))) return { handled: false };
 			Billing.validateSubscription(account, object);
+			if (await Billing.keepTrial(account, { ...object, status: 'canceled' }, { stripe })) return { handled: true };
 			await Billing.releaseSubscriptionCheckout(account, object, { stripe });
 			if (account.billing?.stripe_subscription_id !== object.id) return { handled: false };
 			const now = new Date();

@@ -853,3 +853,52 @@ test('moving legacy included seats to fewer per-user seats waits for renewal and
 	assert.deepEqual(released, ['sched_migrate']);
 	assert.equal((await Billing.account(account._id)).billing.scheduled_change, null);
 });
+
+test('Free cancellation queues one replacement and preserves paid activation and newer restore claims', async () => {
+	const owner = await Account.create({ name: 'Free tracking', plan: 'free', billing: { stripe_customer_id: 'cus_free_cancel', stripe_free_subscription_id: 'sub_free_1' } });
+	const free = { id: 'sub_free_1', customer: 'cus_free_cancel', status: 'canceled', metadata: Billing.metadata(owner, 'free'), items: { data: [{ price: { id: 'price_free' } }] } };
+	const event = { type: 'customer.subscription.deleted', data: { object: free } };
+	await Billing.handleWebhook(null, null, { event, stripe: {} });
+	const queued = await Account.findById(owner._id).select('+billing.stripe_free_subscription_id +billing.free_restore_from').lean();
+	assert.equal(queued.billing.stripe_free_subscription_id, undefined);
+	assert.equal(queued.billing.free_restore_from, free.id);
+	assert.ok(queued.billing.free_restore_at instanceof Date);
+	let created = 0;
+	const stripe = { prices: Fixture.prices, subscriptions: { list: async () => ({ data: [] }), create: async (_, opts) => { assert.equal(opts.idempotencyKey, 'typerelay-free-' + owner._id + '-' + free.id); created++; return { id: 'sub_free_2' }; } } };
+	await Billing.restoreFreeSubscription(owner._id, queued.billing.free_restore_at, { stripe });
+	await Billing.handleWebhook(null, null, { event, stripe });
+	const restored = await Billing.account(owner._id, null, true);
+	assert.equal(created, 1);
+	assert.equal(restored.billing.stripe_free_subscription_id, 'sub_free_2');
+	assert.equal(restored.billing.free_restore_at, undefined);
+	free.id = 'sub_free_2';
+	await Account.updateOne({ _id: owner._id }, { $set: { 'billing.free_restore_from': 'sub_paid_cancel', 'billing.free_restore_at': new Date() } });
+	await Billing.handleWebhook(null, null, { event, stripe });
+	const claim = await Account.findById(owner._id).select('+billing.stripe_free_subscription_id +billing.free_restore_from').lean();
+	assert.equal(claim.billing.free_restore_from, 'sub_paid_cancel');
+	assert.equal(claim.billing.stripe_free_subscription_id, undefined);
+	await Account.updateOne({ _id: owner._id }, { $set: { plan: 'pro', 'billing.stripe_free_subscription_id': free.id, 'billing.status': 'active', 'billing.free_restore_at': null } });
+	await Billing.handleWebhook(null, null, { event, stripe });
+	assert.equal((await Billing.account(owner._id, null, true)).billing.free_restore_at, null);
+});
+
+test('over-cap snippets can be edited and deleted, while only capped growth counts snippets', async t => {
+	const account = await Account.create({ name: 'Quota edits', plan: 'pro', billing: { status: 'active' } });
+	await Member.create({ account: account._id, user: Fixture.owner._id, role: 'owner' });
+	const ctx = await Fixture.context(account);
+	const count = t.mock.method(Billing, 'snippetCount');
+	const wide = t.mock.method(Billing, 'usage', () => { throw new Error('Unexpected account-wide usage query'); });
+	const { library } = await Libraries.mutate(ctx, randomUUID(), {}, async (fresh, session) => ({ library: await Libraries.create(fresh, { name: 'Quota', snippets: [{ trigger: 'one', replace: 'one' }, { trigger: 'two', replace: 'two' }] }, session) }));
+	assert.equal(count.mock.callCount(), 0);
+	await Account.updateOne({ _id: account._id }, { $set: { plan: 'free', 'admin_override.limits.snippets': 1 } });
+	let revision = library.revision;
+	const upload = changes => Libraries.mutate(ctx, randomUUID(), {}, (fresh, session) => Libraries.upload(fresh, library._id, { base_revision: revision, changes }, session));
+	const [one, two] = library.snippets;
+	await upload([{ id: one.id, base_revision: one.revision, value: { trigger: 'one', replace: 'edited' } }]);
+	revision++;
+	await assert.rejects(upload([{ id: randomUUID(), base_revision: null, value: { trigger: 'new', replace: 'new' } }]), error => error.code === 'plan_limit');
+	await upload([{ id: two.id, base_revision: two.revision, value: null }]);
+	assert.equal(count.mock.callCount(), 1);
+	assert.equal(wide.mock.callCount(), 0);
+	assert.equal(await Snippet.countDocuments({ account: account._id, state: 'active' }), 1);
+});

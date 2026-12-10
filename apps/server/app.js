@@ -250,6 +250,7 @@ export class Server {
 		});
 		app.post('/api/v2/billing/checkout', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
+			await Security.assertConfirmed(req.ctx.user, 'starting paid checkout');
 			const user = await Billing.owner(req.ctx.account);
 			const origin = Server.requestOrigin(req);
 			res.json({ url: await Billing.checkout(req.ctx.account, user, req.body, { successUrl: `${origin}/billing/success?session_id={CHECKOUT_SESSION_ID}`, cancelUrl: `${origin}/#settings-subscription` }) });
