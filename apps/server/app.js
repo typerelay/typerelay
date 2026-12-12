@@ -192,6 +192,7 @@ export class Server {
 			const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at ? Billing.memberAllowed(account, memberships.find(member => String(member.account) === String(account._id))) : false));
 			const accounts = records.filter((account, index) => allowed[index]);
 			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount ? accounts[0] : null);
+			if (!account && req.query.invite && !req.boundAccount && !req.session.sso) return res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).render('team-invite', { token: Support.text(req.query.invite, 256), operation: Support.token() });
 			Support.assert(account, 'Account access denied', 403);
 			const ctx = await Security.context(req, String(account._id));
 			req.ctx = ctx;
@@ -205,6 +206,13 @@ export class Server {
 		});
 		app.get('/snippet-assets/:account/:id', async (req, res) => { const ctx = await Security.context(req, req.params.account); const asset = await Assets.get(ctx, req.params.id, true); res.set({ 'Content-Type': asset.mime_type, 'Content-Length': String(asset.size), ETag: `"${asset.id}"`, 'Cache-Control': 'private, max-age=31536000, immutable' }).send(asset.data); });
 		app.use('/api/v1', (req, res) => res.status(426).json({ error: 'Upgrade TypeRelay: rich text requires sync protocol 6', protocol: 6 }));
+		app.post('/api/v2/team/accept', async (req, res, next) => {
+			if (req.headers.authorization || req.headers['x-account-id']) return next();
+			Support.assert(req.session.user, 'Sign in required', 401);
+			Support.assert(!req.session.sso && !req.boundAccount, 'Sign in with password, Magic Link or passkey on the main site to accept account invitations', 403);
+			const result = await mongoose.connection.transaction(session => Team.join(req.session.user, req.body || {}, session));
+			res.json({ ...result, redirect: '/?account=' + result.account });
+		});
 		app.use('/api/v2', async (req, res, next) => {
 			if (req.headers.authorization && req.headers['x-typerelay-sync-protocol'] !== '6') return res.status(426).json({ error: 'Upgrade TypeRelay: rich text requires sync protocol 6', protocol: 6 });
 			req.ctx = req.headers.authorization ? await Auth.bearer(req.headers.authorization.replace(/^Bearer /, '')) : await Security.context(req, req.headers['x-account-id']);
@@ -346,7 +354,7 @@ export class Server {
 		app.get('/api/v2/team', async (req, res) => res.json(await Team.list(req.ctx)));
 		app.post('/api/v2/team/members', async (req, res) => { const result = await Team.add(req.ctx, req.body); res.json({ ...result, html: Support.render('./views/ajax/member.pug', { member: result.member, ctx: req.ctx, viewerAvatarStyle: (await User.findById(req.ctx.user).select('avatar_style').lean()).avatar_style }) }); });
 		app.post('/api/v2/team/invitations', async (req, res) => res.json(await Team.invite(req.ctx, req.body.email)));
-		app.delete('/api/v2/team/invitations/:id', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Ticket.deleteOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite' }); res.json({ deleted: req.params.id }); });
+		app.delete('/api/v2/team/invitations/:id', async (req, res) => { await Team.adminWrite(req.ctx, session => Ticket.deleteOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite' }, { session })); res.json({ deleted: req.params.id }); });
 		app.post('/api/v2/team/accept', async (req, res) => { Support.assert(req.ctx.sso_revision == null, 'Sign in with password, Magic Link or passkey to accept account invitations', 403); res.json(await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.accept(ctx, req.body.token, session))); });
 		app.patch('/api/v2/team/members/:id', async (req, res) => res.json(await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.member(ctx, req.params.id, req.body, session))));
 		app.post('/api/v2/team/groups', async (req, res) => { const result = await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.group(ctx, null, req.body, session)); const team = await Team.list(req.ctx); res.json({ ...result, html: Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }) }); });

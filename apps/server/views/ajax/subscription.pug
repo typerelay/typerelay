@@ -4,7 +4,7 @@
 		.alert.alert-secondary Billing is managed only by the hosted TypeRelay service.
 	else
 		- const teamFeatures = whiteLabelEnabled ? 'Everything in Pro, white-label branding, and custom domains.' : 'Everything in Pro.'
-		if account.billing && account.billing.checkout && account.billing.checkout.plan
+		if !needsPayment && account.billing && account.billing.checkout && account.billing.checkout.plan
 			.alert.alert-info
 				span= `Checkout is open for ${account.billing.checkout.seat_quantity} ${plans[account.billing.checkout.plan].name} seats. Finish checkout or cancel it to choose a different quantity.`
 				if canManageBilling
@@ -13,6 +13,8 @@
 			.alert.alert-info
 				span Your Pro trial is active. 
 				strong= trialText
+		else if needsPayment
+			.alert.alert-warning Your subscription needs payment. Check your invoices and payment method in Stripe.
 		else if billingStatus === 'past_due'
 			.alert.alert-warning Payment is past due. Update the payment method to retain paid features.
 		else if plan === 'free'
@@ -44,14 +46,16 @@
 						td= `${usage.people + usage.invitations} / ${seatCapacity || 'Unlimited'}`
 		if canManageBilling
 			.d-flex.flex-wrap.justify-content-end.gap-3.mb-5
-				if isTrialing || plan === 'free'
+				if needsPayment
+					button.btn.btn-primary.btn-sm(type="button" data-billing-portal) Review payment in Stripe
+				else if isTrialing || plan === 'free'
 					if trialAvailable
 						button.btn.btn-outline-primary.btn-sm(type="button" data-start-trial) Start 7-day Pro trial
 					button.btn.btn-primary.btn-sm(type="button" data-checkout-plan="pro")= `Choose Pro — ${prices.pro}/user/month`
 					button.btn.btn-outline-primary.btn-sm(type="button" data-checkout-plan="team")= `Choose Team — ${prices.team}/user/month`
 				else
 					button.btn.btn-outline-secondary.btn-sm(type="button" data-billing-portal) Manage billing, invoices, or cancellation
-			if !isTrialing && plan !== 'free'
+			if !needsPayment && !isTrialing && plan !== 'free'
 				form#subscription-seats-form.card.p-3.mb-5(data-billing-change data-plan=plan)
 					h3.h6.fw-bold= `${plans[plan].name} seats`
 					p.text-muted= `${prices[plan]} per user each month, including the owner. Pending invitations reserve seats.`
@@ -69,7 +73,7 @@
 					.d-flex.justify-content-between
 						button.btn.btn-outline-secondary.btn-sm(type="reset") Cancel
 						button.btn.btn-primary.btn-sm(type="submit")= target === 'pro' ? 'Change at renewal' : 'Continue in Stripe'
-			else
+			else if !needsPayment
 				each target in ['pro', 'team']
 					form.card.p-3.mb-5(id=`checkout-${target}-form` data-billing-checkout data-plan=target hidden)
 						h3.h6.fw-bold= `${plans[target].name} — ${prices[target]}/user/month`

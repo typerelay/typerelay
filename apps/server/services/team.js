@@ -14,12 +14,19 @@ export class Team {
 		const users = await User.find({ _id: { $in: members.map(member => member.user) } }).select(Team.profileFields).lean();
 		return { invitations: Support.admin(ctx) ? await Ticket.find({ account: ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email expires').lean() : [], members: members.map(member => ({ ...member, profile: users.find(user => Support.equal(user._id, member.user)) })), groups: await Group.find({ account: ctx.account }).lean() };
 	}
+	static async adminWrite(ctx, action) {
+		return AccountAccess.write(ctx.account, async session => {
+			const actor = await Support.context(ctx.user, ctx.account, session);
+			Support.assert(Support.admin(actor), 'Admin required', 403);
+			return action(session);
+		});
+	}
 	static async invite(ctx, email) {
 		Support.assert(Support.admin(ctx), 'Admin required', 403);
 		await Security.assertConfirmed(ctx.user, 'adding team members');
 		email = Support.text(email, 254).toLowerCase();
 		Support.assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Invalid email');
-		const { token, invitation, pending } = await AccountAccess.write(ctx.account, async session => {
+		const { token, invitation, pending } = await Team.adminWrite(ctx, async session => {
 			const user = await Support.transactionRead(User.findOne({ email }).select('_id').lean(), session);
 			Support.assert(!user || !await Support.transactionRead(Member.exists({ account: ctx.account, user: user._id }), session), 'User is already a member of this account', 409);
 			const filter = { account: ctx.account, kind: 'invite', email };
@@ -57,7 +64,7 @@ export class Team {
 		Support.assert(typeof body.send_welcome_email === 'boolean', 'Choose whether to send an email');
 		await Security.assertConfirmed(ctx.user, 'adding team members');
 		const email = Security.email(body.email);
-		const result = await AccountAccess.write(ctx.account, async session => {
+		const result = await Team.adminWrite(ctx, async session => {
 			await Ticket.deleteMany({ account: ctx.account, kind: 'invite', email }, { session });
 			await Billing.assertSeatCapacity(ctx, 1, session);
 			let user = await User.findOneAndUpdate({ email, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).select(Team.profileFields).lean();
@@ -79,6 +86,21 @@ export class Team {
 			const account = await Account.findById(ctx.account).select('name').lean();
 			await AdminSettings.send('team-member-added', result.member.profile.email, { url: Auth.origin + '/login', name: result.member.profile.name, tenantName: account?.name || 'your team' }).catch(error => console.error(`Team member email failed: ${error.message}`));
 		}
+		return result;
+	}
+	// A user removed from their only team has no current account for a library operation receipt.
+	static async join(user, { token, operation_id }, session) {
+		Support.assert(typeof operation_id === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(operation_id), 'Stable operation ID required');
+		const hash = Support.hash('team-accept:' + user + ':' + operation_id);
+		const fingerprint = Support.hash(Support.text(token, 256));
+		const receipt = await Support.transactionRead(Ticket.findOne({ hash, kind: 'invite-accepted', expires: { $gt: new Date() } }).lean(), session);
+		if (receipt) {
+			Support.assert(receipt.data.fingerprint === fingerprint, 'Operation ID already used with different content', 409);
+			Support.assert(await Support.transactionRead(Member.exists({ user, account: receipt.account }), session), 'Account access denied', 403);
+			return { account: String(receipt.account) };
+		}
+		const result = await Team.accept({ user }, token, session);
+		await Ticket.create([{ hash, kind: 'invite-accepted', account: result.account, data: { fingerprint }, expires: new Date(Date.now() + 7 * 86400000) }], { session });
 		return result;
 	}
 	static async accept(ctx, token, session) {

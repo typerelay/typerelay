@@ -1,0 +1,14 @@
+extends auth-layout
+block head
+	title Join a team | Type Relay
+block content
+	h1.h2.mb-5 Join this Type Relay team?
+	form#team-invite-form(method="post" action="/api/v2/team/accept")
+		input(type="hidden" name="_csrf" value=csrf)
+		input(type="hidden" name="operation_id" value=operation)
+		input(type="hidden" name="token" value=token)
+		.d-flex.align-items-center.justify-content-between
+			a.btn.btn-outline-secondary.btn-sm.me-3(href="/login") Cancel
+			button.btn.btn-primary.btn-sm.ms-3(type="submit") Join team
+block scripts
+	script(src='/assets/' + assetVersion + '/auth.js' type="module")
