@@ -117,9 +117,9 @@ Web abbreviation forms display a static semicolon prefix. Leading semicolons or 
 
 ## Bulk selection and moves
 
-POST /api/v2/snippets/batch accepts operation_id, action (move or trash), source_library, optional destination_library, and items [{id,base_revision,value?}].
+POST /api/v2/snippets/batch accepts operation_id, action (move or trash), source_library, optional destination_library and destination_audience, and items [{id,base_revision,value?}].
 A value is allowed only for a single edit-and-move; it uses the existing abbreviation/content validation.
-Both libraries must be active, in the same account, and editable by the actor. Moved snippets inherit destination permissions.
+Both libraries must be active, in the same account, and editable by the actor. Moved snippets inherit destination permissions. The web app sends the selected library’s audience as destination_audience. A change to sharing or grants blocks the move with HTTP 409. Review sharing before trying again.
 The transaction preserves IDs and relative order, appends to the destination, updates both library revisions/change events, and rejects the whole batch on stale selection or duplicates.
 Replies include libraries and item-level Pug updates.
 

@@ -367,7 +367,10 @@ export class Server {
 		app.post('/api/v2/team/groups', async (req, res) => { const result = await Libraries.mutateV2(req, (ctx, session) => Team.group(ctx, null, req.body, session)); const team = await Team.list(req.ctx); res.json({ ...result, html: Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }) }); });
 		app.patch('/api/v2/team/groups/:id', async (req, res) => { const result = await Libraries.mutateV2(req, (ctx, session) => Team.group(ctx, req.params.id, req.body, session)); if (result.group) { const team = await Team.list(req.ctx); result.html = Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }); } res.json(result); });
 		app.delete('/api/v2/connection', async (req, res) => { Support.assert(req.ctx.device, 'Device authentication required', 401); await Device.updateOne({ _id: req.ctx.device, user: req.ctx.user, account: req.ctx.account }, { $set: { revoked: true } }); res.json({ disconnected: true }); });
-		app.get('/api/v2/devices', async (req, res) => res.json(await Device.find({ account: req.ctx.account, user: req.ctx.user, revoked: false }).select('_id name client_type os createdAt last_active').lean()));
+		app.get('/api/v2/devices', async (req, res) => {
+			const devices = await Device.find({ account: req.ctx.account, user: req.ctx.user, revoked: false }).select('_id name client_type os createdAt last_active').lean();
+			res.json(req.query.format === 'rows' ? devices.map(device => ({ id: String(device._id), html: Support.render('./views/ajax/device.pug', { device }) })) : devices);
+		});
 		app.delete('/api/v2/devices/:id', async (req, res) => { await Device.updateOne({ _id: Support.id(req.params.id), account: req.ctx.account, user: req.ctx.user }, { $set: { revoked: true } }); res.json({ deleted: req.params.id }); });
 		app.patch('/api/v2/profile', async (req, res) => {
 			const result = await Security.profile(req);
@@ -472,7 +475,7 @@ export class Server {
 		}
 		if (kind === 'personal' || (kind === 'snippet' && id)) Support.assert(current, 'Snippet not found', 404);
 		if (kind === 'personal') current.personal = await PersonalAbbreviation.findOne({ account: ctx.account, user: ctx.user, snippet: id }).select('trigger revision conflicts').lean() || { revision: 0, conflicts: [] };
-		const destinations = library?.permissions.edit && (kind === 'move' || (kind === 'snippet' && current)) ? (await Libraries.editable(ctx)).filter(item => String(item._id) !== library._id) : [];
+		const destinations = library?.permissions.edit && (kind === 'move' || (kind === 'snippet' && current)) ? (await Libraries.editable(ctx)).filter(item => String(item._id) !== library._id).map(item => Libraries.view(ctx, item)) : [];
 		const team = kind === 'library' && library && ctx.entitlements.capabilities.sharing ? await Team.list(ctx) : null;
 		res.render('ajax/form', { kind, importFormat: Libraries.importFormats[kind === 'snippetslab' ? 'snippetslab' : query.format], destinations, library, conflict, current, snippet: conflict?.local ? Libraries.entry(conflict.local) : current, team, ctx });
 	}

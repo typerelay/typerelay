@@ -33,7 +33,7 @@ The `/mcp/app` endpoint preserves the content tools above except for these fixed
 
 | Existing `/mcp` tool | `/mcp/app` tool | Behavior |
 | --- | --- | --- |
-| `batch_snippets` | `move_snippets` | Move selected snippets; requires a destination library. |
+| `batch_snippets` | `move_snippets` | Move selected snippets to a destination library. Pass its reviewed `audience` as `destination_audience` to detect sharing changes. |
 | `batch_snippets` | `trash_snippets` | Trash selected snippets; accepts no destination library. |
 | `change_trash` | `trash_item` | Trash one selected library or snippet. |
 | `change_trash` | `restore_item` | Restore one selected unexpired Trash item. |

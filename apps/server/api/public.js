@@ -207,7 +207,7 @@ export class PublicApi {
 				Support.assert(Number.isInteger(body.base_revision), 'Library base_revision required');
 				const snippet = operation === 'create_snippet' ? body.id : params.snippet;
 				Support.assert(operation === 'create_snippet' || Number.isInteger(body.snippet_revision), 'snippet_revision required');
-				return Libraries.upload(ctx, id, { base_revision: body.base_revision, changes: [{ id: snippet, base_revision: operation === 'create_snippet' ? null : body.snippet_revision, base: body.base, value: body.value }] }, session);
+				return Libraries.upload(ctx, id, { base_revision: body.base_revision, destination_audience: body.destination_audience, changes: [{ id: snippet, base_revision: operation === 'create_snippet' ? null : body.snippet_revision, base: body.base, value: body.value }] }, session);
 			}
 			case 'batch_snippets': return Libraries.batch(ctx, body, session);
 			case 'search_snippets': {

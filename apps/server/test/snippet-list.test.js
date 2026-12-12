@@ -552,3 +552,56 @@ test('YAML validation results stay with the reviewed file, text and form', async
 		assert.ok(!document.querySelector('#preview-result')?.textContent);
 	}
 });
+
+test('web edits and moves use the content, revision and sharing shown in the form', async t => {
+	const { client, library, document, window } = await SyncFixture.create(t);
+	const snippet = { id: 'item', revision: 4, trigger: 'test', title: 'Reviewed', content: { type: 'plain_text', version: 1, text: 'Reviewed' }, replace: 'Reviewed' };
+	const form = document.createElement('form');
+	form.innerHTML = pug.renderFile('./views/ajax/form.pug', { kind: 'snippet', library: { ...library, revision: 5, audience: 'personal' }, snippet, destinations: [{ _id: 'other', name: 'Other', audience: 'personal' }] });
+	document.body.append(form);
+	let save;
+	client.form = async (kind, params, submit) => { save = submit; return false; };
+	client.poll = async () => {};
+	const writes = [];
+	client.request = async (path, method, body) => { writes.push(body); return {}; };
+	await client.editSnippet(library, snippet.id);
+	library.revision = 7;
+	library.snippets = [{ ...snippet, revision: 6 }];
+	await save(new window.FormData(form));
+	assert.equal(writes[0].base_revision, 5);
+	assert.equal(writes[0].changes[0].base_revision, 4);
+	assert.equal(writes[0].changes[0].base.content.text, 'Reviewed');
+	form.elements.destination_library.value = 'other';
+	client.libraries.set('other', { shared: true, audience: 'new' });
+	await save(new window.FormData(form));
+	assert.equal(writes[1].destination_audience, 'personal');
+	assert.equal(writes[1].items[0].base_revision, 4);
+});
+
+test('access loss removes matching search previews and invalidates older searches', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	document.body.insertAdjacentHTML('beforeend', '<input id="search" value="q"><div id="search-results"><button data-search-library="one">Private</button><button data-search-library="two">Kept</button></div>');
+	const pending = Promise.withResolvers();
+	client.searchVersion = 0;
+	client.request = () => pending.promise;
+	const searching = client.filter();
+	await client.apply({ library: { ...library, deleted: true } });
+	pending.resolve('<button data-search-library="one">Private</button>');
+	await searching;
+	assert.equal(document.querySelector('#search-results').textContent, 'Kept');
+});
+
+test('device rows arrive together and a stale response cannot restore a revoked device', async t => {
+	const { client, document } = await SyncFixture.create(t);
+	document.body.insertAdjacentHTML('beforeend', '<ul id="devices"></ul>');
+	const pending = Promise.withResolvers();
+	client.devicesVersion = 0;
+	const rows = [{ id: 'one', html: pug.renderFile('views/ajax/device.pug', { device: { _id: 'one', name: 'Chrome', client_type: 'browser', os: 'web' } }) }];
+	client.request = path => { assert.equal(path, 'devices?format=rows'); return client.devicesVersion === 1 ? pending.promise : rows; };
+	const slow = client.devices();
+	await client.devices();
+	assert.match(document.querySelector('#devices').textContent, /Browser extension/);
+	pending.resolve([]);
+	await slow;
+	assert.ok(document.querySelector('[data-device="one"]'));
+});

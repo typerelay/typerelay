@@ -63,7 +63,7 @@ export class TypeRelayMcp {
 		if (!kind) return structuredClone(value);
 		if (Array.isArray(value)) return value.map(item => TypeRelayMcp.project(item, kind));
 		const fields = {
-			library: 'id name revision shared editable members groups state deleted permissions snippets', snippet: 'id library library_name title trigger content position revision state effective_trigger abbreviation_collision personal',
+			library: 'id name revision audience shared editable members groups state deleted permissions snippets', snippet: 'id library library_name title trigger content position revision state effective_trigger abbreviation_collision personal',
 			content: 'version type text markdown language assets variables', permissions: 'read edit manage', personal: 'snippet trigger revision conflicts', personal_conflict: 'id trigger base_revision',
 			conflict: 'id library snippet base_revision local base server', value: 'title trigger content', trash: 'type id library name library_name revision expires_at can_restore can_purge', target: 'type id library revision',
 			preview: 'key folder name title trigger original_trigger trigger_error content warnings error review', asset: 'id mime_type size width height animated', summary: 'imported skipped renamed', renamed: 'key title original trigger',
@@ -83,7 +83,7 @@ export class TypeRelayMcp {
 		const schema = operation.method === 'get' ? { type: 'object', properties: {}, required: [], additionalProperties: false } : structuredClone(ApiSchema.body(operation.upstream ? { ...operation, id: operation.upstream } : operation));
 		if (operation.action) { delete schema.properties.action; schema.required = schema.required.filter(key => key !== 'action'); }
 		if (operation.id === 'move_snippets') schema.required.push('destination_library');
-		if (operation.id === 'trash_snippets') delete schema.properties.destination_library;
+		if (operation.id === 'trash_snippets') { delete schema.properties.destination_library; delete schema.properties.destination_audience; }
 		// Path arguments are nested so a new snippet's ID cannot shadow its library ID.
 		const path = [...operation.path.matchAll(/:([a-z_]+)/g)].map(match => match[1]);
 		if (path.length) { schema.properties.path = { type: 'object', properties: Object.fromEntries(path.map(name => [name, { type: 'string' }])), required: path, additionalProperties: false }; schema.required.push('path'); }

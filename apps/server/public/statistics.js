@@ -38,8 +38,24 @@ export class Statistics {
 	rows(kind) {
 		const parent = this.modal.querySelector(`[data-statistics-rows="${kind}"]`); const rows = [...this.report[kind]]; const sort = this.sorts[kind];
 		if (sort) rows.sort((a, b) => sort.direction * (typeof a[sort.key] === 'number' ? a[sort.key] - b[sort.key] : String(a[sort.key]).localeCompare(String(b[sort.key]))));
-		const ids = new Set(rows.map(row => row.id)); for (const node of [...parent.children]) if (!ids.has(node.dataset.statisticsId)) node.remove();
-		for (const [index, row] of rows.entries()) { const html = this.report.rows[kind].find(item => item.id === row.id).html; let node = [...parent.children].find(item => item.dataset.statisticsId === row.id); if (!node || node.statisticsHTML !== html) { const replacement = this.client.fragment(html); replacement.statisticsHTML = html; if (node) node.replaceWith(replacement); node = replacement; } if (parent.children[index] !== node) parent.insertBefore(node, parent.children[index] || null); }
+		const markup = new Map(this.report.rows[kind].map(item => [item.id, item.html]));
+		const existing = new Map(Array.from(parent.children, node => [node.dataset.statisticsId, node]));
+		let before = parent.firstElementChild;
+		for (const row of rows) {
+			const html = markup.get(row.id);
+			let node = existing.get(row.id);
+			existing.delete(row.id);
+			if (!node || node.statisticsHTML !== html) {
+				const replacement = this.client.fragment(html);
+				replacement.statisticsHTML = html;
+				if (node === before) before = replacement;
+				node?.replaceWith(replacement);
+				node = replacement;
+			}
+			if (before !== node) parent.insertBefore(node, before);
+			before = node.nextElementSibling;
+		}
+		for (const node of existing.values()) node.remove();
 		const max = Math.max(1, ...rows.map(row => row.uses)); for (const bar of parent.querySelectorAll('[data-statistics-uses]')) bar.style.width = (Number(bar.dataset.statisticsUses) / max * 100) + '%';
 	}
 	chart() {
@@ -72,7 +88,22 @@ export class Statistics {
 	}
 	queuePrefix() { return `typerelay-usage:${document.querySelector('#workspace').dataset.user}:${this.client.account}:`; }
 	async flush() {
-		if (this.flushing) return; this.flushing = true;
-		try { const prefix = this.queuePrefix(); const keys = Object.keys(localStorage).filter(key => key.startsWith(prefix)); for (let offset = 0; offset < keys.length; offset += 100) { const events = keys.slice(offset, offset + 100).map(key => JSON.parse(localStorage.getItem(key))).filter(Boolean); const result = await this.client.request('statistics/events', 'POST', { events }); for (const id of [...result.accepted, ...result.discarded]) localStorage.removeItem(prefix + id); } if (keys.length && this.modal?.classList.contains('show')) await this.load(); } catch { /* Durable events retry on the next copy, reconnect, or page visit. */ } finally { this.flushing = false; }
+		if (this.flushing) { this.flushRequested = true; return; }
+		this.flushing = true;
+		try {
+			const prefix = this.queuePrefix();
+			do {
+				this.flushRequested = false;
+				const keys = Object.keys(localStorage).filter(key => key.startsWith(prefix));
+				for (let offset = 0; offset < keys.length; offset += 100) {
+					const events = keys.slice(offset, offset + 100).map(key => JSON.parse(localStorage.getItem(key))).filter(Boolean);
+					if (!events.length) continue;
+					const result = await this.client.request('statistics/events', 'POST', { events });
+					for (const id of [...result.accepted, ...result.discarded]) localStorage.removeItem(prefix + id);
+				}
+				if (keys.length && this.modal?.classList.contains('show')) void this.load().catch(() => {});
+			} while (this.flushRequested);
+		} catch { /* Durable events retry on the next copy, reconnect, or page visit. */ }
+		finally { this.flushing = false; }
 	}
 }

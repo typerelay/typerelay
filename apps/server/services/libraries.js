@@ -119,7 +119,14 @@ export class Libraries {
 		if (misses.size) try { await ApiRateLimit.getCache().setMany([...misses].map(([key, value]) => ({ key, value })), { ttlMs: 7 * 86400000 }); } catch {}
 		return html;
 	}
-	static view(ctx, library) { return { ...library, _id: String(library._id), deleted: library.state !== 'active', permissions: Support.access(ctx, library) }; }
+	static audience(library) {
+		if (!library.shared) return 'personal';
+		return Support.hash(JSON.stringify([library.creator, library.editable, library.members.map(String).sort(), library.groups.map(String).sort()]));
+	}
+	static checkAudience(library, body) {
+		Support.assert(body.destination_audience === undefined || body.destination_audience === Libraries.audience(library), 'Library sharing changed. Review who can access this library before saving again.', 409);
+	}
+	static view(ctx, library) { return { ...library, audience: Libraries.audience(library), _id: String(library._id), deleted: library.state !== 'active', permissions: Support.access(ctx, library) }; }
 	static async hydrate(library, session, records = null) {
 		const entries = records || await Support.transactionRead(Snippet.find({ library: library._id, state: { $ne: 'purged' } }).sort({ position: 1, id: 1 }).session(session || null).lean(), session);
 		const html = await Libraries.richHtml(entries);
@@ -589,6 +596,7 @@ export class Libraries {
 	static async upload(ctx, id, body, session) {
 		const library = await Libraries.get(ctx, id, session, true);
 		Support.assert(Support.access(ctx, library).edit, 'Library is read-only', 403);
+		Libraries.checkAudience(library, body);
 		Support.assert(Number.isInteger(body.base_revision) && body.base_revision >= 1 && body.base_revision <= library.revision, 'Invalid base revision', 409);
 		Support.assert(Array.isArray(body.changes) && body.changes.length <= 10000, 'Invalid changes');
 		const conflicts = [];
@@ -641,6 +649,7 @@ export class Libraries {
 		Support.assert(Support.access(ctx, source).edit, 'Source library is read-only', 403);
 		const destination = body.action === 'move' ? await Libraries.get(ctx, body.destination_library, session) : source;
 		Support.assert(Support.access(ctx, destination).edit, 'Destination library is read-only', 403);
+		if (body.action === 'move') Libraries.checkAudience(destination, body);
 		Support.assert(body.action !== 'move' || !Support.equal(source._id, destination._id), 'Choose another library');
 		const ids = body.items.map(item => item.id);
 		Support.assert(new Set(ids).size === ids.length, 'Repeated snippet selection');

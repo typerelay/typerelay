@@ -247,6 +247,9 @@ class TypeRelay {
 		this.libraries.set(library._id, library);
 		if (library.deleted) {
 			this.tombstones.set(library._id, library.revision);
+			++this.searchVersion;
+			this.searchAbort?.abort();
+			for (const row of document.querySelectorAll('[data-search-library="' + library._id + '"]')) row.remove();
 			document.querySelector('[data-id="' + library._id + '"]')?.remove();
 			this.libraries.delete(library._id);
 			if (this.selected === library._id) { document.querySelector('[data-editor]')?.remove(); this.selected = null; }
@@ -490,15 +493,19 @@ class TypeRelay {
 		if (!this.codeView) this.codeView = new CodeEditor(document.querySelector('#replace'), document.querySelector('#code-editor'), !!this.codeReadonly);
 		await this.codeView.configure(selector.value, document.querySelector('#code-indent').value === 'spaces', document.querySelector('#code-width').value);
 	}
+	moveDestination() {
+		const option = document.querySelector('#destination-library').selectedOptions[0];
+		return { destination_library: option.value, destination_audience: option.dataset.audience };
+	}
 	async editSnippet(library, id) {
 		const snippetId = id || crypto.randomUUID();
 		const opened = await this.form('snippet', { library: library._id, snippet: id || '' }, async fields => {
+			const previous = JSON.parse(fields.get('snippet_base'));
+			const move = id && fields.get('destination_library') && fields.get('destination_library') !== library._id && this.moveDestination();
 			const value = await this.snippetValue(fields);
-			const destination = fields.get('destination_library');
-			if (id && destination && destination !== library._id) {
-				const item = library.snippets.find(entry => entry.id === id);
-				await this.applyBatch(await this.request('snippets/batch', 'POST', { action: 'move', source_library: library._id, destination_library: destination, items: [{ id, base_revision: item.revision, value }] }), false);
-			} else return this.snippet(snippetId, value, library);
+			if (move) {
+				await this.applyBatch(await this.request('snippets/batch', 'POST', { action: 'move', source_library: library._id, ...move, items: [{ id, base_revision: previous.revision, value }] }), false);
+			} else return this.snippet(snippetId, value, { _id: library._id, revision: Number(fields.get('library_revision')), audience: fields.get('library_audience') }, previous);
 		});
 		if (opened === false) return;
 		if (library.permissions.edit) this.ai.bindAuthor(document.querySelector('[data-ai-author]'), async () => { this.richView?.content(); return { library: library._id, entry: await this.snippetValue(new FormData(document.querySelector('#record-form'))) }; }, async proposal => { this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null; document.querySelector('#replace').value = proposal.content.markdown ?? proposal.content.text; document.querySelector('#snippet-title').value = proposal.title; this.templateEditor.variables = proposal.content.variables || {}; document.querySelector('#template-options').dataset.variables = JSON.stringify(this.templateEditor.variables); await this.codeEditor(); document.querySelector('#replace').dispatchEvent(new Event('input', { bubbles: true })); });
@@ -645,10 +652,8 @@ class TypeRelay {
 		finally { if (record) { this.submitting = false; modal.inert = false; } if (form.id === 'profile-form') this.profileSaving = false; if (button) button.disabled = false; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
 	}
 	async confirm(title) { return (await Swal.fire({ title, icon: 'warning', showCancelButton: true, allowOutsideClick: false, allowEscapeKey: false, confirmButtonText: 'Confirm' })).isConfirmed; }
-	async snippet(id, value, snapshot = null) {
-		const library = snapshot || this.libraries.get(this.selected);
-		const previous = library.snippets.find(snippet => snippet.id === id);
-		const result = await this.request('libraries/' + library._id + '/snippets', 'POST', { base_revision: library.revision, changes: [{ id: id || crypto.randomUUID(), base_revision: previous?.revision ?? null, base: previous || null, value }] });
+	async snippet(id, value, library = this.libraries.get(this.selected), previous = library.snippets.find(snippet => snippet.id === id)) {
+		const result = await this.request('libraries/' + library._id + '/snippets', 'POST', { base_revision: library.revision, destination_audience: library.audience, changes: [{ id: id || crypto.randomUUID(), base_revision: previous?.revision ?? null, base: previous || null, value }] });
 		await this.apply(result);
 		if (result.conflicts?.length) {
 			this.submitting = false;
@@ -715,7 +720,7 @@ class TypeRelay {
 		if (!items.length) return;
 		if (action === 'trash') {
 			if (await this.confirm('Move ' + items.length + ' selected snippets to Trash?')) await this.applyBatch(await this.request('snippets/batch', 'POST', { action, source_library: source, items }));
-		} else await this.form('move', { library: source }, async fields => this.applyBatch(await this.request('snippets/batch', 'POST', { action, source_library: source, destination_library: fields.get('destination_library'), items })));
+		} else await this.form('move', { library: source }, async fields => this.applyBatch(await this.request('snippets/batch', 'POST', { action, source_library: source, ...this.moveDestination(), items })));
 	}
 	async onClick(event) {
 		const input = event.target.closest('[data-select-snippet],[data-select-all],[data-clear-selection],[data-selection-toggle]');
@@ -844,7 +849,7 @@ class TypeRelay {
 			return;
 		}
 		if (button.id === 'new-library') return this.form('library', {}, async fields => this.apply(await this.request('libraries', 'POST', { name: fields.get('name'), yaml: fields.get('yaml') })));
-		if ('librarySettings' in data) return this.form('library', { library: library._id }, async fields => this.apply(await this.request('libraries/' + library._id, 'PATCH', { base_revision: library.revision, name: fields.get('name'), shared: fields.has('shared'), editable: fields.get('editable') === 'true', members: fields.getAll('members'), groups: fields.getAll('groups') })));
+		if ('librarySettings' in data) return this.form('library', { library: library._id }, async fields => this.apply(await this.request('libraries/' + library._id, 'PATCH', { base_revision: Number(fields.get('base_revision')), name: fields.get('name'), shared: fields.has('shared'), editable: fields.get('editable') === 'true', members: fields.getAll('members'), groups: fields.getAll('groups') })));
 		if ('resetPersonal' in data) { document.querySelector('#personal-trigger').value = ''; return; }
 		if ('usePersonalConflict' in data) { document.querySelector('#personal-trigger').value = document.querySelector('#personal-conflict').selectedOptions[0].dataset.trigger; return; }
 		if (data.personalSnippet) return this.form('personal', { library: library._id, snippet: data.personalSnippet }, async fields => {
@@ -903,6 +908,8 @@ class TypeRelay {
 		try {
 		const atStart = new Map(this.libraries);
 		const result = await this.request('sync?cursor=' + this.cursor);
+		const accessible = new Set(result.accessible);
+		for (const [id, prior] of atStart) if (!accessible.has(id) && this.libraries.get(id) === prior) await this.apply({ library: { ...prior, deleted: true } });
 		for (const library of result.libraries) {
 			if (library.state !== "active") { await this.apply({ library }); continue; }
 			const prior = this.libraries.get(library._id);
@@ -910,8 +917,6 @@ class TypeRelay {
 			const detail = await this.request('library-view/' + library._id);
 			await this.apply(detail);
 		}
-		const accessible = new Set(result.accessible);
-		for (const [id, prior] of atStart) if (!accessible.has(id) && this.libraries.get(id) === prior) await this.apply({ library: { ...prior, deleted: true } });
 		const conflicts = new Set(result.conflicts.map(conflict => conflict._id));
 		document.querySelectorAll('[data-conflict]').forEach(node => { if (!conflicts.has(node.dataset.conflict)) node.remove(); });
 		for (const conflict of result.conflicts) {
@@ -942,17 +947,7 @@ class TypeRelay {
 		document.querySelector('#trash-empty').hidden = result.items.length !== 0;
 	}
 	async devices() {
-		const version = ++this.devicesVersion;
-		const devices = await this.request('devices');
-		for (const device of devices) {
-			if (version !== this.devicesVersion) return;
-			const html = await this.request('fragments/device/' + device._id, 'GET', null, true);
-			if (version !== this.devicesVersion) return;
-			this.update('[data-device="' + device._id + '"]', '#devices', html);
-		}
-		if (version !== this.devicesVersion) return;
-		const ids = new Set(devices.map(device => device._id));
-		for (const node of document.querySelectorAll('[data-device]')) if (!ids.has(node.dataset.device)) node.remove();
+		await this.rows('devices?format=rows', 'data-device', '#devices', 'devicesVersion');
 	}
 	async accept(token) { if (await this.confirm('Join this TypeRelay team?')) { const result = await this.request('team/accept', 'POST', { token }); location.href = '/?account=' + result.account; } }
 }

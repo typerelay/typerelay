@@ -17,6 +17,7 @@ if kind === 'library'
 	label.form-label.fw-bold(for="name") Library name
 	input#name.form-control.form-control-sm.mb-4(name="name" value=library ? library.name : '' required maxlength="100")
 	if library
+		input(type="hidden" name="base_revision" value=library.revision)
 		if ctx.entitlements.capabilities.sharing
 			.form-check.d-flex.align-items-center.ps-0.mb-4
 				input#shared.form-check-input.m-0(type="checkbox" name="shared" checked=library.shared)
@@ -50,7 +51,7 @@ if kind === 'move'
 	label.form-label.fw-bold(for="destination-library") Destination library
 	select#destination-library.form-select.form-select-sm.mb-4(name="destination_library" required disabled=!destinations.length)
 		each destination in destinations
-			option(value=destination._id)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
+			option(value=destination._id data-audience=destination.audience)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
 	if !destinations.length
 		p.text-muted No other editable libraries are available.
 	p.text-muted Moved snippets inherit the destination library’s sharing and editing permissions.
@@ -59,6 +60,11 @@ if kind === 'snippet' || kind === 'conflict'
 	if aiAuthorCompact
 		include ai-author
 	fieldset(id=kind === 'conflict' ? 'merge-fields' : undefined class=aiAuthorCompact ? 'card card-body' : '')
+		if kind === 'snippet'
+			input(type="hidden" name="library_revision" value=library.revision)
+			input(type="hidden" name="library_audience" value=library.audience)
+			if snippet
+				input(type="hidden" name="snippet_base" value=JSON.stringify({ id: snippet.id, revision: snippet.revision, title: snippet.title, trigger: snippet.trigger, content: snippet.content }))
 		.row.align-items-center.g-0
 			.col-md-4
 				label.form-label.snippet-label(for="trigger")= library && library.shared ? 'Shared abbreviation' : 'Abbreviation'
@@ -105,7 +111,7 @@ if kind === 'snippet' || kind === 'conflict'
 				select#destination-library.form-select.form-select-sm.mb-3(name="destination_library" disabled=!library.permissions.edit)
 					option(value=library._id selected)= library.name + (library.shared ? ' · Shared' : ' · Personal')
 					each destination in destinations
-						option(value=destination._id)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
+						option(value=destination._id data-audience=destination.audience)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
 				p.small.text-muted.mb-0 Changing the library moves this snippet when you save. Destination sharing permissions apply.
 	if kind === 'conflict'
 		input(type="hidden" name="base_revision" value=library.revision)

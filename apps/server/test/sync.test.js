@@ -996,3 +996,25 @@ test('expired incremental cursors receive full deletion state and cannot restore
 	await Snippet.updateOne({ library: library._id, id: record.id }, { $unset: { purge_sequence: 1 } });
 	const legacy = await Libraries.download(ctx, snapshot.cursor); assert.equal(legacy.resync, true); assert.ok(legacy.tombstones.some(row => row.id === record.id));
 });
+
+test('moves and draft uploads check the reviewed destination sharing without pinning unrelated edits', async () => {
+	const account = await Account.create({ name: 'Sharing review' });
+	const ctx = await Fixture.user('owner', account._id);
+	const member = await Fixture.user('member', account._id);
+	const { library: source } = await Fixture.create(ctx);
+	let { library: destination } = await Fixture.create(ctx, 'matches: []');
+	const move = { action: 'move', source_library: source._id, destination_library: destination._id, destination_audience: destination.audience, items: source.snippets.map(row => ({ id: row.id, base_revision: row.revision })) };
+	const upload = { base_revision: destination.revision, destination_audience: destination.audience, changes: [{ id: randomUUID(), base_revision: null, value: { trigger: 'draft', replace: 'Private draft' } }] };
+	const send = () => Libraries.mutate(ctx, randomUUID(), move, (actor, session) => Libraries.batch(actor, move, session));
+	assert.equal(move.destination_audience, 'personal');
+	({ library: destination } = await Fixture.settings(ctx, destination, {}));
+	await assert.rejects(send(), { status: 409, message: /sharing changed/ });
+	await assert.rejects(Libraries.mutate(ctx, randomUUID(), upload, (actor, session) => Libraries.upload(actor, destination._id, upload, session)), { status: 409, message: /sharing changed/ });
+	move.destination_audience = destination.audience;
+	({ library: destination } = await Fixture.settings(ctx, destination, { members: [member.user] }));
+	await assert.rejects(send(), { status: 409, message: /sharing changed/ });
+	assert.equal(destination.snippets.length, 0);
+	move.destination_audience = destination.audience;
+	await Fixture.settings(ctx, destination, { members: [member.user], name: 'Renamed' });
+	assert.deepEqual((await send()).moved, source.snippets.map(row => row.id));
+});

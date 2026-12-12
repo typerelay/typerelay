@@ -11,7 +11,7 @@ class Fixture {
 		report.rows = Object.fromEntries(['days', 'snippets', 'libraries', 'members'].map(kind => [kind, report[kind].map(row => ({ id: row.id, html: pug.renderFile('./views/ajax/statistics-row.pug', { row, kind, settings: report.settings }) }))])); return report;
 	}
 	static async open() {
-		const dom = new JSDOM(pug.renderFile('./views/ajax/statistics.pug', { ctx: { role: 'owner', entitlements: { plan: 'pro', capabilities: { team: true } } } }), { runScripts: 'outside-only', pretendToBeVisual: true });
+		const dom = new JSDOM(pug.renderFile('./views/ajax/statistics.pug', { ctx: { role: 'owner', entitlements: { plan: 'pro', capabilities: { team: true } } } }), { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://test.invalid/' });
 		dom.window.eval((await readFile('./public/statistics.js', 'utf8')).replace('export class Statistics', 'window.Statistics = class Statistics'));
 		const document = dom.window.document; const modal = document.querySelector('#statistics-modal'); const trend = document.querySelector('#statistics-trend'); const size = { width: 688 };
 		Object.defineProperties(trend, { clientWidth: { get: () => size.width }, clientHeight: { value: 224 } });
@@ -81,4 +81,31 @@ test('scope changes retain the disabled selector value and allow settings for th
 		await statistics.submit(statistics.preferences, statistics.preferences.querySelector('[type="submit"]'));
 		assert.equal(requests[1].method, 'PATCH'); assert.equal(requests[1].body.scope, 'team'); assert.equal(requests[1].body.wpm, '75');
 	} finally { dom.window.close(); }
+});
+
+test('usage arriving during a send drains immediately and a failed send does not spin', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	statistics.queuePrefix = () => 'user:';
+	const pending = Promise.withResolvers();
+	const requests = [];
+	statistics.client.request = async (path, method, { events }) => {
+		requests.push(events);
+		if (requests.length === 1) await pending.promise;
+		if (requests.length === 3) throw new Error('Offline');
+		return { accepted: events.map(event => event.event_id), discarded: [] };
+	};
+	const queue = id => dom.window.localStorage.setItem('user:' + id, JSON.stringify({ event_id: id }));
+	queue('first');
+	const flush = statistics.flush();
+	queue('second');
+	await statistics.flush();
+	pending.resolve();
+	await flush;
+	assert.deepEqual(requests.map(batch => batch[0].event_id), ['first', 'second']);
+	assert.equal(Object.keys(dom.window.localStorage).length, 0);
+	queue('third');
+	await statistics.flush();
+	assert.equal(requests.length, 3);
+	assert.deepEqual(Object.keys(dom.window.localStorage), ['user:third']);
 });
