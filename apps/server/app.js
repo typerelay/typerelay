@@ -348,7 +348,7 @@ export class Server {
 		app.get('/api/v2/personal-abbreviations', async (req, res) => res.json(await Server.personalPresentation(req.ctx)));
 		app.post('/api/v2/snippets/:id/personal-abbreviation', async (req, res) => {
 			const result = await Libraries.mutate(req.ctx, req.body.operation_id, { ...req.body, snippet: req.params.id }, (ctx, session) => Libraries.personal(ctx, req.params.id, req.body, session));
-			res.json(req.ctx.tabActions === false ? result : { ...result, ...await Server.personalPresentation(req.ctx) });
+			res.json(result);
 		});
 		app.get('/api/v2/sync', async (req, res) => {
 			const result = await Libraries.download(req.ctx, Number(req.query.cursor || 0), req.headers['x-typerelay-personal-abbreviations'] === '1');
@@ -447,10 +447,8 @@ export class Server {
 	static async personalPresentation(ctx) {
 		let result;
 		await mongoose.connection.transaction(async session => {
-			const libraries = await Libraries.list(ctx, session);
-			Libraries.assertTabCompatibility(ctx, { libraries });
 			const account = await Account.findById(ctx.account).select('sequence').session(session).read('primary').lean();
-			result = { personal_sequence: account.sequence, personal_fragments: libraries.flatMap(library => library.snippets.map(snippet => ({ library: library._id, snippet, html: Support.render('./views/ajax/snippet.pug', { snippet, library }) }))) };
+			result = { personal_sequence: account.sequence, personal_abbreviations: await Libraries.personalState(ctx, session) };
 		}, { readConcern: { level: 'snapshot' } });
 		return result;
 	}

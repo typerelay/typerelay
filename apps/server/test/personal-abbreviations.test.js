@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mongoose, User, Account, Member, Snippet, Library, PersonalAbbreviation } from '../model/index.js';
 import { Libraries } from '../services/libraries.js';
+import { Server } from '../app.js';
 import { Support } from '../services/support.js';
 
 class Fixture {
@@ -39,7 +40,9 @@ test('personal abbreviation replaces only its owner’s trigger, normalizes, res
 	assert.equal((await Libraries.get(owner, library._id)).snippets.find(row => row.id === id).effective_trigger, 'tw');
 	assert.deepEqual(await Snippet.findOne({ id }).lean(), before);
 	assert.equal((await Library.findById(library._id).lean()).revision, library.revision);
-	assert.equal((await Libraries.personalState(editor))[0].revision, 1);
+	const state = await Server.personalPresentation(editor);
+	assert.deepEqual(Object.keys(state).sort(), ['personal_abbreviations', 'personal_sequence']);
+	assert.deepEqual(state.personal_abbreviations, [{ snippet: id, trigger: 'tww', revision: 1, conflicts: [] }]);
 	assert.equal((await Libraries.download(editor, 0)).personal_abbreviations, undefined);
 	assert.equal((await Libraries.download(editor, 0, true)).personal_abbreviations[0].trigger, 'tww');
 	assert.deepEqual((await Libraries.download(owner, 0, true)).personal_abbreviations, []);

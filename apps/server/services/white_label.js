@@ -235,7 +235,7 @@ export class WhiteLabel {
 
 	static async disable(account, options = {}) {
 		account = await WhiteLabel.account(account._id, true);
-		if (!account?.white_label?.hostname) return false;
+		if (!account?.white_label?.hostname || Billing.entitlements(account).plan === 'team') return false;
 		// Entitlement loss stops routing even while a provider request is still in flight.
 		await WhiteLabel.saveState(account, { state: 'disabled_by_plan', disabled_at: account.white_label.disabled_at || new Date(), next_check_at: new Date(Date.now() + WhiteLabel.pendingDelay) });
 		await WhiteLabel.mutation(account._id, current => WhiteLabel.releaseHostname(current, options), false);

@@ -17,12 +17,16 @@ test('personal abbreviation updates only its row and ignores duplicate and out-o
 		const document = dom.window.document;
 		const container = document.querySelector('#snippets'); const sibling = document.querySelector('[data-snippet="two"]');
 		document.querySelector('[data-edit-snippet="one"]').focus();
-		const updated = { ...snippets[0], effective_trigger: 'mine', personal: { revision: 1, trigger: 'mine', conflicts: [] } };
-		const result = { personal_sequence: 5, personal_fragments: [{ library: 'shared', snippet: updated, html: pug.renderFile('./views/ajax/snippet.pug', { library, snippet: updated }) }] };
-		await client.apply(result);
+		client.syncSelection();
 		const node = document.querySelector('[data-snippet="one"]');
+		const result = { personal_sequence: 5, personal_abbreviations: [{ snippet: 'one', revision: 1, trigger: 'mine', conflicts: [] }] };
+		const updates = [];
+		const patch = client.updateAbbreviation.bind(client);
+		client.updateAbbreviation = (element, snippet) => { updates.push(snippet.id); patch(element, snippet); };
 		await client.apply(result);
-		await client.apply({ personal_sequence: 4, personal_fragments: [{ ...result.personal_fragments[0], snippet: { ...updated, effective_trigger: 'stale' } }] });
+		await client.apply(result);
+		await client.apply({ personal_sequence: 4, personal_abbreviations: [{ snippet: 'one', revision: 2, trigger: 'stale', conflicts: [] }] });
+		assert.deepEqual(updates, ['one']);
 		assert.equal(document.querySelector('[data-snippet="one"]'), node);
 		assert.equal(document.querySelector('[data-snippet="two"]'), sibling);
 		assert.equal(document.querySelector('#snippets'), container);
@@ -242,7 +246,7 @@ test('reused form and Save carry the active Managani feature and section', async
 	} finally { dom.window.close(); }
 });
 
-test('a poll preserves concurrently updated libraries and refreshes personal rows only on cursor changes', async () => {
+test('a poll preserves concurrently updated libraries and uses sync overrides without requesting HTML on cursor changes', async () => {
  const dom = new JSDOM('<div id="libraries"></div>', { runScripts: 'outside-only' });
  try {
   const source = (await readFile('./public/app.js', 'utf8')).replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;');
@@ -251,13 +255,11 @@ test('a poll preserves concurrently updated libraries and refreshes personal row
   const libraries = new Map(['updated', 'revoked'].map(_id => [_id, { _id, revision: 1 }]));
   Object.assign(client, { libraries, tombstones: new Map(), cursor: 0, syncSelection() {} });
   let presentationCalls = 0;
+  client.applyPersonal = (rows, sequence) => { assert.deepEqual(rows, []); presentationCalls++; client.personalSequence = sequence; };
   let cursor = 0;
   client.request = async path => {
-   if (path === 'personal-abbreviations') {
-    presentationCalls++;
-    return { personal_fragments: [], personal_sequence: cursor };
-   }
-   return { libraries: [], conflicts: [], accessible: [...libraries.keys()].filter(id => id === 'created' || cursor > 0), cursor, capabilities: { personal_abbreviations: true } };
+   assert.match(path, /^sync[?]/);
+   return { personal_abbreviations: [], libraries: [], conflicts: [], accessible: [...libraries.keys()].filter(id => id === 'created' || cursor > 0), cursor, capabilities: { personal_abbreviations: true } };
   };
   const polling = client.poll();
   libraries.set('created', { _id: 'created', revision: 1 });
@@ -374,6 +376,43 @@ test('a conflicting web edit opens review instead of closing the editor as saved
 	assert.equal(messages.length, 1);
 	assert.equal(messages[0].icon, 'warning');
 	assert.match(messages[0].title, /Review/);
+});
+
+test('Trash uses the reviewed revision if sync updates a snippet during confirmation', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	const snippet = { id: 'same', trigger: 'test', revision: 1, replace: 'Before' };
+	library.snippets = [snippet];
+	client.selected = library._id;
+	document.querySelector('#editor').innerHTML = pug.renderFile('./views/ajax/editor.pug', { library });
+	client.confirm = async () => {
+		client.libraries.set(library._id, { ...library, revision: 2, snippets: [{ ...snippet, revision: 2, replace: 'After' }] });
+		return true;
+	};
+	let sent;
+	client.request = async (path, method, body) => { sent = body; return {}; };
+	client.poll = async () => {};
+	await client.onClick({ target: document.querySelector('[data-delete-snippet]') });
+	assert.equal(sent.base_revision, 1);
+	assert.equal(sent.changes[0].base_revision, 1);
+	assert.equal(sent.changes[0].base.replace, 'Before');
+	assert.equal(sent.changes[0].value, null);
+});
+
+test('a change in another row toggles a collision warning at the same snippet revision', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	const snippet = { id: 'same', trigger: 'test', revision: 1, replace: 'Test' };
+	library.snippets = [snippet]; library.shared = true;
+	client.selected = library._id;
+	document.querySelector('#editor').innerHTML = pug.renderFile('./views/ajax/editor.pug', { library });
+	const node = document.querySelector('[data-snippet]');
+	for (const [index, collision] of [true, false].entries()) {
+		const next = { ...library, revision: index + 2, snippets: [{ ...snippet, abbreviation_collision: collision }] };
+		if (collision) next.snippets.push({ ...snippet, id: 'other', abbreviation_collision: true });
+		const fragments = next.snippets.map(row => ({ id: row.id, revision: row.revision, html: pug.renderFile('./views/ajax/snippet.pug', { library: next, snippet: row }) }));
+		await client.apply({ library: next, html: pug.renderFile('./views/ajax/library.pug', { library: next }), fragments });
+		assert.equal(node.querySelector('[data-collision]').hidden, !collision);
+		assert.equal(node, document.querySelector('[data-snippet="same"]'));
+	}
 });
 
 test('sharing changes refresh only the affected snippet controls at unchanged snippet revision', async t => {

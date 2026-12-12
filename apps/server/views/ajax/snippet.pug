@@ -5,8 +5,7 @@ article.snippet(tabindex="0" role="group" aria-label="Snippet " + (snippet.title
 	.d-flex.flex-column.flex-sm-row.align-items-start.align-items-sm-center.justify-content-between.gap-3.mb-3
 		.snippet-heading.d-flex.flex-wrap.align-items-center.gap-3
 			h3.h6.mb-0.fw-bold.text-break= (snippet.title || effectiveTrigger || 'Untitled snippet')
-			if snippet.title && effectiveTrigger
-				span.small.text-muted.text-break= effectiveTrigger
+			span.small.text-muted.text-break(data-abbreviation hidden=!snippet.title || !effectiveTrigger)= effectiveTrigger
 		.d-flex.align-items-center
 			button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-copy-snippet=snippet.id)= snippet.content && ['template', 'rich_text'].includes(snippet.content.type) && Object.keys(snippet.content.variables || {}).length ? 'Fill and copy' : 'Copy'
 			if library.permissions.edit
@@ -19,7 +18,5 @@ article.snippet(tabindex="0" role="group" aria-label="Snippet " + (snippet.title
 	else
 		pre.mb-0.snippet-expansion= snippet.replace
 
-	if snippet.abbreviation_collision
-		p.text-warning.mb-0 Abbreviation paused: another snippet uses the same abbreviation.
-	if snippet.personal && snippet.personal.conflicts && snippet.personal.conflicts.length
-		p.text-warning.mb-0 Personal abbreviation conflict — choose My abbreviation to resolve.
+	p.text-warning.mb-0(data-collision hidden=!snippet.abbreviation_collision) Abbreviation paused: another snippet uses the same abbreviation.
+	p.text-warning.mb-0(data-personal-conflict hidden=!(snippet.personal && snippet.personal.conflicts && snippet.personal.conflicts.length)) Personal abbreviation conflict — choose My abbreviation to resolve.

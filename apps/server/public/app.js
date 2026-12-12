@@ -160,20 +160,45 @@ class TypeRelay {
 		else if (focused >= 0) next.querySelectorAll('button,input,select,textarea,a')[focused]?.focus({ preventScroll: true });
 		if (window.scrollX !== scroll.x || window.scrollY !== scroll.y) window.scrollTo(scroll.x, scroll.y);
 	}
-	async apply(result) {
-		if (result.personal_fragments) {
-			if (result.personal_sequence !== undefined && result.personal_sequence < (this.personalSequence || 0)) return;
-			this.personalSequence = result.personal_sequence ?? this.personalSequence;
-			for (const item of result.personal_fragments) {
-				const library = this.libraries.get(item.library); const previous = library?.snippets.find(row => row.id === item.snippet.id);
-				if (!previous || previous.revision > item.snippet.revision || (previous.personal?.revision || 0) > item.snippet.personal.revision) continue;
-				const changed = previous.effective_trigger !== item.snippet.effective_trigger || previous.abbreviation_collision !== item.snippet.abbreviation_collision || JSON.stringify(previous.personal) !== JSON.stringify(item.snippet.personal);
-				Object.assign(previous, item.snippet);
-				if (changed && this.selected === item.library) this.update('[data-snippet="' + item.snippet.id + '"]', '#snippets', item.html);
-			}
-			this.syncSelection();
-			return;
+	applyPersonal(overrides, sequence) {
+		if (sequence < (this.personalSequence || 0)) return;
+		this.personalSequence = sequence ?? this.personalSequence;
+		const personal = new Map(overrides.map(row => [row.snippet, row]));
+		const counts = new Map();
+		const changes = [];
+		for (const library of this.libraries.values()) for (const snippet of library.snippets) {
+			const override = library.shared && personal.get(snippet.id);
+			const current = override && override.revision > (snippet.personal?.revision || 0) ? override : snippet.personal;
+			const trigger = (library.shared ? current?.trigger : null) ?? snippet.trigger;
+			if (trigger) counts.set(trigger, (counts.get(trigger) || 0) + 1);
+			changes.push({ library, snippet, current, trigger });
 		}
+		for (const { library, snippet, current, trigger } of changes) {
+			const collision = counts.get(trigger) > 1;
+			if (snippet.personal === current && (snippet.effective_trigger ?? snippet.trigger) === trigger && !!snippet.abbreviation_collision === collision) continue;
+			Object.assign(snippet, { personal: current, effective_trigger: trigger, abbreviation_collision: collision });
+			if (this.selected !== library._id) continue;
+			const node = document.querySelector('[data-snippet="' + snippet.id + '"]');
+			if (node) this.updateAbbreviation(node, snippet);
+		}
+	}
+	updateAbbreviation(node, snippet) {
+		const trigger = snippet.effective_trigger ?? snippet.trigger;
+		const title = snippet.title || trigger || 'Untitled snippet';
+		const heading = node.querySelector('h3');
+		if (heading.textContent !== title) {
+			heading.textContent = title;
+			node.setAttribute('aria-label', 'Snippet ' + title + ' — Enter to edit');
+			node.querySelector('[data-select-snippet]').setAttribute('aria-label', 'Select ' + title);
+		}
+		const label = node.querySelector('[data-abbreviation]');
+		if (label.textContent !== (trigger || '')) label.textContent = trigger || '';
+		label.hidden = !snippet.title || !trigger;
+		node.querySelector('[data-collision]').hidden = !snippet.abbreviation_collision;
+		node.querySelector('[data-personal-conflict]').hidden = !snippet.personal?.conflicts?.length;
+	}
+	async apply(result) {
+		if (result.personal_abbreviations) this.applyPersonal(result.personal_abbreviations, result.personal_sequence);
 		if (result.purged) for (const id of result.purged) {
 			const previous = this.libraries.get(id);
 			if (previous) await this.apply({ library: { ...previous, deleted: true } });
@@ -205,12 +230,17 @@ class TypeRelay {
 			const ids = new Set(library.snippets.map(snippet => snippet.id));
 			document.querySelectorAll('[data-snippet]').forEach(node => { if (!ids.has(node.dataset.snippet)) node.remove(); });
 			let before = null;
+			const previous = new Map(prior?.snippets?.map(row => [row.id, row]));
 			const fragments = new Map(result.fragments.map(fragment => [fragment.id, fragment]));
 			for (const snippet of [...library.snippets].reverse()) {
 				const fragment = fragments.get(snippet.id);
 				if (!fragment) continue;
 				const node = document.querySelector('[data-snippet="' + fragment.id + '"]');
 				if (!node || Number(node.dataset.revision) < fragment.revision || prior?.permissions.edit !== library.permissions.edit || prior?.shared !== library.shared) this.update('[data-snippet="' + fragment.id + '"]', '#snippets', fragment.html, before);
+				else {
+					const old = previous.get(snippet.id);
+					if (old?.abbreviation_collision !== snippet.abbreviation_collision || old?.effective_trigger !== snippet.effective_trigger || old?.personal?.revision !== snippet.personal?.revision) this.updateAbbreviation(node, snippet);
+				}
 				before = document.querySelector('[data-snippet="' + fragment.id + '"]');
 			}
 		}
@@ -751,7 +781,7 @@ class TypeRelay {
 			if (result.personal_abbreviations.find(row => row.snippet === data.personalSnippet)?.conflicts.length) { this.formOperation = crypto.randomUUID(); throw new Error('Personal abbreviation conflict. Close and reopen My abbreviation to resolve.'); }
 		});
 		if ('addSnippet' in data || data.editSnippet) return this.editSnippet(library, data.editSnippet);
-		if (data.deleteSnippet && await this.confirm('Move this snippet to Trash?')) return this.snippet(data.deleteSnippet, null);
+		if (data.deleteSnippet && await this.confirm('Move this snippet to Trash?')) return this.snippet(data.deleteSnippet, null, library);
 		if (data.deleteLibrary && await this.confirm('Move this library and its active snippets to Trash?')) {
 			await this.apply(await this.request('libraries/' + data.deleteLibrary, 'PATCH', { base_revision: library.revision, deleted: true }));
 			return bootstrap.Modal.getInstance(document.querySelector('#form-modal')).hide();
@@ -802,7 +832,7 @@ class TypeRelay {
 			if (document.querySelector(selector + ' [data-resolve]')?.dataset.library !== conflict.library) this.update(selector, '#conflicts', await this.request('fragments/conflict/' + conflict._id, 'GET', null, true));
 		}
 		if (document.querySelector('#trash')?.classList.contains('show')) await this.loadTrash();
-		if (result.capabilities?.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence)) await this.apply(await this.request('personal-abbreviations'));
+		if (result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence)) this.applyPersonal(result.personal_abbreviations, result.cursor);
 		this.cursor = result.cursor;
 		} finally { this.polling = false; }
 	}

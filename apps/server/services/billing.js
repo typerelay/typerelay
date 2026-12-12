@@ -804,7 +804,7 @@ export class Billing {
 			const now = new Date();
 			await Billing.updateSubscription(account, { plan: 'free', 'billing.free_restore_from': object.id, 'billing.free_restore_at': now, 'billing.status': 'canceled', 'billing.stripe_subscription_id': null, 'billing.trial_source': null, 'billing.trial_ends_at': null, 'billing.scheduled_change': null, 'billing.status_changed_at': now });
 			account.plan = 'free'; account.billing.status = 'canceled'; account.billing.stripe_subscription_id = null;
-			await WhiteLabel.disable(account, { stripe }).catch(error => console.error(`White-label disable after cancellation failed: ${error.message}`));
+			if (Billing.entitlements(account).plan !== 'team') await WhiteLabel.disable(account, { stripe }).catch(error => console.error(`White-label disable after cancellation failed: ${error.message}`));
 			await Billing.restoreFreeSubscription(account._id, now, { stripe }).catch(error => console.error(`Free subscription restore failed: ${error.message}`));
 		} else if (['invoice.paid', 'invoice.payment_failed'].includes(event.type)) {
 			const related = object.parent?.subscription_details?.subscription || object.subscription;

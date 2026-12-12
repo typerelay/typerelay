@@ -217,6 +217,17 @@ test('DELETE completed before a lost response keeps intent until same-ID 404 rec
 	await WhiteLabel.remove(account._id, provider.options()); await Fixture.released(account); assert.equal(provider.count('DELETE'), 1);
 });
 
+test('paid cancellation preserves an active custom domain while a Team override applies', async () => {
+	const account = await Fixture.account(); const provider = new Provider();
+	await WhiteLabel.verify(account._id, provider.options());
+	await Account.updateOne({ _id: account._id }, { $set: { plan: 'free', 'billing.status': 'canceled', 'admin_override.plan': 'team' } });
+	assert.equal(await WhiteLabel.disable(account, provider.options()), false);
+	const current = await WhiteLabel.account(account._id, true);
+	assert.equal(current.white_label.cloudflare_hostname_id, provider.records[0].id);
+	assert.ok(current.white_label.dns_verified_at);
+	assert.equal(provider.count('DELETE'), 0);
+});
+
 test('failed DELETE during disable retains reservation and cannot revive after entitlement restoration', { timeout: 15000 }, async () => {
 	const account = await Fixture.account(); const next = await Fixture.account(account.white_label.hostname); const provider = new Provider(); await WhiteLabel.verify(account._id, provider.options());
 	const before = await WhiteLabel.account(account._id, true); const id = provider.records[0].id;
