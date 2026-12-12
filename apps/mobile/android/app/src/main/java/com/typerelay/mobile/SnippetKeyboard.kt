@@ -27,7 +27,6 @@ import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.text.BreakIterator
 
 class SnippetKeyboard: InputMethodService() {
 	private enum class KeyboardMode { TYPING, SEARCH, PREVIEW, FIELD_EDITING }
@@ -149,13 +148,11 @@ class SnippetKeyboard: InputMethodService() {
 		ViewCompat.requestApplyInsets(root)
 	}
 	private fun erase() {
-		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { val field = activeField ?: search; val start = field.selectionStart.coerceAtLeast(0); if (start > 0) { field.text.delete(previousGrapheme(field.text, start), start) }; return }
+		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { val field = activeField ?: search; val (start, end) = KeyboardSelection.range(field.text, field.selectionStart, field.selectionEnd, erase = true); field.text.delete(start, end); return }
 		val connection = currentInputConnection ?: return
-		if (!connection.getSelectedText(0).isNullOrEmpty()) connection.commitText("", 1) else { val before = connection.getTextBeforeCursor(32, 0); if (before.isNullOrEmpty()) connection.deleteSurroundingTextInCodePoints(1, 0) else connection.deleteSurroundingText(before.length - previousGrapheme(before, before.length), 0) }
+		if (!connection.getSelectedText(0).isNullOrEmpty()) connection.commitText("", 1) else { val before = connection.getTextBeforeCursor(32, 0); if (before.isNullOrEmpty()) connection.deleteSurroundingTextInCodePoints(1, 0) else connection.deleteSurroundingText(before.length - KeyboardSelection.previousGrapheme(before, before.length), 0) }
 		updateMatches()
 	}
-	// Code points split emoji such as 👍🏽, 🇺🇸 and 👩‍💻; delete one user-perceived character.
-	private fun previousGrapheme(text: CharSequence, end: Int) = BreakIterator.getCharacterInstance().run { setText(text.toString()); preceding(end).coerceAtLeast(0) }
 	private fun drawKeys() {
 		keys.removeAllViews()
 		val rows = if (numbers) listOf("1234567890", "@#%&*()-+=", ".,!?/:;_'\"") else listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
@@ -174,7 +171,7 @@ class SnippetKeyboard: InputMethodService() {
 		keys.addView(controls)
 	}
 	private fun type(text: String) {
-		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { if (mode == KeyboardMode.SEARCH && text == "\n") return; val field = activeField ?: search; field.text.replace(field.selectionStart.coerceAtLeast(0), field.selectionEnd.coerceAtLeast(0), text); return }
+		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { if (mode == KeyboardMode.SEARCH && text == "\n") return; val field = activeField ?: search; val (start, end) = KeyboardSelection.range(field.text, field.selectionStart, field.selectionEnd); field.text.replace(start, end, text); return }
 		val connection = currentInputConnection ?: return
 		if (text == "\n") { val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE; if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) connection.performEditorAction(action) else connection.commitText("\n", 1) }
 		else connection.commitText(text, 1)

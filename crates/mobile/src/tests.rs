@@ -27,6 +27,30 @@ fn offline_edits_survive_restart_and_use_the_existing_outbox() {
     assert_eq!(db.pending().unwrap()[0].1["body"]["operation_id"], operation["body"]["operation_id"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn keyboard_cache_reuses_unchanged_snapshots_and_honors_replacement_and_sign_out() {
+    let shared = tempfile::tempdir().unwrap();
+    let path = shared.path().join("keyboard.json");
+    let mut cache = KeyboardCache::default();
+    Paths::atomic_write(&path, br#"{"generation":"one"}"#, false).unwrap();
+    let first = cache.read(shared.path()).unwrap();
+    assert!(Arc::ptr_eq(&first, &cache.read(shared.path()).unwrap()));
+
+    Paths::atomic_write(&path, br#"{"generation":"two"}"#, false).unwrap();
+    let second = cache.read(shared.path()).unwrap();
+    assert_eq!(second["generation"], "two");
+    assert!(Arc::ptr_eq(&second, &cache.read(shared.path()).unwrap()));
+    let marker = shared.path().join("keyboard.signed-out");
+    fs::write(&marker, "signed out").unwrap();
+    assert_eq!(*cache.read(shared.path()).unwrap(), Mobile::signed_out_snapshot());
+    assert!(cache.0.is_none());
+    fs::remove_file(marker).unwrap();
+    assert!(!Arc::ptr_eq(&second, &cache.read(shared.path()).unwrap()));
+    fs::remove_file(path).unwrap();
+    assert!(cache.read(shared.path()).is_err());
+}
+
 #[test]
 fn keyboard_generation_is_stable_across_connections_and_rejects_stale_selection() {
     let fixture = Fixture::new();

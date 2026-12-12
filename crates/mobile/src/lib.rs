@@ -3,9 +3,40 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, BTreeSet}, ffi::{CStr, CString, c_char}, fs, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, ffi::{CStr, CString, c_char}, fs, path::Path, sync::Arc};
 use typerelay_client::{assets::Assets, config::Match, database::Database, editor::Paths, panel::Panel, sync::{Credentials, ServerError, Sync}, templates::Templates};
 use typerelay_core::rich_text::{RichRequest, RichText};
+
+#[cfg(unix)]
+#[derive(Default)]
+struct KeyboardCache(Option<(fs::File, Arc<Value>)>);
+
+#[cfg(unix)]
+static KEYBOARD_CACHE: std::sync::Mutex<KeyboardCache> = std::sync::Mutex::new(KeyboardCache(None));
+
+#[cfg(unix)]
+impl KeyboardCache {
+    fn read(&mut self, shared: &Path) -> Result<Arc<Value>> {
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let marker = shared.join("keyboard.signed-out");
+        if marker.try_exists()? { self.0 = None; return Ok(Arc::new(Mobile::signed_out_snapshot())); }
+        let path = shared.join("keyboard.json");
+        // Publication is atomic. Holding the old file open prevents inode reuse between reads.
+        if let Some((file, snapshot)) = &self.0 {
+            let current = fs::metadata(&path)?;
+            let cached = file.metadata()?;
+            if current.dev() == cached.dev() && current.ino() == cached.ino() { return Ok(Arc::clone(snapshot)); }
+        }
+        self.0 = None;
+        let mut file = fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let snapshot = Arc::new(serde_json::from_slice(&bytes)?);
+        if marker.try_exists()? { return Ok(Arc::new(Mobile::signed_out_snapshot())); }
+        self.0 = Some((file, Arc::clone(&snapshot)));
+        Ok(snapshot)
+    }
+}
 
 pub struct Mobile;
 #[derive(Debug)]
@@ -26,9 +57,14 @@ impl Mobile {
         Ok(())
     }
     fn signed_out_snapshot() -> Value { json!({"generation":"signed-out","libraries":[]}) }
-    fn keyboard_snapshot(shared: &Path) -> Result<Value> {
-        if shared.join("keyboard.signed-out").try_exists()? { return Ok(Self::signed_out_snapshot()); }
-        Ok(serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?)
+    #[cfg(unix)]
+    fn keyboard_snapshot(shared: &Path) -> Result<Arc<Value>> {
+        KEYBOARD_CACHE.lock().unwrap_or_else(|error| error.into_inner()).read(shared)
+    }
+    #[cfg(not(unix))]
+    fn keyboard_snapshot(shared: &Path) -> Result<Arc<Value>> {
+        if shared.join("keyboard.signed-out").try_exists()? { return Ok(Arc::new(Self::signed_out_snapshot())); }
+        Ok(Arc::new(serde_json::from_slice(&fs::read(shared.join("keyboard.json"))?)?))
     }
     fn clear_storage(directory: &Path, shared: &Path) -> Result<()> {
         let mut errors = Vec::new();
@@ -48,7 +84,7 @@ impl Mobile {
     pub fn dispatch(directory: &Path, shared: &Path, request: &Value) -> Result<Value> {
         let action = Self::text(request, "action")?;
         // Extensions use only these read-only operations, without opening the SQLite database.
-        if action == "keyboard" { return Self::keyboard_snapshot(shared); }
+        if action == "keyboard" { return Ok(Arc::unwrap_or_clone(Self::keyboard_snapshot(shared)?)); }
         if action == "keyboard_matches" {
             let snapshot = Self::keyboard_snapshot(shared)?;
             ensure!(snapshot["generation"] == request["generation"], StaleKeyboardSnapshot);
@@ -88,6 +124,8 @@ impl Mobile {
         let marker = shared.join("keyboard.signed-out");
         if action == "reset" {
             let blocked = Paths::atomic_write(&marker, b"signed out", false);
+            #[cfg(unix)]
+            { KEYBOARD_CACHE.lock().unwrap_or_else(|error| error.into_inner()).0 = None; }
             let cleaned = Self::clear_storage(directory, shared);
             blocked?;
             cleaned?;
