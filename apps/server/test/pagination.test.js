@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { Libraries } from '../services/libraries.js';
 import { PublicApi } from '../api/public.js';
 
 test('pagination visits mixed-case and punctuation IDs exactly once', () => {
@@ -14,4 +15,17 @@ test('pagination visits mixed-case and punctuation IDs exactly once', () => {
 		} while (cursor);
 		assert.deepEqual(seen, [...ids].sort());
 	}
+});
+
+test('Trash cursors distinguish library and snippet IDs even across a page boundary', async t => {
+	const id = '507f1f77bcf86cd799439011';
+	const rows = [{ id, type: 'library' }, { id, type: 'snippet' }, { id: id + '-', type: 'snippet' }];
+	t.mock.method(Libraries, 'trash', async () => [...rows].reverse());
+	const page = cursor => PublicApi.run('list_trash', {}, {}, {}, { cursor, limit: 1 });
+	const first = await page();
+	const second = await page(first.next_cursor);
+	const last = await page(second.next_cursor);
+	assert.deepEqual([...first.items, ...second.items, ...last.items], rows);
+	assert.equal(last.next_cursor, null);
+	assert.deepEqual(await page(id), last);
 });

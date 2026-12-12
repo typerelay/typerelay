@@ -7,7 +7,7 @@ import { Security } from '../services/security.js';
 import { Support, Yaml } from '../services/support.js';
 import { Libraries } from '../services/libraries.js';
 import { Team } from '../services/team.js';
-import { Integration, IntegrationToken, ApiAudit, Member, Account, Library, Snippet, Device, Conflict, Operation, OAuthClient } from '../model/index.js';
+import { mongoose, Integration, IntegrationToken, ApiAudit, Member, Account, Library, Snippet, Device, Conflict, Operation, OAuthClient } from '../model/index.js';
 import { operations } from './catalog.js';
 import { Billing } from '../services/billing.js';
 import { ApiRateLimit } from '../rate_limit.js';
@@ -35,11 +35,30 @@ export class PublicApi {
 		Support.assert(Number.isInteger(limit) && limit >= 1 && limit <= 100, 'Limit must be 1–100');
 		return limit;
 	}
-	static page(rows, query) {
+	static page(rows, query, key = row => String(row.id)) {
 		const limit = PublicApi.pageLimit(query);
-		const sorted = rows.map(row => PublicApi.clean(row)).sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
-		const rest = sorted.filter(row => !query.cursor || String(row.id) > String(query.cursor));
-		return { items: rest.slice(0, limit), next_cursor: rest.length > limit ? String(rest[limit - 1].id) : null };
+		const rest = rows.map(row => PublicApi.clean(row)).filter(row => !query.cursor || key(row) > String(query.cursor)).sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+		return { items: rest.slice(0, limit), next_cursor: rest.length > limit ? key(rest[limit - 1]) : null };
+	}
+	static async conflicts(ctx, query) {
+		const limit = PublicApi.pageLimit(query);
+		return mongoose.connection.transaction(async session => {
+			const actor = await Support.context(ctx.user, ctx.account, session);
+			const libraries = await Libraries.editable(actor, session);
+			const revisions = new Map(libraries.map(library => [String(library._id), library.revision]));
+			const filter = { account: ctx.account, library: { $in: libraries.map(library => library._id) }, resolved: false };
+			if (query.cursor) filter._id = { $gt: Support.id(query.cursor) };
+			const rows = await Conflict.find(filter).select('-server').sort({ _id: 1 }).limit(limit + 1).session(session).read('primary').lean();
+			const items = rows.slice(0, limit);
+			const records = await Snippet.find({ account: ctx.account, library: filter.library, id: { $in: items.map(item => item.snippet) }, state: { $ne: 'purged' } }).select('id account library title trigger content position revision state -_id').session(session).read('primary').lean();
+			const current = new Map(records.map(record => [record.id, record]));
+			for (const item of items) {
+				const record = current.get(item.snippet);
+				item.server = record && Support.equal(record.library, item.library) ? Libraries.entry(record) : null;
+				item.base_revision = revisions.get(String(item.library));
+			}
+			return { items, next_cursor: rows.length > limit ? String(items.at(-1)._id) : null };
+		}, { readConcern: { level: 'snapshot' } });
 	}
 	static async mount(app, authLimit, tokenLimit = authLimit) {
 		const validators = new Map(operations.filter(operation => operation.method !== 'get').map(operation => [operation.id, new Ajv({ strict: false }).compile(ApiSchema.body(operation))]));
@@ -192,14 +211,15 @@ export class PublicApi {
 			case 'export_library': return Yaml.export((await Libraries.get(ctx, id)).snippets.map(Libraries.exportEntry));
 			case 'preview_import': return Libraries.previewImport(params.format, body);
 			case 'commit_import': return Libraries.commitImport(ctx, params.format, body, session);
-			case 'list_trash': return PublicApi.page(await Libraries.trash(ctx), query);
+			case 'list_trash': {
+				// ! sorts before all ID characters. Older cursors consumed every type for the given ID.
+				const cursor = query.cursor && !String(query.cursor).includes('!') ? query.cursor + '!snippet' : query.cursor;
+				return PublicApi.page(await Libraries.trash(ctx), { ...query, cursor }, row => row.id + '!' + row.type);
+			}
 			case 'change_trash': Support.assert(['trash', 'restore'].includes(body.action), 'Use the purge endpoint for permanent deletion'); return Libraries.trashAction(ctx, body.target, body.action, session);
 			case 'purge_item': return Libraries.trashAction(ctx, body.target, 'purge', session);
 			case 'empty_trash': return Libraries.empty(ctx, body.targets, session);
-			case 'list_conflicts': {
-				const libraries = await Libraries.editable(ctx);
-				return PublicApi.page(await Conflict.find({ account: ctx.account, library: { $in: libraries.map(library => library._id) }, resolved: false }).lean(), query);
-			}
+			case 'list_conflicts': return PublicApi.conflicts(ctx, query);
 			case 'resolve_conflict': return Libraries.resolve(ctx, id, body, session);
 			case 'get_operation': { const prior = await Operation.findOne({ account: ctx.account, user: ctx.user, operation: id, ...Libraries.live() }).lean(); if (prior) Auth.requireScope(ctx, prior.result.api_scope || 'internal:receipt'); return prior ? { found: true, ...await Libraries.receipt(ctx, prior.result) } : { found: false }; }
 			case 'get_team': return Team.list(ctx);

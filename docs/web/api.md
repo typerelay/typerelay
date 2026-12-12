@@ -16,11 +16,11 @@ Private libraries are creator-only. Shared libraries are visible to their creato
 
 ## Libraries and snippets
 
-Mutations below require `operation_id` (16–128 alphanumeric, underscore or hyphen characters; UUID recommended). Persist it before sending. Identical retries return the committed result; different payloads with a reused ID return 409.
+Mutations below require `operation_id` (16–128 alphanumeric, underscore or hyphen characters; UUID recommended). Persist it before sending. Identical retries return the committed result. Reusing the ID with a different method, path, target or body returns 409.
 
 - `GET /api/v2/libraries`: accessible libraries.
 - `POST /api/v2/import/preview {yaml}`: Rust validation and parsed matches; does not persist.
-- `POST /api/v2/libraries {operation_id,name,yaml}`: new private library; filenames never identify existing libraries.
+- `POST /api/v2/libraries {operation_id,name,yaml?}` creates a private library. Supply `yaml` or `snippets`. Omit both for an empty library. Sending both returns 400.
 - `PATCH /api/v2/libraries/:id {operation_id,base_revision,name,shared,editable,members[],groups[]}`: rename/permissions. `deleted:true` explicitly deletes a library.
 - `POST /api/v2/libraries/:id/snippets {operation_id,base_revision,changes[],yaml?}`: merge changes atomically. Each change: `{id,base_revision,base?,value}`; value is `{trigger,replace}` or null for deletion; new snippets have null base_revision. Web edits retain IDs; desktop trigger renames delete/create.
 - Normal sync uploads structured content only. YAML is accepted for import and generated for export, with a managed-file header.

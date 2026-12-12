@@ -3,6 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import express from 'express';
+import Ajv from 'ajv/dist/2020.js';
 import { strToU8, zipSync } from 'fflate';
 import { mongoose, Account, Library, User, Member, Integration, IntegrationToken, ApiAudit, OAuthClient, Migration, Operation, SnippetAsset } from '../model/index.js';
 import { Support } from '../services/support.js';
@@ -112,6 +113,45 @@ test('personal tokens are full access, non-expiring, hashed and revocable', asyn
 	await Integration.updateOne({ _id: grant._id }, { $set: { revoked: true } });
 	assert.equal((await ApiFixture.request('/me', 'GET', null, token)).status, 401);
 });
+test('library creation rejects ambiguous sources before parsing or staging assets', async t => {
+	const body = { operation_id: randomUUID(), name: 'Ambiguous', yaml: 'invalid yaml', snippets: [] };
+	await assert.rejects(Libraries.stage(ApiFixture.owner, body), /either yaml or snippets/);
+	await assert.rejects(Libraries.create(ApiFixture.owner, body), /either yaml or snippets/);
+	const stage = t.mock.method(Libraries, 'stage');
+	assert.equal((await ApiFixture.request('/libraries', 'POST', body)).status, 400);
+	assert.equal(stage.mock.callCount(), 0);
+});
+
+test('conflict review returns current server content and its library revision, including after a move', async () => {
+	const { account, user: creator } = ApiFixture.owner;
+	const library = await Library.create({ account, creator, name: 'Destination', revision: 8 });
+	const snippet = randomUUID();
+	const content = { version: 1, type: 'plain_text', text: 'Current' };
+	await mongoose.models.Snippet.create({ account, library: library._id, id: snippet, revision: 4, content, state: 'active' });
+	const conflict = await mongoose.models.Conflict.create({ account, user: creator, library: library._id, moved: true, snippet, local: null, base: null, server: { library: new mongoose.Types.ObjectId(), content: { ...content, text: 'Obsolete' } } });
+	const missing = await mongoose.models.Conflict.create({ account, user: creator, library: library._id, snippet: randomUUID(), local: { content }, base: null, server: { content } });
+	const first = await ApiFixture.request('/conflicts?limit=1');
+	assert.equal(first.status, 200);
+	const [review] = first.value.items;
+	assert.equal(review.id, conflict.id);
+	assert.equal(review.library, library.id);
+	assert.equal(review.base_revision, 8);
+	assert.equal(review.server.library, library.id);
+	assert.equal(review.server.revision, 4);
+	assert.deepEqual(review.server.content, content);
+	const last = await ApiFixture.request('/conflicts?cursor=' + first.value.next_cursor);
+	assert.equal(last.value.items[0].id, missing.id);
+	assert.equal(last.value.items[0].server, null);
+	const validate = new Ajv({ strict: false }).compile(ApiSchema.response({ id: 'list_conflicts' }));
+	for (const page of [first, last]) assert.ok(validate(page.value), JSON.stringify(validate.errors));
+	const resolution = { operation_id: randomUUID(), base_library: review.library, base_revision: review.base_revision, choice: 'server' };
+	await Library.updateOne({ _id: library._id }, { $inc: { revision: 1 } });
+	assert.equal((await ApiFixture.request('/conflicts/' + review.id, 'POST', resolution)).status, 409);
+	const updated = (await ApiFixture.request('/conflicts?limit=1')).value.items[0];
+	assert.equal(updated.base_revision, 9);
+	assert.equal((await ApiFixture.request('/conflicts/' + review.id, 'POST', { ...resolution, operation_id: randomUUID(), base_revision: updated.base_revision })).status, 200);
+});
+
 test('private CRUD, metadata, retries and search use the shared sync data', async () => {
 	const body = { operation_id: randomUUID(), name: 'Code', snippets: [{ id: randomUUID(), title: 'Tabs', trigger: null, content: { version: 1, type: 'code', language: 'rust', text: '\t  fn main() {}\n\n' } }] };
 	const created = await ApiFixture.request('/libraries', 'POST', body); assert.equal(created.status, 200);
@@ -285,6 +325,10 @@ test('revocation and member removal invalidate integrations', async () => {
 });
 test('OpenAPI catalog covers every route and mutation has operation ID', () => {
 	const docs = Object.values(spec.paths).flatMap(path => Object.values(path));
+	const member = spec.paths['/team/members/{id}'].patch.requestBody.content['application/json'];
+	assert.equal(member.example.role, 'member');
+	assert.equal(member.schema.example.role, 'member');
+	assert.match(member.schema.properties.role.description, /removes the member/);
 	const direct = ['upload_asset', 'asset_presence', 'download_asset', 'cache_remote_asset', 'refresh_remote_asset', 'export_library_bundle', 'import_library_bundle'];
 	assert.deepEqual(docs.map(doc => doc.operationId).sort(), [...operations.map(operation => operation.id), ...direct].sort());
 	for (const operation of operations.filter(operation => operation.mutation)) assert.ok(ApiSchema.body(operation).required.includes('operation_id'));
