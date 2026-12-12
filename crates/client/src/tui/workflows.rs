@@ -220,7 +220,7 @@ impl App {
                 if let Some(draft)=context.get("draft").filter(|draft|!draft.is_null()&&context["active"]!=true) {self.resume_draft(serde_json::from_value(draft.clone())?)?;}
                 let library = db.library(&destination.id)?;
                 self.move_audience = Some(Database::audience(&library).to_owned());
-                self.move_destination = Some(destination.id);
+                self.move_destination = self.file.as_ref().is_none_or(|file| file.id != destination.id).then_some(destination.id);
                 self.move_choices = vec![library];
                 self.persist_draft(true)?;
             },
@@ -316,7 +316,22 @@ impl App {
                     },
                     Mode::Conflicts=>match code.unwrap() {
                         KeyCode::Char('l'|'s')=>{let mut view=Workflow::new(Mode::Confirm,"Resolve conflict with selected version? y confirms · esc cancels");view.context=json!({"id":row["_id"],"library":row["library"],"base_revision":row["base_revision"],"choice":if code==Some(KeyCode::Char('l')){"local"}else{"server"}});self.workflow=Some(view);},
-                        KeyCode::Char('m')=>{self.ensure_idle()?;let value=["local","server","base"].iter().find_map(|key|row.get(*key).filter(|value|value["content"].is_object())).context("Conflict has no remaining version to merge")?;let entry=Self::recovered_entry(&json!({"data":value}))?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(row["library"].as_str().context("Conflict library unavailable")?)?;let index=file.ids.iter().position(|id|row["snippet"]==*id);let mut draft=Draft::new(&file,index,entry,None);draft.conflict=row["_id"].as_str().map(str::to_owned);draft.conflict_revision=row["base_revision"].as_i64();db.put_draft(&self.identity,&draft,None)?;self.draft_gate=true;self.resume_draft(draft)?;},_=>(),
+                        KeyCode::Char('m') => {
+                            self.ensure_idle()?;
+                            let value = ["local","server","base"].iter().find_map(|key| row.get(*key).filter(|value| value["content"].is_object())).context("Conflict has no remaining version to merge")?;
+                            let entry = Self::recovered_entry(&json!({"data":value}))?;
+                            let db = Database::open(&self.store.directory)?;
+                            let file = db.editor_id(row["library"].as_str().context("Conflict library unavailable")?)?;
+                            let snippet = row["snippet"].as_str().context("Conflict snippet unavailable")?;
+                            let index = file.ids.iter().position(|id| id == snippet);
+                            let mut draft = Draft::new(&file,index,entry,None);
+                            draft.origin_snippet = Some(snippet.to_owned());
+                            draft.conflict = row["_id"].as_str().map(str::to_owned);
+                            draft.conflict_revision = row["base_revision"].as_i64();
+                            db.put_draft(&self.identity,&draft,None)?;
+                            self.draft_gate = true;
+                            self.resume_draft(draft)?;
+                        },_=>(),
                     },_=>(),
                 }
             }
@@ -418,6 +433,70 @@ mod tests {
     fn account_switch_hides_old_drafts_and_active_identity_change_rejects_write() {
         let root=tempfile::tempdir().unwrap();std::fs::create_dir(root.path().join("sync")).unwrap();let path=root.path().join("sync/credentials.json");std::fs::write(&path,json!({"server":"https://one.invalid","account":"one"}).to_string()).unwrap();let mut first=app(root.path());new_draft(&mut first,"Private draft");std::fs::write(&path,json!({"server":"https://one.invalid","account":"two"}).to_string()).unwrap();first.expansion=App::text("Changed");assert!(first.persist_draft(false).is_err());drop(first);let second=app(root.path());assert!(!second.draft_gate);
     }
+    #[test]
+    fn ordinary_drafts_keep_the_opened_audience_until_the_user_reviews_it_again() {
+        for shared in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = app(root.path());
+            let db = Database::open(&app.store.directory).unwrap();
+            let mut library = json!({"_id":"source","name":"Source","shared":shared,"audience":"team-a","state":"active","revision":1,"permissions":{"read":true,"edit":true},"records":[{"id":"one","revision":1,"state":"active","content":{"version":1,"type":"plain_text","text":"Original"}}]});
+            db.apply(&json!({"library":library}), None).unwrap();
+            app.file = Some(db.editor("Source").unwrap());
+            app.screen = Screen::Browse;
+            app.snippets_state.select(Some(0));
+            app.edit(false).unwrap();
+            library["shared"] = json!(true);
+            library["audience"] = json!("team-b");
+            library["revision"] = json!(2);
+            db.apply(&json!({"library":library}), None).unwrap();
+            app.expansion = App::text("Private draft");
+            app.persist_draft(true).unwrap();
+            drop(app);
+            let mut reopened = self::app(root.path());
+            key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(reopened.screen, Screen::Edit);
+            assert_eq!(reopened.move_audience.as_deref(), Some(if shared { "team-a" } else { "personal" }));
+            for as_new in [false, true] {
+                assert!(reopened.save_snippet(as_new).unwrap_err().to_string().contains("sharing changed"));
+                assert!(!db.has_pending().unwrap());
+                assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace, "Private draft");
+                assert_eq!(db.editor("Source").unwrap().entries[0].replace, "Original");
+            }
+            key(&mut reopened, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            reopened.handle(Event::Paste("Draft destination".into()));
+            key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+            reopened.handle(Event::Paste("Source".into()));
+            key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(reopened.move_audience.as_deref(), Some("team-b"));
+            key(&mut reopened, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            assert!(!reopened.error, "{}", reopened.status);
+            assert_eq!(db.pending().unwrap()[0].1["body"]["destination_audience"], "team-b");
+            assert_eq!(db.editor("Source").unwrap().entries[0].replace, "Private draft");
+        }
+    }
+
+    #[test]
+    fn purging_a_trashed_conflict_scrubs_its_open_merge_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.import("Local", "matches: [{replace: Original}]").unwrap();
+        db.edit(&file, Some(0), None).unwrap();
+        db.set_meta("conflicts", &json!([{"_id":"conflict","library":file.id,"snippet":file.ids[0],"local":file.entries[0].value()}])).unwrap();
+        app.command(Action::Conflicts).unwrap();
+        key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        let draft = app.draft_record.as_ref().unwrap().clone();
+        assert_eq!(draft.origin_snippet.as_ref(), Some(&file.ids[0]));
+        assert!(draft.file.ids.is_empty());
+        let legacy = Draft { id: uuid::Uuid::new_v4().to_string(), origin_snippet: None, ..draft.clone() };
+        db.put_draft(&Value::Null, &legacy, None).unwrap();
+        db.empty(&db.trash().unwrap()).unwrap();
+        app.refresh();
+        assert!(app.draft_record.is_none());
+        assert!(db.drafts(&Value::Null).unwrap().is_empty());
+        assert!(db.save_draft(&Value::Null, &draft, true).is_err());
+    }
+
     #[test]
     fn purge_scrubs_open_editor_and_cannot_resurrect_draft() {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let file=db.import("Local","matches: [{replace: Original}]").unwrap();app.file=Some(file.clone());app.screen=Screen::Browse;app.snippets_state.select(Some(0));app.edit(false).unwrap();app.expansion=App::text("Unsaved private edit");app.persist_draft(true).unwrap();db.edit(&file,Some(0),None).unwrap();db.empty(&db.trash().unwrap()).unwrap();app.refresh();assert_eq!(app.screen,Screen::Files);assert!(App::value(&app.expansion).is_empty());assert!(app.draft_record.is_none());assert!(db.drafts(&Value::Null).unwrap().is_empty());

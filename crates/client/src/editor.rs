@@ -31,7 +31,7 @@ impl Paths {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct OpenFile { pub name: String, pub entries: Vec<Match>, pub id: String, pub revision: i64, pub ids: Vec<String>, pub revisions: Vec<i64> }
+pub struct OpenFile { pub name: String, pub entries: Vec<Match>, pub id: String, pub revision: i64, pub ids: Vec<String>, pub revisions: Vec<i64>, #[serde(skip)] pub audience: Option<String> }
 impl OpenFile {
     pub fn search(&self, query: &str) -> Vec<usize> {
         let query = query.to_lowercase();

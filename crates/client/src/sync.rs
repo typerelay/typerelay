@@ -114,7 +114,7 @@ impl Sync {
         ensure!(size > 0 && size <= 2 * 1048576, "Invalid asset size");
         let sources = metadata["source_urls"].as_array();
         ensure!(metadata["source_urls"].is_null() || sources.is_some_and(|sources| sources.iter().all(Value::is_string)), "Invalid asset sources");
-        if let Some((mut cached, bytes)) = db.asset(id)? && bytes.len() == size as usize {
+        if let Some((mut cached, bytes)) = db.asset(id)? && bytes.len() == size as usize && format!("{:x}", Sha256::digest(&bytes)) == id {
             if sources.is_none_or(|sources| sources.iter().all(|source| cached["source_urls"].as_array().is_some_and(|values| values.contains(source)))) { return Ok(()); }
             cached["source_urls"] = metadata["source_urls"].clone();
             return db.put_asset(&cached, &bytes, true);
@@ -137,8 +137,8 @@ impl Sync {
         Ok(())
     }
 
-    fn upload_assets(&self, credentials: &mut Credentials, db: &Database, seq: i64) -> Result<()> {
-        for ids in db.pending_asset_ids(seq)?.chunks(1000) {
+    fn upload_assets(&self, credentials: &mut Credentials, db: &Database, ids: &[String]) -> Result<()> {
+        for ids in ids.chunks(1000) {
             let presence = self.request(credentials, reqwest::Method::POST, "assets/presence", Some(&json!({"ids":ids})))?;
             let missing = presence["missing"].as_array().context("Missing asset presence result")?;
             for id in ids {
@@ -217,7 +217,7 @@ impl Sync {
         self.credentials()?;
         Database::open(&self.directory)?.enroll_id(id)
     }
-	pub fn resolve_conflict_as(&self, expected: Option<&Value>, id: &str, library: &str, revision: i64, choice: &str, value: Option<Value>) -> Result<Option<String>> {
+	pub fn resolve_conflict_as(&self, expected: Option<&Value>, id: &str, library: &str, revision: i64, choice: &str, mut value: Option<Value>) -> Result<Option<String>> {
         ensure!(["local","server","merged"].contains(&choice), "Choose a conflict resolution");
         let _lock = self.lock()?;
         if let Some(expected) = expected { ensure!(crate::drafts::Draft::identity(&self.root)? == *expected, "Connection changed; nothing was sent"); }
@@ -226,8 +226,14 @@ impl Sync {
         let conflict = db.review_conflicts()?.into_iter().find(|row| row["_id"] == id).context("Conflict no longer exists")?;
         ensure!(conflict["library"] == library && conflict["base_revision"] == revision, "Library changed. Review the conflict again.");
         if choice == "merged" {
-            let value = value.as_ref().context("Enter the merged record")?;
-            Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?;
+            let value = value.as_mut().context("Enter the merged record")?;
+            let entry = Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?.into_iter().next().context("Missing merged record")?;
+            if entry.kind == "rich_text" {
+                // The editor can change Markdown without refreshing the source record's asset list.
+                let rendered = typerelay_core::rich_text::RichText::render(typerelay_core::rich_text::RichRequest { markdown: entry.replace, variables: entry.variables, preview: true, ..Default::default() }).map_err(anyhow::Error::msg)?;
+                self.upload_assets(&mut credentials, &db, &rendered.assets)?;
+                value["content"]["assets"] = json!(rendered.assets);
+            }
         }
         let body = json!({"operation_id":Uuid::new_v4().to_string(),"base_library":library,"base_revision":revision,"choice":choice,"value":value});
         let result = self.request(&mut credentials,reqwest::Method::POST,&format!("conflicts/{id}"),Some(&body))?;
@@ -317,7 +323,7 @@ impl Sync {
         while let Some((seq, mut operation)) = db.next_pending()? && seq <= last_seq {
             let result = (|| -> Result<Value> {
                 let id = operation["library"].as_str().context("Missing library")?;
-                self.upload_assets(credentials, &db, seq)?;
+                self.upload_assets(credentials, &db, &db.pending_asset_ids(seq)?)?;
                 if operation["kind"] == "merge_synced" {
                     if operation.get("trash_body").is_none() {
                         let moved = self.send_reviewed(credentials, "snippets/batch", &operation["move_body"])?;
@@ -737,7 +743,10 @@ mod tests {
         worker.join().unwrap();
     }
     #[test]
-    fn size_mismatched_cached_asset_is_replaced_by_a_verified_download() {
+    fn damaged_cached_asset_is_replaced_by_a_verified_download() {
+        for same_size in [false, true] { verify_cache_repair(same_size); }
+    }
+    fn verify_cache_repair(same_size: bool) {
         let root=tempfile::tempdir().unwrap(); let directory=root.path().join("snippets"); let db=Database::open(&directory).unwrap();
         let id="0123456789abcdef01234567"; let snippet="snippet-0000000001";
         let library=json!({"_id":id,"name":"Mine","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":snippet,"trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"One"},"revision":1,"state":"active","position":0}]});
@@ -746,8 +755,8 @@ mod tests {
         let mut bytes=std::io::Cursor::new(Vec::new()); image::RgbaImage::from_pixel(1,1,image::Rgba([0,0,0,255])).write_to(&mut bytes,image::ImageFormat::Png).unwrap(); let bytes=bytes.into_inner(); let asset=format!("{:x}",Sha256::digest(&bytes));
         let mut fresh=initial.clone(); fresh["cursor"]=json!(2); fresh["assets"]=json!([{"id":asset,"mime_type":"image/png","size":bytes.len(),"width":1,"height":1,"animated":false,"source_urls":[]}]);
         fresh["libraries"][0]["revision"]=json!(2); fresh["libraries"][0]["records"][0]["revision"]=json!(2); fresh["libraries"][0]["records"][0]["content"]=json!({"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{asset})"),"assets":[asset]});
-        // Seed a cache whose stored bytes are shorter than the server metadata, as after a truncated download.
-        db.put_asset(&json!({"id":asset,"mime_type":"image/png","size":bytes.len(),"width":1,"height":1,"source_urls":[]}), b"truncated".as_slice(), true).unwrap();
+        let damaged = if same_size { vec![0; bytes.len()] } else { b"truncated".to_vec() };
+        db.put_asset(&json!({"id":asset,"mime_type":"image/png","size":bytes.len(),"width":1,"height":1,"source_urls":[]}), &damaged, true).unwrap();
         let expected=bytes.clone(); let listener=TcpListener::bind("127.0.0.1:0").unwrap(); let server=format!("http://{}",listener.local_addr().unwrap());
         let worker=std::thread::spawn(move||{
             for index in 0..3 {
@@ -883,6 +892,64 @@ mod tests {
         assert_eq!(send("pending"), json!(["pending"]));
         worker.join().unwrap();
     }
+    #[test]
+    fn merged_markdown_uploads_new_images_before_resolving_and_retries_after_failure() {
+        use std::io::BufRead;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let sync = Sync::new(root.path().into(),directory.clone()).unwrap();
+        let db = Database::open(&directory).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}",listener.local_addr().unwrap());
+        sync.secret(&Credentials { server,user:None,account:None,device:None,access_token:"access".into(),refresh_token:String::new() }).unwrap();
+        let library = json!({"_id":"source","name":"Source","revision":7,"state":"active","permissions":{"read":true,"edit":true},"records":[]});
+        db.apply(&json!({"protocol":6,"libraries":[library],"conflicts":[{"_id":"conflict","library":"source","snippet":"one"}]}),None).unwrap();
+        let bytes = b"image bytes";
+        let asset = format!("{:x}", Sha256::digest(bytes));
+        let merged = json!({"content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{asset})"),"assets":["stale"]}});
+        db.put_asset(&json!({"id":asset,"mime_type":"image/png","source_urls":[]}), bytes, false).unwrap();
+        let worker = std::thread::spawn(move || {
+            for step in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = std::io::BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") { assert!(request.read_line(&mut headers).unwrap() > 0); }
+                let size = headers.to_lowercase().lines().find_map(|line| line.strip_prefix("content-length: ").and_then(|n| n.parse().ok())).unwrap_or(0);
+                let mut body = vec![0; size];
+                request.read_exact(&mut body).unwrap();
+                let response = match step {
+                    0 | 2 => {
+                        assert!(headers.starts_with("POST /api/v2/assets/presence "));
+                        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ids"], json!([asset]));
+                        json!({"missing":[asset]})
+                    }
+                    1 | 3 => {
+                        assert!(headers.starts_with(&format!("PUT /api/v2/assets/{asset} ")));
+                        assert_eq!(body, bytes);
+                        json!({})
+                    }
+                    4 => {
+                        assert!(headers.starts_with("POST /api/v2/conflicts/conflict "));
+                        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["value"]["content"]["assets"], json!([asset]));
+                        json!({"resolved":"conflict"})
+                    }
+                    _ => {
+                        assert!(headers.starts_with("GET /api/v2/sync?cursor=0 "));
+                        json!({"protocol":6,"libraries":[library],"conflicts":[]})
+                    }
+                }.to_string();
+                let status = if step == 1 { "503 Unavailable" } else { "200 OK" };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let resolve = || sync.resolve_conflict_as(None,"conflict","source",7,"merged",Some(merged.clone()));
+        assert_eq!(resolve().unwrap_err().downcast_ref::<ServerError>().unwrap().status, 503);
+        assert_eq!(db.review_conflicts().unwrap().len(),1);
+        assert!(resolve().unwrap().is_none());
+        worker.join().unwrap();
+        assert!(db.review_conflicts().unwrap().is_empty());
+    }
+
     #[test]
     fn stale_conflict_revision_or_library_stops_before_sending() {
         let root = tempfile::tempdir().unwrap();
