@@ -19,6 +19,8 @@ Both paid plans start at one purchased seat. Pending invitations reserve seats. 
 
 Scheduled reductions reserve the future capacity immediately. Cancel a scheduled change in Subscription before choosing another plan or seat count. Stripe confirms upgrades using the exact plan and seat count selected in TypeRelay. The general customer portal manages invoices, payment details, billing details, and cancellation; plan and seat selection starts in TypeRelay.
 
+If someone edits the schedule directly in Stripe, TypeRelay leaves those changes in place. Review the schedule in Stripe before changing your plan or seat count again. A pending change still needs confirmation. A canceled request does not change your plan.
+
 Confirm your email address before opening paid Checkout. If payment is incomplete, your existing no-card trial continues until its original expiry.
 
 Opening Checkout reserves its selected capacity during a trial. Finish the existing checkout or cancel it in Subscription before choosing another quantity. The reservation also clears if checkout expires or its subscription is canceled or expires before activation. You can then start a new checkout.
