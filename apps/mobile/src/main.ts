@@ -99,6 +99,7 @@ export class MobileApp {
  static reconcile(state: State) {
   if (!Auth.tokens && MobileApp.$('login').hidden) MobileApp.restoreLoginServer();
   MobileApp.$('login').hidden = !!Auth.tokens; MobileApp.$('signed-in').hidden = !Auth.tokens;
+  MobileApp.$('locked-device').hidden = Preview.enabled || !!Auth.tokens || !Auth.server;
   MobileApp.$('sync-status').textContent = `${state.pending} pending · ${state.conflicts.length} conflicts`;
   MobileApp.$('restore-draft').hidden = !state.draft;
   MobileApp.$('conflicts').hidden = !state.conflicts.length;
@@ -268,21 +269,25 @@ export class MobileApp {
   MobileApp.$('keyboard-settings').onclick = () => { void Native.plugin.keyboardSettings().catch(MobileApp.error); };
   MobileApp.configureSwipeSettings();
   void MobileApp.refreshTrashCount();
-  MobileApp.$('logout').onclick = () => { void MobileApp.busy(MobileApp.$('logout') as HTMLButtonElement, async () => {
-   const result = await Swal.fire({ title: 'Sign out?', text: 'Cached snippets, pending edits, and drafts will be removed from this device.', icon: 'warning', showCancelButton: true, confirmButtonText: 'Sign out' }); if (!result.isConfirmed) return;
-   MobileApp.active = false; const server = Auth.server; const tokens = Auth.tokens; const cleared = Promise.allSettled([Auth.clear()]); await MobileApp.syncJob?.catch(() => undefined); await MobileApp.draftJob.catch(() => undefined); clearTimeout(MobileApp.draftTimer);
-   try {
-    const credentialCleanup = await cleared;
-    const reset = await Promise.allSettled([Native.call('reset', { access_token: tokens?.access_token })]);
-    MobileApp.assetURLs.clear(); MobileApp.editing = null;
-    MobileApp.state = { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] };
-    for (const listener of MobileApp.listeners) listener();
-    MobileApp.switchScreen('snippets');
-    if (tokens) await Auth.revoke(server, tokens).catch(() => undefined);
-    const failure = [...credentialCleanup, ...reset].find(result => result.status === 'rejected');
-    if (failure?.status === 'rejected') throw failure.reason;
-   } finally { MobileApp.active = true; }
-  }); };
+  MobileApp.$('logout').onclick = () => { void MobileApp.busy(MobileApp.$('logout') as HTMLButtonElement, MobileApp.signOut); };
+ }
+ static async signOut() {
+  const version = Auth.version;
+  const resetLocal = !Auth.tokens;
+  const result = await Swal.fire({ title: resetLocal ? 'Reset local data?' : 'Sign out?', text: 'This permanently removes cached snippets, unsynced edits and drafts from this device. You cannot undo this. Synced data on the server will stay intact.', icon: 'warning', showCancelButton: true, focusCancel: true, confirmButtonText: resetLocal ? 'Reset local data' : 'Sign out' });
+  if (!result.isConfirmed || Auth.version !== version || Auth.completing) return;
+  MobileApp.active = false; const server = Auth.server; const tokens = Auth.tokens; const cleared = Promise.allSettled([Auth.clear()]); await MobileApp.syncJob?.catch(() => undefined); await MobileApp.draftJob.catch(() => undefined); clearTimeout(MobileApp.draftTimer);
+  try {
+   const credentialCleanup = await cleared;
+   const reset = await Promise.allSettled([Native.call('reset', { access_token: tokens?.access_token })]);
+   MobileApp.assetURLs.clear(); MobileApp.editing = null;
+   MobileApp.state = { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] };
+   for (const listener of MobileApp.listeners) listener();
+   MobileApp.switchScreen('snippets');
+   if (tokens) await Auth.revoke(server, tokens).catch(() => undefined);
+   const failure = [...credentialCleanup, ...reset].find(result => result.status === 'rejected');
+   if (failure?.status === 'rejected') throw failure.reason;
+  } finally { MobileApp.active = true; }
  }
  static configureSwipeSettings() {
   const fields: Array<[string, keyof SwipePreferences]> = [['swipe-left', 'left'], ['swipe-right', 'right'], ['swipe-right-far', 'rightFar']];
@@ -365,17 +370,19 @@ export class MobileApp {
   const selectedServer = () => advanced.open ? custom.value.trim() : Preview.enabled ? Preview.origin : hostedServers[regions.value as 'us' | 'eu'];
   advanced.ontoggle = () => { custom.disabled = !advanced.open; custom.required = advanced.open; };
   for (const radio of form.querySelectorAll<HTMLInputElement>('[name="region"]')) radio.onclick = () => { advanced.open = false; };
-  const actions = [form.querySelector<HTMLButtonElement>('[type=submit]')!, ...document.querySelectorAll<HTMLButtonElement>('.signup-regions button')];
-  const begin = async (server: string, signup = false) => {
+  const reset = MobileApp.$('reset-device') as HTMLButtonElement;
+  const actions = [form.querySelector<HTMLButtonElement>('[type=submit]')!, ...document.querySelectorAll<HTMLButtonElement>('.signup-regions button'), reset];
+  const loginAction = async (operation: () => Promise<void>) => {
    if (actions[0].disabled) return;
    for (const action of actions) action.disabled = true;
-   try { await Auth.begin(server, signup); }
+   try { await operation(); }
    catch (error) { MobileApp.error(error); }
    finally { for (const action of actions) action.disabled = false; }
   };
-  form.onsubmit = event => { event.preventDefault(); void begin(selectedServer()); };
+  reset.onclick = () => { if (!Auth.tokens && Auth.server && !Preview.enabled) void loginAction(MobileApp.signOut); };
+  form.onsubmit = event => { event.preventDefault(); void loginAction(() => Auth.begin(selectedServer(), false)); };
   for (const region of ['us', 'eu'] as const) {
-   MobileApp.$('signup-' + region).onclick = () => { void begin(Preview.enabled ? Preview.origin : hostedServers[region], true); };
+   MobileApp.$('signup-' + region).onclick = () => { void loginAction(() => Auth.begin(Preview.enabled ? Preview.origin : hostedServers[region], true)); };
   }
   MobileApp.$('settings-sync').onclick = () => { void MobileApp.busy(MobileApp.$('settings-sync') as HTMLButtonElement, MobileApp.sync); };
   MobileApp.$('profile').onclick = MobileApp.showSettings;

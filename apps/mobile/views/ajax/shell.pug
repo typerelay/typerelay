@@ -21,6 +21,9 @@ main.mobile-app#workspace
 				button.primary-button.wide(type="submit")
 					span Sign in
 			button#cancel-sign-in.secondary-button(type="button" hidden) Cancel sign-in
+			#locked-device(hidden)
+				p We could not verify your saved sign-in. Try signing in with the original account to keep your drafts.
+				button#reset-device.danger-button.wide(type="button") Reset local data
 			p#preview-notice.preview-notice(hidden) Browser preview uses your development account. Native keyboard behavior requires the installed app.
 		div.mobile-regions.signup-regions(role="group" aria-label="Create account")
 			each label, region in { us: "Create account in US", eu: "Create account in EU" }

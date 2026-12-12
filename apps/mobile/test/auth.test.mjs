@@ -368,3 +368,38 @@ test('legacy mobile credentials must prove the same device before opening drafts
  f.requests[0]({ status: 200, data: tokens }); await pending;
  assert.equal(checked, true); assert.equal(f.storage.get('tokens').user, 'one'); assert.equal(f.Auth.tokens.user, 'one');
 });
+
+test('expired legacy sign-in keeps drafts locked until an explicit local reset', async t => {
+ const f = fixture(); const errors = [];
+ f.App = { addListener: async () => {}, getLaunchUrl: async () => null }; f.SecureStorage.setKeyPrefix = async () => {};
+ f.Auth.onError = error => errors.push(error);
+ const legacy = { ...tokens, user: undefined };
+ f.storage.set('tokens', legacy); f.storage.set('server', hostedServers.us);
+ const startup = f.Auth.initialize(async () => {}); await tick();
+ f.requests[0]({ status: 401, data: { error: 'Expired refresh' } }); await startup;
+ assert.match(errors[0].message, /Expired/); assert.equal(f.Auth.tokens, null);
+ assert.deepEqual(f.actions, ['suspend']);
+ const require = createRequire(new URL('../../server/package.json', import.meta.url));
+ const shell = require('pug').renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const dom = new (require('jsdom').JSDOM)(shell, { runScripts: 'outside-only' });
+ t.after(() => dom.window.close());
+ let confirmed = false; let warning;
+ const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const section = (from, to) => main.slice(main.indexOf(from), main.indexOf(to));
+ const login = section("  const form = MobileApp.$('login-form')", "  MobileApp.$('settings-sync').onclick");
+ const signOut = section(' static async signOut()', ' static configureSwipeSettings()');
+ const reconcile = section(' static reconcile(state:', "  MobileApp.$('sync-status').textContent = `${state.pending}");
+ Object.assign(dom.window, { Auth: f.Auth, Native: f.Native, hostedServers, Preview: f.Preview, Swal: { fire: async options => { warning = options; return { isConfirmed: confirmed }; } } });
+ dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } static switchScreen() {} static draftJob = Promise.resolve(); static assetURLs = new Map(); static listeners = [() => MobileApp.reconcile({})];' + signOut + reconcile + '} }; MobileApp.reconcile({});' + login));
+ const page = dom.window.document;
+ const reset = page.querySelector('#reset-device');
+ assert.equal(page.querySelector('#locked-device').hidden, false);
+ reset.click(); await tick();
+ assert.match(warning.text, /permanently.*unsynced edits and drafts/); assert.equal(warning.focusCancel, true);
+ assert.equal(f.storage.get('tokens'), legacy); assert.deepEqual(f.actions, ['suspend']);
+ confirmed = true; reset.click(); assert.equal(page.querySelector('#login-form [type=submit]').disabled, true); await tick();
+ assert.deepEqual(f.actions, ['suspend', 'reset']);
+ assert.equal(f.storage.has('tokens'), false); assert.equal(f.storage.has('server'), false);
+ assert.equal(page.querySelector('#locked-device').hidden, true);
+ assert.equal(page.querySelector('#login-form [type=submit]').disabled, false);
+});
