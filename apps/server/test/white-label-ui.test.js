@@ -54,3 +54,21 @@ for (const failed of [false, true]) for (const moved of [false, true]) test(`ver
 		assert.equal(document.activeElement.id, moved ? 'outside' : 'white-label-verify'); assert.equal(document.querySelector('#white-label-verify').disabled, false); assert.equal(dom.window.location.pathname, '/');
 	} finally { dom.window.close(); }
 });
+
+for (const domain of [false, true]) test(`removing a ${domain ? 'domain' : 'logo'} sends the reviewed item in the DELETE body`, async () => {
+	const { dom, client, document } = await Fixture.open();
+	try {
+		const settings = { ...Fixture.settings('old.example.test'), logo: { url: '/old.png' } };
+		client.applyWhiteLabel({ html: Fixture.render(settings) });
+		const button = document.querySelector(domain ? '#white-label-remove' : '[data-white-label-delete="logo"]');
+		document.head.insertAdjacentHTML('beforeend', '<meta name="csrf-token" content="test">');
+		client.confirm = async () => { client.applyWhiteLabel({ html: Fixture.render({ ...Fixture.settings('new.example.test'), logo: { url: '/new.png' } }) }); return true; };
+		let sent;
+		dom.window.fetch = async (path, options) => { sent = { path, method: options.method, data: JSON.parse(options.body) }; return Response.json({}); };
+		await client.onClick({ target: button });
+		assert.equal(sent.path, '/api/v2/white-label/' + (domain ? 'domain' : 'assets/logo'));
+		assert.equal(sent.method, 'DELETE');
+		if (domain) assert.equal(sent.data.version, settings.domain_version);
+		else assert.equal(sent.data.url, settings.logo.url);
+	} finally { dom.window.close(); }
+});

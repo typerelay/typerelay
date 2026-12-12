@@ -193,7 +193,7 @@ export class Server {
 			if (req.path === '/news' && !ProductUpdates.eligible(req)) return res.redirect('/');
 			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return Security.login(req, res, { showRegions: !req.query.invite }); }
 			const memberships = await Member.find({ user: req.session.user }).lean();
-			const records = await Account.find({ _id: { $in: memberships.map(member => member.account) } }).lean();
+			const records = (await Account.find({ _id: { $in: memberships.map(member => member.account) } }).select(`${Billing.reviewFields} +white_label.claim_token`).lean()).map(Billing.forReview);
 			const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at ? Billing.memberAllowed(account, memberships.find(member => String(member.account) === String(account._id))) : false));
 			const accounts = records.filter((account, index) => allowed[index]);
 			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount ? accounts[0] : null);
@@ -207,7 +207,9 @@ export class Server {
 			// Email confirmed on another device: count the signup conversion on the next page load here.
 			if (Auth.adsEnabled(req) && ctx.role === 'owner' && !req.session.signupConversion && !profile.email_confirm_by) { const tracked = await Account.findOneAndUpdate({ _id: account._id, 'acquisition.transaction_id': { $exists: true }, 'acquisition.confirmed_at': { $gte: new Date(Date.now() - 3 * 86400000) }, 'acquisition.dispatched_at': null, 'acquisition.prompted_at': null }, { $set: { 'acquisition.prompted_at': new Date() } }, { returnDocument: 'after' }).select('+acquisition').lean(); if (tracked?.acquisition?.transaction_id) { req.session.signupConversion = { account: String(account._id), redirect: req.originalUrl }; await new Promise((resolve, reject) => req.session.save(error => error ? reject(error) : resolve())); return res.redirect('/auth/confirmed'); } }
 			await AdminSettings.application(req, res, profile, ctx);
-			res.render('app', { productUpdatesEnabled: ProductUpdates.eligible(req), news: req.path === '/news', product_updates: req.path === '/news' ? await ProductUpdates.listProductUpdates() : null, importFormats: Libraries.importFormats, accounts, account, ctx, libraries: await Libraries.list(ctx), team: await Team.list(ctx), profile, avatarStyles, ...Billing.locals(account, ctx, usage), whiteLabelSettings: Support.admin(ctx) ? WhiteLabel.domainSettings(account) : WhiteLabel.serialize(account) });
+			const whiteLabelSettings = Support.admin(ctx) ? WhiteLabel.domainSettings(account) : WhiteLabel.serialize(account);
+			for (const record of accounts) delete record.white_label?.claim_token;
+			res.render('app', { productUpdatesEnabled: ProductUpdates.eligible(req), news: req.path === '/news', product_updates: req.path === '/news' ? await ProductUpdates.listProductUpdates() : null, importFormats: Libraries.importFormats, accounts, account, ctx, libraries: await Libraries.list(ctx), team: await Team.list(ctx), profile, avatarStyles, ...Billing.locals(account, ctx, usage), whiteLabelSettings });
 		});
 		app.get('/snippet-assets/:account/:id', async (req, res) => { const ctx = await Security.context(req, req.params.account); const asset = await Assets.get(ctx, req.params.id, true); res.set({ 'Content-Type': asset.mime_type, 'Content-Length': String(asset.size), ETag: `"${asset.id}"`, 'Cache-Control': 'private, max-age=31536000, immutable' }).send(asset.data); });
 		app.use('/api/v1', (req, res) => res.status(426).json({ error: 'Upgrade TypeRelay: rich text requires sync protocol 6', protocol: 6 }));
@@ -277,12 +279,12 @@ export class Server {
 		app.get('/api/v2/billing/fragments', async (req, res) => res.json(await Billing.fragments(req.ctx.account, req.ctx)));
 		app.post('/api/v2/billing/change/cancel', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-			await Billing.cancelChange(req.ctx.account);
+			await Billing.cancelChange(req.ctx.account, { version: req.body?.version });
 			res.json(await Billing.fragments(req.ctx.account, req.ctx));
 		});
 		app.post('/api/v2/billing/checkout/cancel', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-			await Billing.cancelCheckout(req.ctx.account);
+			await Billing.cancelCheckout(req.ctx.account, { version: req.body?.version });
 			res.json(await Billing.fragments(req.ctx.account, req.ctx));
 		});
 		app.get('/billing/success', async (req, res) => {
@@ -295,9 +297,9 @@ export class Server {
 		app.put('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.configure(req.ctx.account, req.body.hostname)); });
 		app.post('/api/v2/white-label/domain/verify', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.verify(req.ctx.account)); });
 		app.post('/api/v2/white-label/domain/refresh', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.refresh(req.ctx.account)); });
-		app.delete('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.remove(req.ctx.account)); });
+		app.delete('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.remove(req.ctx.account, { version: req.body?.version })); });
 		app.post('/api/v2/white-label/assets/:kind', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Server.whiteLabelAssetUpload(req, res); });
-		app.delete('/api/v2/white-label/assets/:kind', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.deleteAsset(req.ctx.account, req.params.kind)); });
+		app.delete('/api/v2/white-label/assets/:kind', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.deleteAsset(req.ctx.account, req.params.kind, req.body?.url)); });
 		app.get('/api/v2/operations/:id', async (req, res) => {
 			const receipt = await Operation.findOne({ account: req.ctx.account, user: req.ctx.user, operation: req.params.id }).lean();
 			const result = receipt ? { found: true, ...await Libraries.receipt(req.ctx, receipt.result) } : { found: false };

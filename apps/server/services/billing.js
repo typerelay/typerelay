@@ -11,6 +11,7 @@ export class Billing {
 	static catalogName = 'typerelay_2026';
 	static catalogVersion = '2026-10';
 	static stripeClient = null;
+	static reviewFields = '+billing.scheduled_change.schedule_id +billing.scheduled_change.request +billing.checkout.session_id';
 	static plans = {
 		free: { key: 'free', name: 'Free', rank: 0, price: 0, seats: 1, limits: { people: 1, snippets: 250, libraries: 1, machines: 1 }, capabilities: { sso: false, api: false, mcp: false, sharing: false, team: false, white_label: false, sync: true, dynamic_extensions: true } },
 		pro: { key: 'pro', name: 'Pro', rank: 1, price: 4, seats: 1, limits: { people: 5, snippets: 0, libraries: 0, machines: 0 }, capabilities: { sso: true, api: true, mcp: true, sharing: true, team: true, white_label: false, sync: true, dynamic_extensions: true } },
@@ -106,7 +107,7 @@ export class Billing {
 
 	static async account(id, session = null, secrets = false) {
 		let query = Support.transactionRead(Account.findById(id).session(session || null), session);
-		if (secrets) query = query.select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id +billing.scheduled_change.schedule_id +billing.scheduled_change.request +billing.checkout.session_id +white_label.cloudflare_hostname_id +white_label.logo.storage_key +white_label.favicon.storage_key +white_label.login_logo.storage_key');
+		if (secrets) query = query.select(`+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id ${Billing.reviewFields} +white_label.cloudflare_hostname_id +white_label.logo.storage_key +white_label.favicon.storage_key +white_label.login_logo.storage_key`);
 		const account = await query.lean();
 		if (account) AccountAccess.assert(account);
 		return account;
@@ -395,12 +396,26 @@ export class Billing {
 		return checkout.url;
 	}
 
+	static cancellationVersion(request) {
+		const id = request?.session_id || (request?.request ? request.request.key : request?.schedule_id);
+		return id ? Support.hash(JSON.stringify([id, request.plan, request.seat_quantity, request.effective_at])) : '';
+	}
+
+	// Strip the selected provider details before returning account data in HTML or JSON.
+	static forReview(account) {
+		const checkout = account.billing?.checkout;
+		const change = account.billing?.scheduled_change;
+		if (checkout) { checkout.version = Billing.cancellationVersion(checkout); delete checkout.session_id; }
+		if (change) { change.version = Billing.cancellationVersion(change); delete change.request; delete change.schedule_id; }
+		return account;
+	}
+
 	static async cancelCheckout(accountId, options = {}) {
 		if (!Billing.enabled()) throw Billing.error(404, 'Billing is not available', 'not_found');
 		const account = await Billing.account(accountId, null, true);
 		await AccountAccess.acquire(account._id);
 		const id = account.billing?.checkout?.session_id;
-		if (!id) return;
+		if (!id || options.version !== Billing.cancellationVersion(account.billing.checkout)) throw Billing.error(409, 'Checkout changed. Refresh and review it again.', 'billing_changed');
 		const stripe = options.stripe || Billing.stripe();
 		const checkout = await stripe.checkout.sessions.retrieve(id, { expand: ['subscription'] });
 		if (checkout.status === 'complete' && !await Billing.closedCheckout(checkout, stripe)) throw Billing.error(409, 'Checkout is complete; wait for payment confirmation', 'checkout_complete');
@@ -639,9 +654,11 @@ export class Billing {
 		await AccountAccess.acquire(account._id);
 		const scheduled = account.billing?.scheduled_change;
 		if (!scheduled?.plan) throw Billing.error(409, 'No scheduled change to cancel', 'billing_change_missing');
+		if (!options.version || options.version !== Billing.cancellationVersion(scheduled)) throw Billing.error(409, 'Scheduled change updated. Refresh and review it again.', 'billing_changed');
 		const lock = scheduled.request ? { 'billing.scheduled_change.request.key': scheduled.request.key } : { 'billing.scheduled_change.schedule_id': scheduled.schedule_id };
 		const result = await Account.updateOne({ _id: account._id, ...lock }, { $set: { 'billing.scheduled_change.cancel_requested': true, 'billing.scheduled_change.pending': true, 'billing.scheduled_change.next_attempt_at': new Date(Date.now() + 300000) } });
-		if (result.matchedCount) await Billing.finishChange(account, { ...scheduled, cancel_requested: true }, options.stripe || Billing.stripe());
+		if (!result.matchedCount) throw Billing.error(409, 'Scheduled change updated. Refresh and review it again.', 'billing_changed');
+		await Billing.finishChange(account, { ...scheduled, cancel_requested: true }, options.stripe || Billing.stripe());
 		return { canceled: true };
 	}
 
@@ -830,7 +847,7 @@ export class Billing {
 	}
 
 	static async fragments(accountId, ctx) {
-		const account = await Billing.account(accountId);
+		const account = Billing.forReview(AccountAccess.assert(await Account.findById(accountId).select(Billing.reviewFields).lean()));
 		const locals = Billing.locals(account, ctx, await Billing.usage(accountId));
 		const { Team } = await import('./team.js');
 		locals.ctx = { ...ctx, entitlements: locals.entitlements };

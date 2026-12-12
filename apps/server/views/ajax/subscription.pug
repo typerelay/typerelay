@@ -8,7 +8,7 @@
 			.alert.alert-info
 				span= `Checkout is open for ${account.billing.checkout.seat_quantity} ${plans[account.billing.checkout.plan].name} seats. Finish checkout or cancel it to choose a different quantity.`
 				if canManageBilling
-					button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-cancel-pending-checkout) Cancel checkout
+					button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-cancel-pending-checkout=account.billing.checkout.version) Cancel checkout
 		if isTrialing
 			.alert.alert-info
 				span Your Pro trial is active. 
@@ -25,7 +25,7 @@
 			.alert.alert-info
 				span= account.billing.scheduled_change.pending ? 'The subscription change is awaiting confirmation. Cancel it before trying again.' : `Change to ${plans[account.billing.scheduled_change.plan].name} with ${account.billing.scheduled_change.seat_quantity} seats is scheduled for ${new Date(account.billing.scheduled_change.effective_at).toLocaleDateString()}.`
 				if canManageBilling
-					button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-cancel-billing-change) Cancel scheduled change
+					button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-cancel-billing-change=account.billing.scheduled_change.version) Cancel scheduled change
 		.table-responsive.mb-5
 			table.table.table-sm.align-middle
 				tbody

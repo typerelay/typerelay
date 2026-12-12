@@ -6,9 +6,9 @@ import { JSDOM } from 'jsdom';
 import { Billing } from '../services/billing.js';
 
 class Fixture {
-	static async open(plan = 'free', quantity = 1) {
+	static async open(plan = 'free', quantity = 1, pending = {}) {
 		const entitlements = { ...Billing.plans[plan], plan, billing_enabled: true };
-		const account = { plan, billing: { status: 'active', seat_quantity: quantity } };
+		const account = Billing.forReview({ plan, billing: { status: 'active', seat_quantity: quantity, ...pending } });
 		const usage = { people: 1, invitations: 0, libraries: 1, snippets: 2, machines: 1 };
 		const locals = { ...Billing.locals(account, { role: 'owner' }, usage), entitlements, seatCapacity: quantity, plan, trialAvailable: true, billingEnabled: true };
 		const dom = new JSDOM(pug.renderFile('./views/ajax/subscription.pug', locals), { runScripts: 'outside-only', url: 'https://tr.n.lan' });
@@ -86,5 +86,23 @@ test('starting Pro access updates collaboration controls without replacing membe
 		client.applyBilling(result());
 		assert.equal(memberRow.querySelector('[data-role]'), null);
 		assert.ok(memberRow.querySelector('[data-remove-member]'));
+	} finally { dom.window.close(); }
+});
+
+for (const [key, selector, endpoint, identity] of [
+	['checkout', '[data-cancel-pending-checkout]', 'billing/checkout/cancel', { session_id: 'secret-checkout' }],
+	['scheduled_change', '[data-cancel-billing-change]', 'billing/change/cancel', { request: { key: 'secret-change' }, schedule_id: 'secret-schedule' }],
+]) test(`cancel ${key} submits the rendered version even if the panel refreshes during confirmation`, async () => {
+	const item = { ...identity, plan: 'pro', seat_quantity: 2, pending: true };
+	const version = Billing.cancellationVersion(item);
+	const { dom, client, calls, document } = await Fixture.open('free', 1, { [key]: item });
+	try {
+		assert.doesNotMatch(dom.serialize() + JSON.stringify(item), /secret-/);
+		const button = document.querySelector(selector);
+		client.confirm = async () => { button.replaceWith(document.createElement('button')); return true; };
+		await client.onClick({ target: button });
+		assert.equal(calls[0][0], endpoint);
+		assert.equal(calls[0][2].version, version);
+		assert.match(version, /^[a-f0-9]{64}$/);
 	} finally { dom.window.close(); }
 });

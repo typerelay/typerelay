@@ -58,7 +58,7 @@ for (const path of ['retry', 'cancel', 'external', 'seats', 'price', 'deadline',
 		yield { request: { idempotency_key: path === 'external' ? 'another-operation' : key }, data: { object: schedule } };
 	} } };
 	const change = () => Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe });
-	const cancel = () => Billing.cancelChange(account._id, { stripe });
+	const cancel = () => Billing.cancelChange(account._id, { stripe, version: Billing.cancellationVersion(account.billing.scheduled_change) });
 	await assert.rejects(change(), /event unavailable/);
 	assert.equal(account.billing.scheduled_change.schedule_id, undefined);
 	failEvents = false;
@@ -122,4 +122,17 @@ test('initial Free retry adopts only the owned zero-price subscription after a l
 	assert.equal(await attempt(), 'owned');
 	assert.equal(confirmed, 'owned');
 	assert.equal(creates, 1);
+});
+
+for (const [method, field, identity] of [
+	['cancelCheckout', 'checkout', id => ({ session_id: id })],
+	['cancelChange', 'scheduled_change', id => ({ request: { key: id } })],
+	['cancelChange', 'scheduled_change', id => ({ schedule_id: id })],
+]) test(`stale or missing ${method} version cannot cancel a replacement by ${Object.keys(identity('old'))[0]}`, async t => {
+	const item = id => ({ plan: 'pro', seat_quantity: 2, ...identity(id) });
+	t.mock.method(Billing, 'enabled', () => true);
+	t.mock.method(Billing, 'account', async () => ({ _id: 'account', billing: { [field]: item('replacement') } }));
+	t.mock.method(Billing, 'stripe', () => assert.fail('Stripe reached'));
+	t.mock.method(Account, 'updateOne', () => assert.fail('replacement updated'));
+	for (const version of [undefined, Billing.cancellationVersion(item('old'))]) await assert.rejects(Billing[method]('account', { version }), error => error.status === 409 && error.code === 'billing_changed');
 });

@@ -413,9 +413,9 @@ test('a failed DNS recheck retains ownership while external deletion is pending'
 	for (const account of accounts) await WhiteLabel.configure(account._id, 'deleting.customer.test');
 	let record;
 	const options = { resolveCname: async () => ['custom.typerelay.com.'], resolveTxt: async name => (await Account.find({ 'white_label.hostname': name.replace(/^_typerelay\./, '') }).lean()).map(account => [`typerelay-domain-verification=${account._id}`]), fetch: async (url, input) => { if (input.method === 'POST') record = { ...JSON.parse(input.body), id: 'cf-deleting', status: 'active', ssl: { status: 'active' } }; return { ok: true, status: 200, json: async () => ({ success: true, result: record }) }; } };
-	await WhiteLabel.verify(accounts[0]._id, options);
+	const settings = await WhiteLabel.verify(accounts[0]._id, options);
 	let started; const ready = new Promise(resolve => { started = resolve; }); let release; const gate = new Promise(resolve => { release = resolve; });
-	const removal = WhiteLabel.remove(accounts[0]._id, { getHostname: async () => record, fetch: async () => { started(); await gate; return { ok: true, status: 200, json: async () => ({ success: true, result: {} }) }; } });
+	const removal = WhiteLabel.remove(accounts[0]._id, { version: settings.domain_version, getHostname: async () => record, fetch: async () => { started(); await gate; return { ok: true, status: 200, json: async () => ({ success: true, result: {} }) }; } });
 	await ready;
 	try {
 		await assert.rejects(WhiteLabel.verify(accounts[0]._id, { resolveCname: async () => [] }), error => error.code === 'domain_busy');
@@ -436,7 +436,7 @@ test('Team branding validates and normalizes image assets', async () => {
 		assert.match(settings.logo_url, new RegExp(`/white-label-assets/${account._id}/logo/logo-`));
 		assert.equal(settings.logo.mime_type, 'image/png');
 		assert.equal((await stat(`${directory}/${settings.logo_url.replace('/white-label-assets/', '')}`)).isFile(), true);
-		assert.equal((await WhiteLabel.deleteAsset(account._id, 'logo')).logo, null);
+		assert.equal((await WhiteLabel.deleteAsset(account._id, 'logo', settings.logo.url)).logo, null);
 	} finally { await rm(directory, { recursive: true, force: true }); delete process.env.WHITE_LABEL_ASSETS_DIR; }
 });
 
@@ -445,7 +445,7 @@ for (const interleave of ['upload-before', 'upload-after', 'delete-before']) tes
 	t.after(async () => { await rm(directory, { recursive: true, force: true }); if (previousDirectory === undefined) delete process.env.WHITE_LABEL_ASSETS_DIR; else process.env.WHITE_LABEL_ASSETS_DIR = previousDirectory; });
 	const account = await Account.create({ name: 'Brand race', plan: 'team', billing: { status: 'active' } }); const source = `${directory}/source.png`;
 	await writeFile(source, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')); const file = { filepath: source, size: (await stat(source)).size };
-	await WhiteLabel.upload(account._id, 'logo', file);
+	const original = await WhiteLabel.upload(account._id, 'logo', file);
 	let entered; let release; const ready = new Promise(resolve => { entered = resolve; }); const gate = new Promise(resolve => { release = resolve; }); let first = true;
 	const update = Account.findOneAndUpdate.bind(Account);
 	t.mock.method(Account, 'findOneAndUpdate', (...args) => {
@@ -453,8 +453,9 @@ for (const interleave of ['upload-before', 'upload-after', 'delete-before']) tes
 		return { select() { return this; }, async lean() { const old = interleave === 'upload-after' ? await query.select('+white_label.logo.storage_key').lean() : null; entered(); await gate; return old || query.select('+white_label.logo.storage_key').lean(); } };
 	});
 	const pending = WhiteLabel.upload(account._id, 'logo', file); await ready;
-	try { if (interleave === 'delete-before') await WhiteLabel.deleteAsset(account._id, 'logo'); else await WhiteLabel.upload(account._id, 'logo', file); } finally { release(); }
+	try { if (interleave === 'delete-before') await WhiteLabel.deleteAsset(account._id, 'logo', original.logo_url); else await WhiteLabel.upload(account._id, 'logo', file); } finally { release(); }
 	await pending;
+	await assert.rejects(WhiteLabel.deleteAsset(account._id, 'logo', original.logo_url), error => error.code === 'asset_changed');
 	const final = await WhiteLabel.settings(account._id); assert.ok(final.logo_url); assert.equal((await stat(`${directory}/${final.logo_url.replace('/white-label-assets/', '')}`)).isFile(), true);
 });
 
@@ -465,7 +466,7 @@ for (const outcome of ['upload-before', 'upload-after', 'delete-before', 'delete
 	await writeFile(source, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')); const file = { filepath: source, size: (await stat(source)).size };
 	const original = await WhiteLabel.upload(account._id, 'logo', file); const update = Account.findOneAndUpdate.bind(Account);
 	t.mock.method(Account, 'findOneAndUpdate', (...args) => ({ select() { return this; }, async lean() { if (outcome.endsWith('after')) await update(...args).lean(); throw new Error('metadata response failed'); } }));
-	await assert.rejects(outcome.startsWith('upload') ? WhiteLabel.upload(account._id, 'logo', file) : WhiteLabel.deleteAsset(account._id, 'logo'), /metadata response failed/);
+	await assert.rejects(outcome.startsWith('upload') ? WhiteLabel.upload(account._id, 'logo', file) : WhiteLabel.deleteAsset(account._id, 'logo', original.logo_url), /metadata response failed/);
 	assert.equal((await stat(`${directory}/${original.logo_url.replace('/white-label-assets/', '')}`)).isFile(), true);
 	const final = await WhiteLabel.settings(account._id); if (final.logo_url) assert.equal((await stat(`${directory}/${final.logo_url.replace('/white-label-assets/', '')}`)).isFile(), true);
 });
@@ -516,7 +517,10 @@ test('scheduled seat reductions reserve capacity during Stripe calls and can be 
 	await Billing.change(account._id, { plan: 'pro', seats: 1 }, { stripe });
 	assert.equal(Billing.seatCapacity(await Billing.account(account._id)), 1);
 	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 4 }, { stripe }), error => error.code === 'billing_change_scheduled');
-	await Billing.cancelChange(account._id, { stripe });
+	const review = await Billing.fragments(account._id, ctx);
+	assert.doesNotMatch(JSON.stringify(review), /sched_seats|sub_seats/);
+	assert.equal(review.account.billing.scheduled_change.request, undefined);
+	await Billing.cancelChange(account._id, { stripe, version: review.account.billing.scheduled_change.version });
 	assert.equal(released, true);
 	assert.equal(Billing.seatCapacity(await Billing.account(account._id)), 5);
 });
@@ -534,7 +538,9 @@ test('open Checkout reserves trial seats, is reused, and releases capacity only 
 	await assert.rejects(Billing.checkout(account._id, owner, { plan: 'pro', seats: 2 }, { stripe }), error => error.code === 'checkout_pending');
 	const ctx = await Fixture.context(account, owner);
 	await assert.rejects(Team.invite(ctx, `${randomUUID()}@example.test`), error => error.code === 'plan_limit');
-	await Billing.cancelCheckout(account._id, { stripe });
+	const review = await Billing.fragments(account._id, ctx);
+	assert.doesNotMatch(JSON.stringify(review), /cs_reserved/);
+	await Billing.cancelCheckout(account._id, { stripe, version: review.account.billing.checkout.version });
 	assert.equal(Billing.seatCapacity(await Billing.account(account._id)), 5);
 	checkout.id = 'cs_expiring'; checkout.status = 'open';
 	await Billing.checkout(account._id, owner, { plan: 'pro', seats: 1 }, { stripe });
