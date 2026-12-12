@@ -100,7 +100,7 @@ test('sharing, groups, creator and admin permissions', async () => {
 	await assert.rejects(Libraries.get(await Support.context(another.user, another.account), library._id), /not found/);
 	const removed = { deleted: true };
 	await Libraries.mutate(Fixture.owner, randomUUID(), removed, (ctx, session) => Team.group(ctx, String(group._id), removed, session));
-	const fresh = await Libraries.get(Fixture.member, library._id);
+	const fresh = Libraries.view(Fixture.member, await Libraries.get(Fixture.member, library._id));
 	assert.deepEqual(fresh.groups, []);
 	assert.equal(fresh.revision, library.revision + 1);
 	({ library } = await Fixture.settings(Fixture.member, fresh, { name: 'Renamed', groups: fresh.groups }));
