@@ -1239,14 +1239,14 @@ impl Database {
             let records = statement.query_map([&id], |row|row.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
             for record in records { self.put_record(&id, &serde_json::from_str(&record)?)?; }
         }
-        // Validate the whole projection once on the normal path. If it is too large,
-        // retry against the same baseline and omit only the changes that do not fit.
-        if pending.is_empty() { return self.validated_snapshot().map(|_| ()); }
+        // A pending shrink or deletion must not mask an oversized server snapshot.
+        self.validated_snapshot()?;
+        if pending.is_empty() { return Ok(()); }
+        // Only retry individual changes when the combined projection exceeds a limit.
         self.connection.execute_batch("SAVEPOINT pending_overlay")?;
         if let Err(error) = self.project_pending(&pending, false) {
             if !error.is::<SnapshotLimit>() { return Err(error); }
             self.connection.execute_batch("ROLLBACK TO pending_overlay")?;
-            self.validated_snapshot()?;
             self.project_pending(&pending, true)?;
         }
         self.connection.execute_batch("RELEASE pending_overlay")?;
@@ -2014,6 +2014,27 @@ mod tests {
         assert!(db.apply_pull(&response, &Value::Null).unwrap_err().is::<SnapshotLimit>());
         assert_eq!(db.meta("cursor").unwrap(), Some(json!(2)));
         assert_eq!(db.pending().unwrap(), pending);
+    }
+
+    #[test]
+    fn pending_shrink_or_delete_cannot_hide_an_oversized_server_library() {
+        let records = (0..16).map(|i| json!({"id":format!("s{i}"),"trigger":format!("s{i}"),"content":{"version":1,"type":"plain_text","text":"x".repeat(64000)},"revision":1,"state":"active"})).collect::<Vec<_>>();
+        let initial = json!({"protocol":6,"cursor":1,"libraries":[{"_id":"shared","name":"Shared","revision":1,"state":"active","permissions":{"read":true,"edit":true},"records":records}]});
+        let mut oversized = initial.clone();
+        oversized["cursor"] = json!(2);
+        oversized["libraries"][0]["revision"] = json!(2);
+        oversized["libraries"][0]["records"].as_array_mut().unwrap().push(json!({"id":"new","trigger":"new","content":{"version":1,"type":"plain_text","text":"y".repeat(40000)},"revision":1,"state":"active"}));
+        for change in [Some(Fixture::entry("s0", "Short")), None] {
+            let fixture = Fixture::new();
+            let db = fixture.db();
+            db.apply(&initial, None).unwrap();
+            let edited = db.edit(&db.editor("Shared").unwrap(), Some(0), change).unwrap();
+            let pending = db.pending().unwrap();
+            assert!(db.apply_pull(&oversized, &Value::Null).unwrap_err().is::<SnapshotLimit>());
+            assert_eq!(db.meta("cursor").unwrap(), Some(json!(1)));
+            assert_eq!(db.pending().unwrap(), pending);
+            assert_eq!(db.editor("Shared").unwrap().entries, edited.entries);
+        }
     }
 
     #[test]
