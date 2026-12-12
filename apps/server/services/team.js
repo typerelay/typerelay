@@ -12,7 +12,7 @@ export class Team {
 	static async list(ctx) {
 		const members = await Member.find({ account: ctx.account }).lean();
 		const users = await User.find({ _id: { $in: members.map(member => member.user) } }).select(Team.profileFields).lean();
-		return { invitations: Support.admin(ctx) ? await Ticket.find({ account: ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email expires').lean() : [], members: members.map(member => ({ ...member, profile: users.find(user => Support.equal(user._id, member.user)) })), groups: await Group.find({ account: ctx.account }).lean() };
+		return { invitations: Support.admin(ctx) ? await Ticket.find({ account: ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email expires').lean() : [], members: members.map(member => ({ ...member, profile: users.find(user => Support.equal(user._id, member.user)) })), groups: (await Group.find({ account: ctx.account }).lean()).map(group => ({ revision: 0, ...group })) };
 	}
 	static async adminWrite(ctx, action) {
 		return AccountAccess.write(ctx.account, async session => {
@@ -119,34 +119,44 @@ export class Team {
 	static async member(ctx, id, body, session) {
 		const target = await Member.findOne({ _id: Support.id(id), account: ctx.account }).session(session).read('primary').lean();
 		Support.assert(target && target.role !== 'owner' && Support.admin(ctx) && (ctx.role === 'owner' || (target.role === 'member' && !body.role)), 'Cannot change this member', 403);
+		let removed;
 		if (body.role) {
 			Billing.assertTeam(ctx);
 			Support.assert(['admin', 'member'].includes(body.role) && ctx.role === 'owner', 'Only owners appoint admins', 403);
 			await Member.updateOne({ _id: target._id }, { $set: { role: body.role } }, { session });
 		} else {
 			await Member.deleteOne({ _id: target._id }, { session });
-			await Group.updateMany({ account: ctx.account }, { $pull: { users: target.user } }, { session });
+			const membership = { account: ctx.account, users: target.user };
+			const groups = await Support.transactionRead(Group.find(membership).select('revision').lean(), session);
+			removed = { user: target.user, groups: groups.map(group => ({ id: group._id, revision: (group.revision || 0) + 1 })) };
+			await Group.updateMany(membership, { $pull: { users: target.user }, $inc: { revision: 1 } }, { session });
 			await Library.updateMany({ account: ctx.account, members: target.user }, { $pull: { members: target.user }, $inc: { revision: 1 } }, { session });
 			await Device.updateMany({ account: ctx.account, user: target.user }, { $set: { revoked: true } }, { session });
 			const grants = await Integration.find({ account: ctx.account, user: target.user, revoked: false }).select('_id').session(session).read('primary').lean();
 			await Integration.updateMany({ _id: { $in: grants.map(grant => grant._id) } }, { $set: { revoked: true } }, { session }); await IntegrationToken.deleteMany({ grant: { $in: grants.map(grant => grant._id) } }, { session });
 		}
 		await Support.change(ctx.account, null, 'membership', session);
-		return { member: id, role: body.role || null };
+		return { member: id, role: body.role || null, removed };
 	}
 	static async group(ctx, id, body, session) {
 		Support.assert(Support.admin(ctx), 'Admin required', 403);
 		Billing.assertTeam(ctx);
-		if (id) Support.assert(await Group.exists({ _id: Support.id(id), account: ctx.account }).session(session).read('primary'), 'Group not found', 404);
+		const filter = { _id: id ? Support.id(id) : new Account()._id, account: ctx.account };
+		const changed = 'Group changed. Refresh and review it again.';
+		if (id) {
+			Support.assert(Number.isSafeInteger(body.base_revision) && body.base_revision >= 0, changed, 409);
+			filter.revision = body.base_revision || { $in: [null, 0] };
+		}
 		if (body.deleted) {
 			Support.assert(id, 'Group ID required');
-			await Group.deleteOne({ _id: id, account: ctx.account }, { session });
+			Support.assert((await Group.deleteOne(filter, { session })).deletedCount, changed, 409);
 			await Library.updateMany({ account: ctx.account, groups: id }, { $pull: { groups: id }, $inc: { revision: 1 } }, { session });
 		} else {
 			Support.assert(Array.isArray(body.users) && body.users.length <= 1000, 'Invalid group members');
 			const users = [...new Set(body.users.map(Support.id))];
 			Support.assert(await Member.countDocuments({ account: ctx.account, user: { $in: users } }).session(session).read('primary') === users.length, 'Member not in account');
-			const group = await Group.findOneAndUpdate({ _id: id || new Account()._id, account: ctx.account }, { $set: { name: Support.text(body.name), users } }, { upsert: !id, returnDocument: 'after', session }).lean();
+			const group = await Group.findOneAndUpdate(filter, { $set: { name: Support.text(body.name), users }, $inc: { revision: 1 } }, { upsert: !id, returnDocument: 'after', session }).lean();
+			Support.assert(group, changed, 409);
 			await Support.change(ctx.account, null, 'membership', session);
 			return { group };
 		}

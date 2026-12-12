@@ -320,7 +320,7 @@ test('Team to Pro downgrade uses a renewal subscription schedule', async t => {
 	let phases;
 	const subscription = { id: 'sub_team', customer: 'cus_team', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ id: 'si_team', price: { id: 'price_team' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
 	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { retrieve: async id => ({ id, customer: subscription.customer, status: 'active', phases: [{}] }), create: async () => { subscription.schedule = 'sched'; return { id: 'sched', current_phase: { start: 100 } }; }, update: async (id, input) => { assert.equal(id, 'sched'); phases = input.phases; return { id }; } } };
-	const result = await Billing.change(account._id, { plan: 'pro', seats: 1 }, { stripe, returnUrl: 'https://app.typerelay.com/#settings-subscription' });
+	const result = await Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 1 }, { stripe, returnUrl: 'https://app.typerelay.com/#settings-subscription' });
 	assert.equal(result.scheduled_change.plan, 'pro');
 	assert.equal(result.scheduled_change.seat_quantity, 1);
 	assert.equal(phases[1].items[0].price, 'price_pro');
@@ -514,9 +514,9 @@ test('scheduled seat reductions reserve capacity during Stripe calls and can be 
 	const subscription = { id: 'sub_seats', customer: 'cus_seats', status: 'active', metadata: Billing.metadata(account, 'pro'), items: { data: [{ id: 'si_seats', price: { id: 'price_pro' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
 	let released = false;
 	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { create: async () => { subscription.schedule = 'sched_seats'; return { id: 'sched_seats', current_phase: { start: 100 } }; }, retrieve: async () => ({ id: 'sched_seats', customer: 'cus_seats', status: 'active' }), release: async () => { released = true; }, update: async (id, input) => { await assert.rejects(Team.invite(ctx, `${randomUUID()}@example.test`), error => error.code === 'plan_limit'); assert.equal(input.phases[1].items[0].quantity, 1); } } };
-	await Billing.change(account._id, { plan: 'pro', seats: 1 }, { stripe });
+	await Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 1 }, { stripe });
 	assert.equal(Billing.seatCapacity(await Billing.account(account._id)), 1);
-	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 4 }, { stripe }), error => error.code === 'billing_change_scheduled');
+	await assert.rejects(Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 4 }, { stripe }), error => error.code === 'billing_change_scheduled');
 	const review = await Billing.fragments(account._id, ctx);
 	assert.doesNotMatch(JSON.stringify(review), /sched_seats|sub_seats/);
 	assert.equal(review.account.billing.scheduled_change.request, undefined);
@@ -847,10 +847,10 @@ test('already-applied legacy schedules are released while future changes remain 
 	const schedule = { id: 'sched_orphan', customer: 'cus_orphan', status: 'active', end_behavior: 'release', current_phase: { start_date: 100 }, phases: [{ start_date: 100 }, { start_date: 200, metadata: Billing.metadata(account, 'pro'), items: [{ price: 'price_pro', quantity: 3 }] }] };
 	const released = [];
 	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => structuredClone(subscription) }, subscriptionSchedules: { retrieve: async id => id === 'sched_orphan' ? schedule : { id, customer: subscription.customer, status: 'active', phases: [{}] }, release: async id => { released.push(id); subscription.schedule = null; }, create: async () => { subscription.schedule = 'sched_next'; return { id: 'sched_next', current_phase: { start_date: 200 } }; }, update: async () => ({ id: 'sched_next' }) } };
-	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe }), error => error.code === 'billing_change_scheduled');
+	await assert.rejects(Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 2 }, { stripe }), error => error.code === 'billing_change_scheduled');
 	assert.deepEqual(released, []);
 	schedule.current_phase.start_date = 200;
-	const result = await Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe });
+	const result = await Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 2 }, { stripe });
 	assert.deepEqual(released, ['sched_orphan']);
 	assert.equal(result.scheduled_change.schedule_id, 'sched_next');
 });
@@ -863,7 +863,7 @@ test('moving legacy included seats to fewer per-user seats waits for renewal and
 	let phases;
 	const released = [];
 	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: { retrieve: async id => ({ id, customer: subscription.customer, status: 'active', phases: [{}] }), create: async () => { subscription.schedule = 'sched_migrate'; return { id: 'sched_migrate', current_phase: { start_date: 100 } }; }, update: async (id, input) => { phases = input.phases; }, release: async id => { released.push(id); } } };
-	const result = await Billing.change(account._id, { plan: 'team', seats: 1 }, { stripe });
+	const result = await Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'team', seats: 1 }, { stripe });
 	assert.equal(result.scheduled_change.seat_quantity, 1);
 	assert.equal(result.scheduled_change.price_id, 'price_team');
 	assert.equal(phases[0].items[0].quantity, 1);

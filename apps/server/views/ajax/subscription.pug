@@ -60,7 +60,7 @@
 				else
 					button.btn.btn-outline-secondary.btn-sm(type="button" data-billing-portal) Manage billing, invoices, or cancellation
 			if !needsPayment && !isTrialing && plan !== 'free'
-				form#subscription-seats-form.card.p-3.mb-5(data-billing-change data-plan=plan)
+				form#subscription-seats-form.card.p-3.mb-5(data-billing-change data-version=changeVersion data-plan=plan)
 					h3.h6.fw-bold= `${plans[plan].name} seats`
 					p.text-muted= `${prices[plan]} per user each month, including the owner. Pending invitations reserve seats.`
 					label.form-label(for="subscription-seats") Purchased seats
@@ -69,7 +69,7 @@
 						button.btn.btn-outline-secondary.btn-sm(type="reset") Cancel
 						button.btn.btn-primary.btn-sm(type="submit") Update seats
 				- const target = plan === 'team' ? 'pro' : 'team'
-				form#change-plan-form.card.p-3.mb-5(data-billing-change data-plan=target)
+				form#change-plan-form.card.p-3.mb-5(data-billing-change data-version=changeVersion data-plan=target)
 					h3.h6.fw-bold= `Change to ${plans[target].name}`
 					p.text-muted= target === 'pro' ? 'Up to five people. Remove extra members and invitations before scheduling a change at renewal.' : teamFeatures
 					label.form-label(for="change-plan-seats") Purchased seats

@@ -594,7 +594,7 @@ class TypeRelay {
 			const data = new FormData(form);
 			if (billingForm) {
 				const checkout = form.hasAttribute('data-billing-checkout');
-				const result = await this.request(checkout ? 'billing/checkout' : 'billing/change', 'POST', { plan: form.dataset.plan, seats: Number(data.get('seats')) });
+				const result = await this.request(checkout ? 'billing/checkout' : 'billing/change', 'POST', { plan: form.dataset.plan, seats: Number(data.get('seats')), ...(!checkout ? { version: form.dataset.version } : {}) });
 				if (result.url) location.assign(result.url);
 				else { this.applyBilling(result); this.toast('Change scheduled'); }
 				return;
@@ -622,13 +622,15 @@ class TypeRelay {
 			if (form.id === 'team-member-form') {
 				const result = await this.request('team/members', 'POST', { name: data.get('name'), email: data.get('email'), password: data.get('password'), send_welcome_email: data.has('send_welcome_email') });
 				this.update('[data-member="' + result.member._id + '"]', '#members', result.html);
+				const option = this.fragment(result.option_html);
+				for (const list of document.querySelectorAll('[data-group-form] select[name="users"]')) if (!list.querySelector('option[value="' + option.value + '"]')) list.append(option.cloneNode(true));
 				form.reset();
 				this.rotateTeamPassword(false);
 				await this.refreshBilling(); this.toast('User added');
 			}
 			if (groupForm) {
 				const id = form.dataset.groupId;
-				const result = await this.request('team/groups' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', { name: data.get('name'), users: data.getAll('users') });
+				const result = await this.request('team/groups' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', { name: data.get('name'), users: data.getAll('users'), ...(id ? { base_revision: Number(form.closest('[data-group]').dataset.revision) } : {}) });
 				this.update('[data-group="' + result.group._id + '"]', '#groups', result.html);
 				if (!id) { form.reset(); form.classList.add('d-none'); }
 				this.toast('Group saved');
@@ -870,16 +872,24 @@ class TypeRelay {
 		if (data.role || data.removeMember) {
 			if (data.removeMember && !await this.confirm('Remove team access?')) return;
 			const id = data.role || data.removeMember;
-			await this.request('team/members/' + id, 'PATCH', data.role ? { role: data.next } : {});
-			if (data.removeMember) document.querySelector('[data-member="' + id + '"]').remove();
-			else this.update('[data-member="' + id + '"]', '#members', await this.request('fragments/member/' + id, 'GET', null, true));
+			const { removed } = await this.request('team/members/' + id, 'PATCH', data.role ? { role: data.next } : {});
+			if (data.removeMember) {
+				document.querySelector('[data-member="' + id + '"]')?.remove();
+				if (removed) {
+					for (const option of document.querySelectorAll('[data-group-form] select[name="users"] option[value="' + removed.user + '"]')) option.remove();
+					for (const group of removed.groups) {
+						const row = document.querySelector('[data-group="' + group.id + '"]');
+						if (row && Number(row.dataset.revision) === group.revision - 1) row.dataset.revision = group.revision;
+					}
+				}
+			} else this.update('[data-member="' + id + '"]', '#members', await this.request('fragments/member/' + id, 'GET', null, true));
 			await this.refreshBilling();
 		}
 		if (button.id === 'new-group') { const form = document.querySelector('#group-create-form'); form.classList.remove('d-none'); form.elements.name.focus(); return; }
 		if ('editGroup' in data) { const row = button.closest('[data-group]'); row.querySelector('.group-display').hidden = true; const form = row.querySelector('[data-group-form]'); form.classList.remove('d-none'); form.elements.name.focus(); return; }
 		if ('cancelGroup' in data) { const form = button.closest('[data-group-form]'); form.reset(); form.classList.add('d-none'); form.closest('[data-group]')?.querySelector('.group-display').removeAttribute('hidden'); return; }
 		if (data.deleteGroup && await this.confirm('Delete this group and its grants?')) {
-			await this.request('team/groups/' + data.deleteGroup, 'PATCH', { deleted: true });
+			await this.request('team/groups/' + data.deleteGroup, 'PATCH', { deleted: true, base_revision: Number(button.closest('[data-group]').dataset.revision) });
 			document.querySelector('[data-group="' + data.deleteGroup + '"]').remove();
 		}
 		if (data.revokeInvitation && await this.confirm('Revoke this invitation?')) { await this.request('team/invitations/' + data.revokeInvitation, 'DELETE'); document.querySelector('[data-invitation="' + data.revokeInvitation + '"]').remove(); await this.refreshBilling(); }

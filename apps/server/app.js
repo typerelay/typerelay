@@ -268,12 +268,12 @@ export class Server {
 			await Security.assertConfirmed(req.ctx.user, 'starting paid checkout');
 			const user = await Billing.owner(req.ctx.account);
 			const origin = Server.requestOrigin(req);
-			res.json({ url: await Billing.checkout(req.ctx.account, user, req.body, { successUrl: `${origin}/billing/success?session_id={CHECKOUT_SESSION_ID}`, cancelUrl: `${origin}/#settings-subscription` }) });
+			res.json({ url: await Billing.checkout(req.ctx.account, user, req.body, { successUrl: `${origin}/billing/success?session_id={CHECKOUT_SESSION_ID}`, cancelUrl: Server.subscriptionUrl(req) }) });
 		});
-		app.post('/api/v2/billing/portal', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); res.json({ url: await Billing.portal(req.ctx.account, `${Server.requestOrigin(req)}/#settings-subscription`) }); });
+		app.post('/api/v2/billing/portal', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); res.json({ url: await Billing.portal(req.ctx.account, Server.subscriptionUrl(req)) }); });
 		app.post('/api/v2/billing/change', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-			const result = await Billing.change(req.ctx.account, req.body, { returnUrl: `${Server.requestOrigin(req)}/#settings-subscription` });
+			const result = await Billing.change(req.ctx.account, req.body, { returnUrl: Server.subscriptionUrl(req) });
 			res.json({ ...result, ...(!result.url ? await Billing.fragments(req.ctx.account, req.ctx) : {}) });
 		});
 		app.get('/api/v2/billing/fragments', async (req, res) => res.json(await Billing.fragments(req.ctx.account, req.ctx)));
@@ -359,7 +359,7 @@ export class Server {
 		});
 		app.post('/api/v2/conflicts/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.resolve(ctx, req.params.id, req.body, session), { conflict: req.params.id })));
 		app.get('/api/v2/team', async (req, res) => res.json(await Team.list(req.ctx)));
-		app.post('/api/v2/team/members', async (req, res) => { const result = await Team.add(req.ctx, req.body); res.json({ ...result, html: Support.render('./views/ajax/member.pug', { member: result.member, ctx: req.ctx, viewerAvatarStyle: (await User.findById(req.ctx.user).select('avatar_style').lean()).avatar_style }) }); });
+		app.post('/api/v2/team/members', async (req, res) => { const result = await Team.add(req.ctx, req.body); res.json({ ...result, option_html: Support.render('./views/ajax/group-member.pug', { member: result.member, groupForm: null }), html: Support.render('./views/ajax/member.pug', { member: result.member, ctx: req.ctx, viewerAvatarStyle: (await User.findById(req.ctx.user).select('avatar_style').lean()).avatar_style }) }); });
 		app.post('/api/v2/team/invitations', async (req, res) => res.json(await Team.invite(req.ctx, req.body.email)));
 		app.delete('/api/v2/team/invitations/:id', async (req, res) => { await Team.adminWrite(req.ctx, session => Ticket.deleteOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite' }, { session })); res.json({ deleted: req.params.id }); });
 		app.post('/api/v2/team/accept', async (req, res) => { Support.assert(req.ctx.sso_revision == null, 'Sign in with password, Magic Link or passkey to accept account invitations', 403); res.json(await Libraries.mutateV2(req, (ctx, session) => Team.accept(ctx, req.body.token, session))); });
@@ -375,7 +375,7 @@ export class Server {
 			const team = await Team.list(req.ctx);
 			res.json({ ...result, avatar: Support.render('./views/ajax/avatar.pug', { profile: result }), member: { id: String(member._id), html: Support.render('./views/ajax/member.pug', { member: { ...member, profile: result }, ctx: req.ctx, viewerAvatarStyle: result.avatar_style }) }, avatars: team.members.map(item => ({ id: String(item._id), html: Support.render('./views/ajax/avatar-image.pug', { person: item.profile, avatarStyle: result.avatar_style, avatarKey: String(item._id) }) })), preview: Support.render('./views/ajax/avatar-image.pug', { person: result, avatarStyle: result.avatar_style, avatarKey: 'preview' }) });
 		});
-		app.patch('/api/v2/account', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Account.updateOne({ _id: req.ctx.account }, { $set: { name: Support.text(req.body.name) } }); res.json({ name: req.body.name }); });
+		app.patch('/api/v2/account', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Account.updateOne({ _id: req.ctx.account }, { $set: { name: Support.text(req.body.name) }, $inc: { admin_revision: 1 } }); res.json({ name: req.body.name }); });
 		app.get('/api/v2/forms/:kind', Server.form);
 		app.get('/api/v2/editor/:id', async (req, res) => {
 			const library = Libraries.view(req.ctx, await Libraries.get(req.ctx, req.params.id));
@@ -421,6 +421,7 @@ export class Server {
 		server.on('close', () => sessionStore.close());
 		return server;
 	}
+	static subscriptionUrl(req) { return `${Server.requestOrigin(req)}/?account=${req.ctx.account}#settings-subscription`; }
 	static requestOrigin(req) {
 		// Only a verified custom domain may supply the origin; a forwarded Host header never does.
 		return req.boundOrigin || Auth.origin;

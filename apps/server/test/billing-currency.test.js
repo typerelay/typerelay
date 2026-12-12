@@ -70,7 +70,8 @@ for (const [region, currency] of [['us', 'usd'], ['eu', 'eur']]) test(region + '
 			sessions: { create: async params => { sessions.push(params); return { url: 'https://billing.example/region' }; } },
 		},
 	};
-	const params = { plan: 'team', seats: 2 };
+	account.plan = 'pro';
+	const params = { version: Billing.changeVersion(account), plan: 'team', seats: 2 };
 	assert.equal((await Billing.change(account._id, params, { stripe })).url, 'https://billing.example/region');
 	assert.equal(configurations[0].features.subscription_update.products[0].prices[0], 'price_team');
 	assert.deepEqual(sessions[0].flow_data.subscription_update_confirm.items, [{ id: 'si', price: 'price_team', quantity: 2 }]);
@@ -85,6 +86,7 @@ test('EU validates Free tracking, renewal reductions, and legacy USD subscriptio
 	Fixture.env(t, 'eu');
 	t.mock.method(Date, 'now', () => 150000);
 	const account = Fixture.account(t, { stripe_subscription_id: 'sub_team', status: 'active', seat_quantity: 3 });
+	account.plan = 'team';
 	const subscription = { id: 'sub_team', customer: 'cus_regional', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ price: Fixture.price('team', 'eur'), quantity: 3, current_period_start: 100, current_period_end: 200 }] } };
 	const phases = [];
 	const stripe = {
@@ -92,7 +94,7 @@ test('EU validates Free tracking, renewal reductions, and legacy USD subscriptio
 		subscriptions: { retrieve: async () => subscription, list: async () => ({ data: [] }), create: async params => { assert.deepEqual(params.items, [{ price: 'price_free', quantity: 1 }]); return { id: 'sub_free_eu' }; } },
 		subscriptionSchedules: { retrieve: async id => ({ id, customer: subscription.customer, status: 'active', phases: [{}] }), create: async () => { subscription.schedule = 'sched'; return { id: 'sched', current_phase: { start_date: 100 } }; }, update: async (_, params) => phases.push(...params.phases) },
 	};
-	await Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe });
+	await Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 2 }, { stripe });
 	assert.deepEqual(phases[1].items, [{ price: 'price_pro', quantity: 2 }]);
 	account.billing.status = 'canceled';
 	assert.equal(await Billing.ensureFreeSubscription(account, {}, { stripe }), 'sub_free_eu');
@@ -100,7 +102,7 @@ test('EU validates Free tracking, renewal reductions, and legacy USD subscriptio
 	subscription.items.data[0].price = historical;
 	assert.equal(Billing.planFromSubscription(subscription), 'team');
 	account.billing.status = 'active';
-	await assert.rejects(Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe }), error => error.code === 'billing_currency_mismatch');
+	await assert.rejects(Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 2 }, { stripe }), error => error.code === 'billing_currency_mismatch');
 	assert.equal(phases.length, 2);
 });
 
@@ -282,4 +284,20 @@ test('a subscription becoming unpaid before checkout reservation closes the new 
 	await assert.rejects(Billing.checkout(account._id, null, { plan: 'team' }, { stripe }), { code: 'checkout_pending' });
 	assert.deepEqual(expired, ['cs_late']);
 	assert.equal(Account.updateOne.mock.callCount(), 0);
+});
+
+test('reviewed plan, seats and billing revision must still match before a subscription change', async t => {
+	Fixture.env(t, 'us');
+	const account = Fixture.account(t, { stripe_subscription_id: 'sub_team', status: 'active', seat_quantity: 2, revision: 4 });
+	account.plan = 'team';
+	const stripe = { subscriptions: { retrieve: async () => assert.fail('stale requests must not reach Stripe') } };
+	for (const version of [undefined, Billing.changeVersion({ ...account, plan: 'pro' }), Billing.changeVersion({ ...account, billing: { ...account.billing, seat_quantity: 1 } }), Billing.changeVersion({ ...account, billing: { ...account.billing, revision: 3 } })]) {
+		await assert.rejects(Billing.change(account._id, { version, plan: 'pro', seats: 3 }, { stripe }), { code: 'billing_changed', status: 409 });
+	}
+	account.plan = 'pro';
+	const version = Billing.changeVersion(account);
+	for (const [plan, quantity] of [['team', 2], ['pro', 4]]) {
+		stripe.subscriptions.retrieve = async () => ({ id: 'sub_team', customer: 'cus_regional', metadata: Billing.metadata(account, plan), items: { data: [{ id: 'si', price: Fixture.price(plan, 'usd'), quantity }] } });
+		await assert.rejects(Billing.change(account._id, { version, plan: 'pro', seats: 3 }, { stripe }), { code: 'billing_changed', status: 409 });
+	}
 });

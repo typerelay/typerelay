@@ -47,6 +47,7 @@ export class AdminAccounts {
 		const [accounts, total] = await Promise.all([Models.Account.find(filter).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * 50).limit(50).lean(), Models.Account.countDocuments(filter)]);
 		return { accounts: await AdminAccounts.decorate(accounts), page, total, pages: Math.ceil(total / 50), query };
 	}
+	static ownerVersion(owner) { return Support.hash(JSON.stringify([owner._id, owner.name, owner.email])); }
 	static async get(id) {
 		const account = await Models.Account.findById(Support.id(id)).lean();
 		Support.assert(account, 'Account not found', 404);
@@ -54,6 +55,7 @@ export class AdminAccounts {
 		const members = await Models.Member.find({ account: id }).lean();
 		const users = await Models.User.find({ _id: { $in: members.map(member => member.user) } }).select('name email').lean();
 		result.members = members.map(member => ({ role: member.role, user: users.find(user => Support.equal(user._id, member.user)) }));
+		if (result.owner) result.owner_version = AdminAccounts.ownerVersion(result.owner);
 		result.owner_accounts = result.owner ? await Models.Member.countDocuments({ user: result.owner._id }) : 0;
 		return result;
 	}
@@ -89,7 +91,7 @@ export class AdminAccounts {
 		}
 		const warnings = [];
 		try { await Billing.initializeAccount(account, user); } catch { warnings.push('Billing initialization failed; account created.'); }
-		if (sendSignupEmail) try { await Auth.login(email, ownerName, { account: String(account._id) }); } catch { warnings.push('Signup confirmation email failed; owner can sign in with the generated password.'); }
+		if (sendSignupEmail) try { await Auth.login(email, ownerName, { workspace: String(account._id) }); } catch { warnings.push('Signup confirmation email failed; owner can sign in with the generated password.'); }
 		return { account: await AdminAccounts.get(String(account._id)), warnings };
 	}
 	static async update(id, body) {
@@ -105,8 +107,10 @@ export class AdminAccounts {
 			if (body.override !== undefined) update.admin_override = AdminAccounts.override(body.override);
 			await Models.Account.updateOne({ _id: id }, { $set: update, $inc: { admin_revision: 1 } }, { session });
 			const owner = await Models.Member.findOne({ account: id, role: 'owner' }).session(session).read('primary').lean();
-			if (owner && (body.owner_name !== undefined || body.owner_email !== undefined)) {
+			if (body.owner_name !== undefined || body.owner_email !== undefined) {
+				Support.assert(owner, 'Owner changed. Reopen the account before saving.', 409);
 				const user = await Models.User.findById(owner.user).session(session).read('primary').lean();
+				Support.assert(user && body.owner_version === AdminAccounts.ownerVersion(user), 'Owner changed. Reopen the account before saving.', 409);
 				const profile = { ...(body.owner_name !== undefined ? { name: Support.text(body.owner_name) } : {}), ...(body.owner_email !== undefined ? { email: Security.email(body.owner_email) } : {}) };
 				const changedEmail = profile.email && profile.email !== user.email;
 				await Models.User.updateOne({ _id: owner.user }, { $set: profile, ...(changedEmail ? { $inc: { auth_version: 1 } } : {}) }, { session });
@@ -232,7 +236,7 @@ export class AdminAccounts {
 					const references = [...libraryIds, ...libraryIds.map(String)];
 					await Models.MigrationBackup.deleteMany({ $or: [{ 'payload.library': { $in: references } }, { source_collection: 'libraries', 'payload._id': { $in: references } }, { 'payload.result.library._id': { $in: references } }, { 'payload.result.library_id': { $in: references } }, { 'payload.result.library_ids': { $in: references } }] }, { session });
 					await Models.Library.updateMany({ account: accountId }, { $pull: { members: userId, purge_readers: userId } }, { session });
-					await Models.Group.updateMany({ account: accountId }, { $pull: { users: userId } }, { session });
+					await Models.Group.updateMany({ account: accountId, users: userId }, { $pull: { users: userId }, $inc: { revision: 1 } }, { session });
 					await Libraries.cleanupAssets(accountId, session, { id: { $in: assetIds } });
 					await Models.Change.create([{ account: accountId, sequence: account.sequence, kind: 'membership' }], { session });
 				}

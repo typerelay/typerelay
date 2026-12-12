@@ -8,7 +8,7 @@ for (const path of ['retry', 'cancel', 'external', 'seats', 'price', 'deadline',
 	let now = 150000;
 	t.mock.method(Date, 'now', () => now);
 	t.mock.method(Billing, 'enabled', () => true);
-	const account = new Account({ plan: 'team', billing: { status: 'active', stripe_customer_id: 'cus', stripe_subscription_id: 'sub' } });
+	const account = new Account({ plan: 'team', billing: { status: 'active', seat_quantity: 5, stripe_customer_id: 'cus', stripe_subscription_id: 'sub' } });
 	const subscription = { id: 'sub', customer: 'cus', status: 'active', schedule: null, metadata: Billing.metadata(account, 'team'), items: { data: [{ price: { id: 'current' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
 	const schedule = { id: 'sched', customer: 'cus', status: 'active', created: 99, phases: [{}], metadata: {} };
 	t.mock.method(Billing, 'account', async () => account.toObject());
@@ -57,7 +57,7 @@ for (const path of ['retry', 'cancel', 'external', 'seats', 'price', 'deadline',
 		if (failEvents) throw new Error('event unavailable');
 		yield { request: { idempotency_key: path === 'external' ? 'another-operation' : key }, data: { object: schedule } };
 	} } };
-	const change = () => Billing.change(account._id, { plan: 'pro', seats: 2 }, { stripe });
+	const change = () => Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 2 }, { stripe });
 	const cancel = () => Billing.cancelChange(account._id, { stripe, version: Billing.cancellationVersion(account.billing.scheduled_change) });
 	await assert.rejects(change(), /event unavailable/);
 	assert.equal(account.billing.scheduled_change.schedule_id, undefined);
