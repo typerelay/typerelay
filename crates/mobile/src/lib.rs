@@ -90,33 +90,27 @@ impl Mobile {
             ensure!(snapshot["generation"] == request["generation"], StaleKeyboardSnapshot);
             return Self::keyboard_matches(&snapshot, request);
         }
-        if action == "keyboard_usage" {
-            let snapshot = Self::keyboard_snapshot(shared)?;
-            ensure!(snapshot["generation"] == request["generation"], "Snippets changed");
-            let identity = &snapshot["statistics_identity"];
-            if !identity["user"].is_string() { return Ok(json!({})); }
-            let library = snapshot["libraries"].as_array().context("Invalid snapshot")?.iter().find(|library| library["_id"] == request["library"]).context("Library unavailable")?;
-            if library["synced"] != true { return Ok(json!({})); }
-            ensure!(library["records"].as_array().context("Invalid library")?.iter().any(|record| record["id"] == request["id"]), "Snippet unavailable");
-            ensure!(matches!(request["kind"].as_str(), Some("copy" | "insert")), "Invalid usage action");
-            let characters = request["characters"].as_u64().context("Missing character count")?;
-            let client = if cfg!(target_os="ios") { "ios" } else if cfg!(target_os="android") { "android" } else { "mobile" };
-            let event = Database::usage_event(Self::text(request,"library")?,Self::text(request,"id")?,library["shared"]==true,Self::text(request,"kind")?,client,characters as usize);
-            let id = event["event_id"].as_str().context("Missing usage ID")?;
-            fs::create_dir_all(shared.join("usage"))?;
-            Paths::atomic_write(&shared.join("usage").join(id), &serde_json::to_vec(&json!({"identity":identity,"event":event}))?, false)?;
-            return Ok(json!({}));
-        }
-        if action == "keyboard_render" {
+        if matches!(action, "keyboard_render" | "keyboard_usage") {
             let snapshot = Self::keyboard_snapshot(shared)?;
             let library = snapshot["libraries"].as_array().context("Invalid snapshot")?.iter().find(|library| library["_id"] == request["library"] && library["state"] == "active" && library["permissions"]["read"] == true).ok_or(StaleKeyboardSnapshot)?;
             let record = library["records"].as_array().context("Invalid library")?.iter().find(|record| record["id"] == request["id"] && record["state"] == "active").ok_or(StaleKeyboardSnapshot)?;
-            // Native keyboards can keep answers across unrelated syncs only after a verified first render.
+            // A verified render binds answers and delayed usage to one selection across unrelated syncs.
             let identity = &snapshot["statistics_identity"];
             let key = if request["selection_key"].is_string() && ["server", "account", "user"].iter().all(|field| identity[field].as_str().is_some_and(|value| !value.is_empty())) {
                 format!("{:x}", Sha256::digest(serde_json::to_vec(&(identity, &library["_id"], &library["permissions"], record))?))
             } else { String::new() };
             ensure!(snapshot["generation"] == request["generation"] || (!key.is_empty() && request["selection_key"] == key), StaleKeyboardSnapshot);
+            if action == "keyboard_usage" {
+                if !identity["user"].is_string() || library["synced"] != true { return Ok(json!({})); }
+                ensure!(matches!(request["kind"].as_str(), Some("copy" | "insert")), "Invalid usage action");
+                let characters = request["characters"].as_u64().context("Missing character count")?;
+                let client = if cfg!(target_os="ios") { "ios" } else if cfg!(target_os="android") { "android" } else { "mobile" };
+                let event = Database::usage_event(Self::text(request,"library")?,Self::text(request,"id")?,library["shared"]==true,Self::text(request,"kind")?,client,characters as usize);
+                let id = event["event_id"].as_str().context("Missing usage ID")?;
+                fs::create_dir_all(shared.join("usage"))?;
+                Paths::atomic_write(&shared.join("usage").join(id), &serde_json::to_vec(&json!({"identity":identity,"event":event}))?, false)?;
+                return Ok(json!({}));
+            }
             let content = &record["content"];
             // Only the containing app requests rich clipboard binaries; keyboard insertion stays lightweight.
             let mut assets = BTreeMap::new();

@@ -356,12 +356,12 @@ export class MobileApp {
    const button = form.querySelector<HTMLButtonElement>('[type=submit]')!;
    void MobileApp.busy(button, async () => {
     const request = target(); const values = Object.fromEntries(new FormData(form));
-    const output = await Native.call('keyboard_render', { ...request, values, clipboard: true });
+    const output = await Native.call('keyboard_render', { ...request, values, clipboard: true, selection_key: '' });
     if (!visible()) return;
     const keys = TemplateRuntime.keyNames(output); if (keys) throw new Error(keys + ' key actions cannot run on mobile.');
     await Native.plugin.copy({ text: output.text, html: output.html, rtf: output.rtf });
     if (!visible()) return;
-    await Native.call('keyboard_usage', { ...request, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
+    await Native.call('keyboard_usage', { ...request, selection_key: output.selection_key, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
     MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : 'Copied');
    });
   };
@@ -516,12 +516,12 @@ export class MobileApp {
   const request = { library: selection.library, id: selection.id, generation: MobileApp.state.generation };
   const variables = snippet.content.variables || {};
   const values = Object.fromEntries(Object.entries(variables).map(([name, definition]) => [name, definition.default || '']));
-  const output = await Native.call('keyboard_render', { ...request, values, clipboard: true });
+  const output = await Native.call('keyboard_render', { ...request, values, clipboard: true, selection_key: '' });
   if (!MobileApp.findDetail(selection)) return;
   const keys = TemplateRuntime.keyNames(output); if (keys) throw new Error('Snippets with ' + keys + ' key actions cannot be copied on mobile.');
   await Native.plugin.copy({ text: output.text, html: output.html, rtf: output.rtf });
   if (!MobileApp.findDetail(selection)) return;
-  await Native.call('keyboard_usage', { ...request, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
+  await Native.call('keyboard_usage', { ...request, selection_key: output.selection_key, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
   if (MobileApp.findDetail(selection)) MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : 'Snippet copied');
  }
  static async deleteSnippet(library: Library, snippet: Snippet, closeEditor = false) {

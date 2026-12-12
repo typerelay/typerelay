@@ -720,3 +720,21 @@ test('a large refresh indexes unchanged snippet nodes once and keeps the replace
 	assert.equal(document.activeElement, retained);
 	assert.equal(retained.querySelector('input').checked, true);
 });
+
+test('a slow conflict response cannot restore a control removed by unsharing', async t => {
+	const { client, library, conflict, document } = await SyncFixture.create(t);
+	document.querySelector('[data-conflict]').remove();
+	const started = Promise.withResolvers();
+	const pending = Promise.withResolvers();
+	client.request = async path => {
+		if (path.startsWith('sync?')) return { accessible: [library._id], libraries: [], conflicts: [conflict], cursor: 2 };
+		started.resolve();
+		return pending.promise;
+	};
+	const poll = client.poll();
+	await started.promise;
+	await client.apply({ access_removed: { id: library._id, revision: 2 } });
+	pending.resolve(pug.renderFile('./views/ajax/conflict.pug', { conflict }));
+	await poll;
+	assert.equal(document.querySelector('[data-conflict]'), null);
+});

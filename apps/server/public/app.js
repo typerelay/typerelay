@@ -963,7 +963,9 @@ class TypeRelay {
 		document.querySelectorAll('[data-conflict]').forEach(node => { if (!conflicts.has(node.dataset.conflict)) node.remove(); });
 		for (const conflict of result.conflicts) {
 			const selector = '[data-conflict="' + conflict._id + '"]';
-			if (document.querySelector(selector + ' [data-resolve]')?.dataset.library !== conflict.library) this.update(selector, '#conflicts', await this.request('fragments/conflict/' + conflict._id, 'GET', null, true));
+			if (document.querySelector(selector + ' [data-resolve]')?.dataset.library === conflict.library || this.revoked?.has(conflict.library)) continue;
+			const html = await this.request('fragments/conflict/' + conflict._id, 'GET', null, true);
+			if (!this.revoked?.has(conflict.library)) this.update(selector, '#conflicts', html);
 		}
 		if (document.querySelector('#trash')?.classList.contains('show')) await this.loadTrash();
 		if (result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence)) this.applyPersonal(result.personal_abbreviations, result.cursor);

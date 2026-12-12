@@ -51,7 +51,10 @@ export class SwipeRows {
  }
  static refresh(list: HTMLElement) {
   for (const row of list.querySelectorAll<HTMLElement>('.snippet-swipe-shell')) {
-   SwipeRows.paint(row, 'right', SwipeRows.allowed(SwipeRows.preferences.right, row));
+   const offset = Number(row.dataset.swipeOffset || 0);
+   const right = SwipeRows.rightAction(row, offset);
+   row.classList.toggle('is-delete-commit', right.far && right.action === 'delete');
+   SwipeRows.paint(row, 'right', right.action);
    SwipeRows.paint(row, 'left', SwipeRows.allowed(SwipeRows.preferences.left, row));
   }
  }
@@ -99,7 +102,7 @@ export class SwipeRows {
  static rightAction(row: HTMLElement, offset: number) {
   const right = SwipeRows.allowed(SwipeRows.preferences.right, row);
   const rightFar = SwipeRows.allowed(SwipeRows.preferences.rightFar, row);
-  const far = rightFar !== 'none' && offset >= SwipeRows.commitThreshold(row);
+  const far = rightFar !== 'none' && offset >= REVEAL_THRESHOLD && offset >= SwipeRows.commitThreshold(row);
   return { action: far ? rightFar : right, far, enabled: right !== 'none' || rightFar !== 'none' };
  }
  static commitThreshold(row: HTMLElement) { return Math.min(Math.max(150, row.clientWidth * 0.55), row.clientWidth - 48); }

@@ -103,7 +103,7 @@ for (const change of ['signed out', 'revoked', 'removed', 'edited', 'unrelated']
    call: async (action, request) => {
     assert.equal(request.generation, 'one');
     if (action === 'keyboard_render') return pending.promise;
-    usage.push([action, request.generation]);
+    usage.push([action, request.generation, request.selection_key]);
    },
    plugin: { copy: async output => copied.push(output.text) },
   };
@@ -113,9 +113,9 @@ for (const change of ['signed out', 'revoked', 'removed', 'edited', 'unrelated']
   if (change === 'revoked') library.permissions.read = false;
   if (change === 'removed') library.records.shift();
   if (change === 'edited') ++a.revision;
-  pending.resolve({ text: 'Private' }); await copy;
+  pending.resolve({ text: 'Private', selection_key: 'bound' }); await copy;
   assert.deepEqual(copied, change === 'unrelated' ? ['Private'] : []);
-  assert.deepEqual(usage, change === 'unrelated' ? [['keyboard_usage', 'one']] : []);
+  assert.deepEqual(usage, change === 'unrelated' ? [['keyboard_usage', 'one', 'bound']] : []);
  } finally { dom.window.close(); }
 });
 
@@ -141,6 +141,7 @@ test('right swipe releases the displayed action at the threshold and falls back 
   const swipe = (offset, expected) => {
    const event = { target: row, pointerId: 1, clientX: 0, clientY: 0, preventDefault() {} };
    SwipeRows.start(event); SwipeRows.move({ ...event, clientX: offset });
+   SwipeRows.refresh(list);
    assert.equal(row.querySelector('[data-swipe-side="right"] [data-swipe-label]').textContent, SwipeRows.meta(expected).label);
    SwipeRows.finish(event); assert.equal(actions.pop(), expected);
   };

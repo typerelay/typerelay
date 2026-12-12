@@ -99,7 +99,13 @@ fn keyboard_answers_survive_only_unrelated_snapshot_changes() {
     assert_eq!(rendered["generation"], updated["generation"]);
     assert_eq!(rendered["selection_key"], preview["selection_key"]);
 
-    let stale = || assert!(fixture.call(request.clone()).unwrap_err().is::<StaleKeyboardSnapshot>());
+    let usage = json!({"action":"keyboard_usage","kind":"copy","characters":6,"generation":first["generation"],"selection_key":preview["selection_key"],"library":fixture.library,"id":"snippet-one"});
+    fixture.call(usage.clone()).unwrap();
+    assert_eq!(fs::read_dir(fixture.shared.path().join("usage")).unwrap().count(), 1);
+    let stale = || {
+        assert!(fixture.call(request.clone()).unwrap_err().is::<StaleKeyboardSnapshot>());
+        assert!(fixture.call(usage.clone()).unwrap_err().is::<StaleKeyboardSnapshot>());
+    };
     for (path, value) in [
         ("/libraries/0/records/0/revision", json!(2)),
         ("/libraries/0/records/0/content/text", json!("Changed {{name}}")),
