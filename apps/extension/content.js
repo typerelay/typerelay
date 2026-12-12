@@ -2,7 +2,7 @@
 if (globalThis.typeRelayContentReady) return;
 globalThis.typeRelayContentReady = true;
 
-let items = [];
+const triggers = new Map();
 let prefix = ';';
 let ownedUntil = 0;
 const MAX_BEFORE = 128;
@@ -80,7 +80,7 @@ async function notice(message) {
 	} catch { /* The page can still use its unchanged field when a notice cannot load. */ }
 }
 
-async function promptFields(fields, variables, editor, saved) {
+async function promptFields(rendered, editor, saved) {
 	const host = document.createElement('div');
 	host.style.position = 'fixed';
 	host.style.zIndex = '2147483647';
@@ -99,7 +99,7 @@ async function promptFields(fields, variables, editor, saved) {
 	try {
 		const { promptFields } = await import(chrome.runtime.getURL('prompt.js'));
 		if (document.activeElement !== editor || !document.hasFocus()) return null;
-		return await promptFields(shadow, fields, variables);
+		return await promptFields(shadow, rendered);
 	} finally {
 		const focused = document.activeElement === host && document.hasFocus();
 		host.remove();
@@ -157,14 +157,14 @@ async function expand(editor, saved, match, expected, erase) {
 	const unchanged = item => item?.id === match.id && item.library_id === match.library_id && item.revision === match.revision && item.trigger === match.trigger && !item.abbreviation_collision;
 	const prepare = async (values, preview) => {
 		const result = await send({ type: 'prepare', id: match.id, values, preview });
-		if (prefix !== expected[0] || !unchanged(result.item) || !unchanged(items.find(row => row.id === match.id))) throw new Error('Abbreviation changed');
+		if (prefix !== expected[0] || !unchanged(result.item) || !unchanged(triggers.get(match.trigger))) throw new Error('Abbreviation changed');
 		return result;
 	};
 	const preview = await prepare({}, true);
 	requireSupported(preview.rendered);
 	if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 	const fields = preview.rendered.fields || [];
-	const values = fields.length ? await promptFields(fields, preview.rendered.variables, editor, saved) : {};
+	const values = fields.length ? await promptFields(preview.rendered, editor, saved) : {};
 	if (values === null) return;
 	const result = await prepare(values, false);
 	requireSupported(result.rendered);
@@ -173,26 +173,34 @@ async function expand(editor, saved, match, expected, erase) {
 	await send({ type: 'usage', event: { event_id: crypto.randomUUID(), identity: result.statisticsIdentity, library: result.item.library_id, snippet: result.item.id, shared: result.item.shared, action: 'insert', client: 'extension', occurred_at: new Date().toISOString(), characters: Math.max(0, (result.rendered.characters ?? [...result.rendered.text].length) - erase) } }).catch(() => undefined);
 }
 
+function updateTriggers(items) {
+	triggers.clear();
+	for (const item of items) {
+		if (!item.abbreviation_collision && typeof item.trigger === 'string' && /^[a-z0-9-]{1,63}$/.test(item.trigger)) triggers.set(item.trigger, item);
+	}
+	void claim();
+}
+
 async function claim() {
-	if (googleDocs) { ownedUntil = 0; return; }
+	if (googleDocs || !triggers.size) { ownedUntil = 0; return; }
 	if (!document.hasFocus() || !editorFor(document.activeElement) || promptOpen) { ownedUntil = 0; return; }
-	try { if ((await send({ type: 'claim' })).verified) ownedUntil = Date.now() + 650; else ownedUntil = 0; } catch { ownedUntil = 0; }
+	try { if ((await send({ type: 'claim' })).verified && triggers.size) ownedUntil = Date.now() + 650; else ownedUntil = 0; } catch { ownedUntil = 0; }
 }
 
 let itemsChanged = false;
 let prefixChanged = false;
 chrome.storage.onChanged.addListener((changes, area) => {
 	if (area !== 'local') return;
-	if (changes.items) { itemsChanged = true; items = changes.items.newValue || []; }
+	if (changes.items) { itemsChanged = true; updateTriggers(changes.items.newValue || []); }
 	if (changes.prefix) { prefixChanged = true; prefix = changes.prefix.newValue || ';'; }
 });
 
 void send({ type: 'snapshot' }).then(snapshot => {
-	if (!itemsChanged) items = snapshot.items;
+	if (!itemsChanged) updateTriggers(snapshot.items || []);
 	if (!prefixChanged) prefix = snapshot.prefix;
 }).catch(() => undefined);
 // Heartbeat must stay under the native 700 ms browser lease (crates/client/src/browser_lease.rs) or both sides expand.
-setInterval(() => { if (items.length) void claim(); }, 400);
+setInterval(claim, 400);
 
 window.addEventListener('blur', () => confirmingKeys.clear());
 document.addEventListener('focusin', event => { if (editorFor(event.target)) void claim(); }, true);
@@ -209,7 +217,7 @@ document.addEventListener('keydown', event => {
 	if (!before) return;
 	const match = before.match(/[,;./'\[\]\\`=][a-z0-9-]{1,63}$/);
 	if (!match || match[0][0] !== prefix) return;
-	const item = items.find(row => !row.abbreviation_collision && row.trigger === match[0].slice(1));
+	const item = triggers.get(match[0].slice(1));
 	if (!item) return;
 	const saved = selectionFor(editor);
 	confirmingKeys.add(event.code || event.key);

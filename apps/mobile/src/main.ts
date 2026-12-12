@@ -511,13 +511,18 @@ export class MobileApp {
   else if (action === 'delete') void MobileApp.deleteSnippet(library, snippet).catch(MobileApp.error);
  };
  static async copySnippet(library: Library, snippet: Snippet) {
+  const selection = { library: library._id, id: snippet.id, revision: snippet.revision, session: Auth.version };
+  if (!MobileApp.findDetail(selection)) return;
+  const request = { library: selection.library, id: selection.id, generation: MobileApp.state.generation };
   const variables = snippet.content.variables || {};
   const values = Object.fromEntries(Object.entries(variables).map(([name, definition]) => [name, definition.default || '']));
-  const output = await Native.call('keyboard_render', { library: library._id, id: snippet.id, generation: MobileApp.state.generation, values, clipboard: true });
+  const output = await Native.call('keyboard_render', { ...request, values, clipboard: true });
+  if (!MobileApp.findDetail(selection)) return;
   const keys = TemplateRuntime.keyNames(output); if (keys) throw new Error('Snippets with ' + keys + ' key actions cannot be copied on mobile.');
   await Native.plugin.copy({ text: output.text, html: output.html, rtf: output.rtf });
-  await Native.call('keyboard_usage', { library: library._id, id: snippet.id, generation: MobileApp.state.generation, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
-  MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : 'Snippet copied');
+  if (!MobileApp.findDetail(selection)) return;
+  await Native.call('keyboard_usage', { ...request, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
+  if (MobileApp.findDetail(selection)) MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : 'Snippet copied');
  }
  static async deleteSnippet(library: Library, snippet: Snippet, closeEditor = false) {
   if (!library.permissions.edit) throw new Error('This library is read-only.');

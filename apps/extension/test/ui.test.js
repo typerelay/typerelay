@@ -306,8 +306,10 @@ test('clipboard failures keep search open and permit retry', async () => {
 	assert.equal(fixture.closed(), 1);
 });
 
-test('variable form shares required/default/multiline handling and copies resolved values', async () => {
-	const fixture = await copyPopup(message => message.preview ? { fields: ['name', 'notes'], variables: { name: { label: 'Name', default: 'Sam' }, notes: { multiline: true, required: false } } } : { text: message.values.name + '\n' + message.values.notes }, 'template');
+for (const type of ['template', 'rich_text']) test(type + ' form shares required/default/multiline handling and copies resolved values', async () => {
+	const variables = { name: { label: 'Name', default: 'Sam' }, notes: { multiline: true, required: false } };
+	const preview = { fields: ['name', 'notes'], ...(type === 'template' ? { template: { variables } } : { variables }) };
+	const fixture = await copyPopup(message => message.preview ? preview : { text: message.values.name + '\n' + message.values.notes }, type);
 	fixture.click();
 	await tick();
 	const form = document.querySelector('#copy-prompt form');

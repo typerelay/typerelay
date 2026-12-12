@@ -29,6 +29,7 @@ final class KeyboardViewController: UIInputViewController {
     private var query = ""
     private var selection: [String: Any]?
     private var selectionLibrary = ""
+    private var selectionKey = ""
     private var values: [String: String] = [:]
     private var field: String?
     private var fieldLabel = ""
@@ -253,11 +254,16 @@ final class KeyboardViewController: UIInputViewController {
         if returnMode == .typing { captureAnchor(fragment) }
         guard validAnchor() else { if mode == .search { showTyping() }; status.text = "Text changed. Select the snippet again."; status.isHidden = false; return }
         guard let record = recordFor(match) else { return }
-        selection = record; selectionLibrary = match.library; values.removeAll(); previewReturnMode = returnMode
+        selection = record; selectionLibrary = match.library; selectionKey = ""; values.removeAll(); previewReturnMode = returnMode
         do { let rendered = try render(preview: true); if !(rendered["fields"] as? [String] ?? []).isEmpty || rendered["html"] != nil || !(rendered["assets"] as? [String] ?? []).isEmpty || !keyActions(rendered).isEmpty { showPreview() } else { insert() } }
         catch { if !clearStaleSelection(error) { status.text = error.localizedDescription; status.isHidden = false } }
     }
-    private func render(preview: Bool, defaults: Bool = false) throws -> [String: Any] { try TypeRelayCore.execute(["action": "keyboard_render", "generation": snapshot["generation"] ?? "", "library": selectionLibrary, "id": selection?["id"] ?? "", "values": defaults ? [:] : values, "preview": preview], keyboard: true)["data"] as? [String: Any] ?? [:] }
+    private func render(preview: Bool, defaults: Bool = false) throws -> [String: Any] {
+        let request: [String: Any] = ["action": "keyboard_render", "generation": snapshot["generation"] ?? "", "selection_key": selectionKey, "library": selectionLibrary, "id": selection?["id"] ?? "", "values": defaults ? [:] : values, "preview": preview]
+        let rendered = try TypeRelayCore.execute(request, keyboard: true)["data"] as? [String: Any] ?? [:]
+        selectionKey = rendered["selection_key"] as? String ?? ""
+        return rendered
+    }
     private func keyActions(_ rendered: [String: Any]) -> String { [("enter_actions", "Enter"), ("tab_actions", "Tab")].compactMap { (rendered[$0.0] as? Int ?? 0) > 0 ? $0.1 : nil }.joined(separator: " and ") }
     private func previewText(_ rendered: [String: Any]) -> String {
         let text = rendered["text"] as? String ?? ""
