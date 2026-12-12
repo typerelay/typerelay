@@ -63,6 +63,7 @@ impl Dialog {
         if key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('t'){self.inputs[self.index].insert_str("\t");return Ok(None)}
         let multiline=if self.fill{self.template.variables[&self.names[self.index]].multiline}else{label=="Default"&&self.variable.multiline};
         if key.code==KeyCode::Enter&&!multiline{return Ok(None)}
+        if key.code==KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL) { self.inputs[self.index].undo(); return Ok(None); }
         self.inputs[self.index].input(Event::Key(key));Ok(None)
     }
     pub fn draw(&mut self,frame:&mut Frame,area:Rect){

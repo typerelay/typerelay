@@ -285,7 +285,7 @@ impl App {
                         KeyCode::Char('c')=>{typerelay_client::clipboard::PasteJob::copy_text(serde_json::to_string_pretty(&row["data"])?)?;if Self::recovery_has_assets(&row) {self.message("Recovery copied without images; export a .typerelay.zip bundle to preserve them",true);}else{Database::open(&self.store.directory)?.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.message("Recovery copied; d explicitly dismisses",false);}},
                         KeyCode::Char('e')=>{let label=if Self::recovery_has_assets(&row) {"New .typerelay.zip path (preserves images)"}else{"New JSON export path"};self.workflow=Some(Workflow::form(Action::DraftExport,&[(label,String::new())],json!({"recovery":row})));},
                         KeyCode::Char('r')|KeyCode::Enter=>{
-                            self.ensure_idle()?;let entry=Self::recovered_entry(&row)?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(&self.current_library()?.0)?;let mut draft=Draft::new(&file,None,entry,None);draft.origin_library=row["library"].as_str().unwrap_or(&file.id).into();draft.origin_snippet=row["snippet"].as_str().map(str::to_owned);db.put_draft(&self.identity,&draft,None)?;db.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.draft_gate=true;self.resume_draft(draft)?;
+                            self.ensure_idle()?;let entry=Self::recovered_entry(&row)?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(&self.current_library()?.0)?;let mut draft=Draft::new(&file,None,entry,None);draft.origin_library=row["library"].as_str().unwrap_or(&file.id).into();draft.origin_snippet=row["snippet"].as_str().map(str::to_owned);draft.recovery_id=Some(row["id"].as_str().context("Missing ID")?.to_owned());db.put_draft(&self.identity,&draft,None)?;self.draft_gate=true;self.resume_draft(draft)?;
                         },
                         KeyCode::Char('d')=>{let mut view=Workflow::new(Mode::Confirm,"Dismiss preserved recovery? y confirms · esc cancels");view.context=json!({"recovery":row["id"]});self.workflow=Some(view);},_=>(),
                     }
@@ -453,6 +453,24 @@ mod tests {
     fn saving_keeps_surviving_batch_selections() {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let file=db.import("Local","matches: [{replace: A},{replace: B},{replace: C}]").unwrap();app.file=Some(file.clone());app.screen=Screen::Browse;app.selected_ids=[file.ids[0].clone(),file.ids[1].clone(),"removed".into()].into();app.selection_anchor=Some(file.ids[1].clone());app.snippets_state.select(Some(2));app.edit(false).unwrap();app.expansion=App::text("C edited");key(&mut app,KeyCode::Char('s'),KeyModifiers::CONTROL);
         assert!(!app.error,"{}",app.status);assert_eq!(app.screen,Screen::Browse);assert_eq!(app.selected_ids,[file.ids[0].clone(),file.ids[1].clone()].into());assert_eq!(app.selection_anchor.as_deref(),Some(file.ids[1].as_str()));app.selection_anchor=Some("removed".into());app.retain_selection();assert!(app.selection_anchor.is_none());
+    }
+
+    #[test]
+    fn recovery_dismissal_requires_a_saved_draft_not_just_resume() {
+        let root = tempfile::tempdir().unwrap(); let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.create("Local").unwrap();
+        let entry = Match { trigger:"one".into(), replace:"Retained".into(), ..Default::default() };
+        db.recover(&file.id, Some("snippet"), &entry.value(), "Rejected").unwrap();
+        for save in [false, true] {
+            app.file = Some(db.editor_id(&file.id).unwrap()); app.screen = Screen::Browse;
+            app.show_recovery().unwrap(); key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.draft_record.is_some(), "{}", app.status);
+            if save { app.save_snippet(false).unwrap(); } else { app.discard_active().unwrap(); }
+            app.show_recovery().unwrap(); key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+            key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert_eq!(db.recovery().unwrap().is_empty(), save, "{}", app.status);
+        }
     }
 
     #[test]

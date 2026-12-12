@@ -16,6 +16,8 @@ pub struct Draft {
     pub conflict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_id: Option<String>,
     pub updated_at: String,
 }
 impl Draft {
@@ -24,7 +26,7 @@ impl Draft {
         file.entries = index.map(|i| vec![file.entries[i].clone()]).unwrap_or_default();
         file.ids = index.map(|i| vec![file.ids[i].clone()]).unwrap_or_default();
         file.revisions = index.map(|i| vec![file.revisions[i]]).unwrap_or_default();
-        Self { id: uuid::Uuid::new_v4().to_string(), origin_library:file.id.clone(), origin_snippet:file.ids.first().cloned(), file, entry, destination, conflict: None, conflict_revision: None, updated_at: chrono::Utc::now().to_rfc3339() }
+        Self { id: uuid::Uuid::new_v4().to_string(), origin_library:file.id.clone(), origin_snippet:file.ids.first().cloned(), file, entry, destination, conflict: None, conflict_revision: None, recovery_id: None, updated_at: chrono::Utc::now().to_rfc3339() }
     }
     pub fn available(directory: &Path, drafts: Vec<Self>) -> Result<Vec<Self>> {
         let mut available=Vec::new();
@@ -97,6 +99,7 @@ impl Database {
         } else if let Some(destination)=&draft.destination {
             if draft.file.ids.is_empty() { self.edit(&self.editor_id(destination)?,None,Some(draft.entry.clone()))? } else { self.edit_move(&draft.file,0,draft.entry.clone(),destination)? }
         } else { self.edit(&draft.file,(!draft.file.ids.is_empty()).then_some(0),Some(draft.entry.clone()))? };
+        if let Some(id) = &draft.recovery_id { self.set_meta(&format!("tui_recovery_preserved:{id}"), &json!(true))?; }
         self.discard_draft(identity,draft)?;
         transaction.commit()?;
         Ok(file)
