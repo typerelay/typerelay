@@ -177,12 +177,17 @@ async function render(item, values = {}, preview = false) {
 
 async function prepared(id, values, preview) {
 	const version = connection.version;
-	const { items = [], statisticsIdentity } = await chrome.storage.local.get(['items', 'statisticsIdentity']);
+	const { items = [] } = await chrome.storage.local.get('items');
 	const item = items.find(row => row.id === id);
 	if (!item) throw new Error('Snippet no longer available');
 	const rendered = await render(item, values, preview);
-	connection.assert(version);
-	return { item, rendered, statisticsIdentity };
+	return connection.write(version, async () => {
+		const { items = [], statisticsIdentity } = await chrome.storage.local.get(['items', 'statisticsIdentity']);
+		connection.assert(version);
+		const current = items.find(row => row.id === id);
+		if (!current || current.library_id !== item.library_id || current.revision !== item.revision) throw new Error('This snippet changed. Search again.');
+		return { item: current, rendered, statisticsIdentity };
+	});
 }
 
 async function claim(active = true) {

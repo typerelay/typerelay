@@ -13,13 +13,16 @@ div
 				h2 Nothing to review
 				p TypeRelay has no recovered or conflicting edits waiting for you.
 		each item, index in items
-			article.settings-section.review-card(data-review-conflict=mode === 'conflicts' ? item._id : undefined)
+			article.settings-section.review-card(data-review-conflict=mode === 'conflicts' ? item._id : undefined data-library=item.library data-revision=item.base_revision)
 				if mode==='conflicts'
+					if item.library_name
+						h3= item.library_name
 					each label, key in {local: 'My version', server: 'Server version'}
 						- var version = item[key]
 						span.eyebrow= label
-						h3= version && (version.title || version.trigger) || 'Deleted snippet'
+						h3= version ? (version.title || version.trigger || 'Untitled snippet') : 'Deleted snippet'
 						pre.review-content= version && version.content && (version.content.text || version.content.markdown) || ''
+					p(data-review-stale hidden) This library changed. Reopen Conflicts to review the latest version.
 					p(data-pending-choice="local" hidden=item.pending_choice !== 'local') Waiting to sync your version.
 					p(data-pending-choice="server" hidden=item.pending_choice !== 'server') Waiting to sync the server version.
 					button.secondary-button(type="button" data-resolve=item._id data-choice="server" hidden=!!item.pending_choice) Keep server
