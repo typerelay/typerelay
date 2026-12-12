@@ -3,14 +3,16 @@ import assert from 'node:assert/strict';
 import { Account } from '../model/index.js';
 import { AccountAccess } from '../services/account_access.js';
 import { Billing } from '../services/billing.js';
+import { StripeSchedule } from './stripe-schedule.js';
 
-for (const path of ['retry', 'cancel', 'external', 'external-cancel', 'seats', 'price', 'deadline', 'edited', 'edited-cancel']) test('interrupted schedule creation: ' + path, async t => {
+for (const path of ['retry', 'cancel', 'external', 'external-cancel', 'seats', 'price', 'deadline', 'edited', 'edited-cancel', 'removed', 'removed-cancel', 'removed-after-confirmation', 'cancel-end', 'cancel-end-cancel', 'changed-start', 'changed-seats', 'replayed', 'draft-cancel-end', 'expired-edited', 'draft-changed-during-check']) test('interrupted schedule creation: ' + path, async t => {
 	let now = 150000;
 	t.mock.method(Date, 'now', () => now);
 	t.mock.method(Billing, 'enabled', () => true);
 	const account = new Account({ plan: 'team', billing: { status: 'active', seat_quantity: 5, stripe_customer_id: 'cus', stripe_subscription_id: 'sub' } });
 	const subscription = { id: 'sub', customer: 'cus', status: 'active', schedule: null, metadata: Billing.metadata(account, 'team'), items: { data: [{ price: { id: 'current' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
-	const schedule = { id: 'sched', customer: 'cus', status: 'active', created: 99, phases: [{}], metadata: {} };
+	const { schedule } = new StripeSchedule(subscription);
+	schedule.created = 99;
 	t.mock.method(Billing, 'account', async () => account.toObject());
 	t.mock.method(Billing, 'planFromSubscription', () => 'team');
 	t.mock.method(Billing, 'configuredPrice', async () => ({ id: 'renewal' }));
@@ -26,7 +28,14 @@ for (const path of ['retry', 'cancel', 'external', 'external-cancel', 'seats', '
 	let failEvents = true;
 	let updates = 0;
 	let releases = 0;
-	const stripe = { subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: {
+	const stripe = { subscriptions: { retrieve: async () => {
+		if (path === 'draft-changed-during-check' && account.billing.scheduled_change?.schedule_id) schedule.end_behavior = 'cancel';
+		if (path === 'expired-edited' && account.billing.scheduled_change?.schedule_id) {
+			schedule.metadata = { typerelay_change: key };
+			now = 200000;
+		}
+		return subscription;
+	} }, subscriptionSchedules: {
 		create: async (params, options) => {
 			assert.equal(params.from_subscription, 'sub');
 			assert.equal(account.billing.scheduled_change.request.key, options.idempotencyKey);
@@ -41,9 +50,12 @@ for (const path of ['retry', 'cancel', 'external', 'external-cancel', 'seats', '
 			assert.equal(account.billing.scheduled_change.schedule_id, id);
 			assert.equal(options.idempotencyKey, 'configure-' + key);
 			assert.equal(params.phases[1].items[0].quantity, 2);
-			schedule.metadata = params.metadata;
-			schedule.phases = params.phases;
+			Object.assign(schedule, structuredClone(params));
 			updates++;
+			if (path === 'replayed') {
+				schedule.phases.pop();
+				return params;
+			}
 			throw new Error('update response lost');
 		},
 		release: async (id, _, options) => {
@@ -74,6 +86,22 @@ for (const path of ['retry', 'cancel', 'external', 'external-cancel', 'seats', '
 		assert.equal((await cancel()).canceled, true);
 		assert.equal(releases, 1);
 		assert.equal(updates, 0);
+	} else if (['removed', 'removed-cancel', 'removed-after-confirmation', 'cancel-end', 'cancel-end-cancel', 'changed-start', 'changed-seats'].includes(path)) {
+		await assert.rejects(change(), /update response lost/);
+		if (path === 'removed-after-confirmation') assert.equal((await change()).scheduled_change.pending, false);
+		if (path.startsWith('removed')) schedule.phases.pop();
+		if (path.startsWith('cancel-end')) schedule.end_behavior = 'cancel';
+		if (path === 'changed-start') schedule.phases[0].start_date++;
+		if (path === 'changed-seats') schedule.phases[0].items[0].quantity++;
+		if (path.endsWith('-cancel')) assert.equal((await cancel()).canceled, false);
+		else await assert.rejects(change(), error => error.code === 'billing_change_scheduled');
+		assert.equal(updates, 1);
+		assert.equal(releases, 0);
+	} else if (['replayed', 'draft-cancel-end', 'expired-edited', 'draft-changed-during-check'].includes(path)) {
+		if (path === 'draft-cancel-end') schedule.end_behavior = 'cancel';
+		await assert.rejects(change(), error => error.status === 409);
+		assert.equal(updates, path === 'replayed' ? 1 : 0);
+		assert.equal(releases, 0);
 	} else if (path.startsWith('edited')) {
 		schedule.phases.push({ items: [{ price: 'manual', quantity: 9 }] });
 		if (path === 'edited-cancel') {
@@ -140,4 +168,27 @@ for (const [method, field, identity] of [
 	t.mock.method(Billing, 'stripe', () => assert.fail('Stripe reached'));
 	t.mock.method(Account, 'updateOne', () => assert.fail('replacement updated'));
 	for (const version of [undefined, Billing.cancellationVersion(item('old'))]) await assert.rejects(Billing[method]('account', { version }), error => error.status === 409 && error.code === 'billing_changed');
+});
+
+for (const edit of ['unchanged', 'future phase', 'not current', 'cancellation', 'different account', 'other subscription', 'inactive', 'other quantity', 'other price']) test('renewal checks the latest schedule before release: ' + edit, async t => {
+	const account = { _id: 'account', plan: 'team', billing: { stripe_customer_id: 'cus', stripe_subscription_id: 'sub', status: 'active', seat_quantity: 5, scheduled_change: { plan: 'pro', price_id: 'new', seat_quantity: 2, schedule_id: 'sched', effective_at: new Date(200000) } } };
+	const subscription = { id: 'sub', customer: 'cus', status: 'active', schedule: { id: 'sched' }, metadata: Billing.metadata(account, 'pro'), items: { data: [{ price: { id: 'new' }, quantity: 2 }] } };
+	const schedule = { id: 'sched', customer: { id: 'cus' }, subscription: { id: 'sub' }, status: 'active', end_behavior: 'release', current_phase: { start_date: 200 }, phases: [{ start_date: 100 }, { start_date: 200, metadata: { ...subscription.metadata }, items: [{ price: { id: 'new' }, quantity: 2 }] }] };
+	if (edit === 'future phase') schedule.phases.push({ start_date: 300, items: [{ price: 'another', quantity: 3 }] });
+	if (edit === 'not current') schedule.current_phase.start_date = 100;
+	if (edit === 'cancellation') schedule.end_behavior = 'cancel';
+	if (edit === 'different account') schedule.phases[1].metadata.account_id = 'another';
+	if (edit === 'other subscription') schedule.subscription = 'another';
+	if (edit === 'inactive') schedule.status = 'released';
+	if (edit === 'other quantity') schedule.phases[1].items[0].quantity++;
+	if (edit === 'other price') schedule.phases[1].items[0].price.id = 'another';
+	t.mock.method(Billing, 'planFromSubscription', () => 'pro');
+	t.mock.method(Billing, 'enabled', () => false);
+	const writes = t.mock.method(Account, 'updateOne', async () => ({ matchedCount: 1 }));
+	const stripe = { subscriptionSchedules: { retrieve: t.mock.fn(async () => schedule), release: t.mock.fn() } };
+	await Billing.applySubscription(account, subscription, { stripe });
+	assert.deepEqual(stripe.subscriptionSchedules.retrieve.mock.calls[0].arguments, ['sched']);
+	assert.equal(stripe.subscriptionSchedules.release.mock.callCount(), edit === 'unchanged' ? 1 : 0);
+	assert.equal(account.billing.seat_quantity, 2);
+	assert.deepEqual(writes.mock.calls.at(-1).arguments, [{ _id: 'account', 'billing.scheduled_change.schedule_id': 'sched' }, { $set: { 'billing.scheduled_change': null } }]);
 });
