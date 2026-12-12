@@ -101,6 +101,7 @@ pub struct App {
     selected_ids: std::collections::BTreeSet<String>,
     selection_anchor: Option<String>,
     move_destination: Option<String>,
+    move_audience: Option<String>,
     move_choices: Vec<serde_json::Value>,
     move_state: ListState,
     move_from: Screen,
@@ -138,7 +139,7 @@ impl App {
         let drafts = Draft::available(&store.directory, db.drafts(&identity)?)?;
         let sync_details = SyncDetails::load(&db)?;
         let draft_gate = !drafts.is_empty();
-        Ok(Self { workflow: draft_gate.then(||Workflow::drafts(drafts)), draft_record: None, sync_details, draft_lock: None, identity, draft_gate, operation: None, indent: "\t".into(), ai_dialog:None, writing:None, writing_undo:Vec::new(), writing_buttons:Vec::new(), editor_buttons:Vec::new(), model_button:Rect::default(), selection_buttons:Vec::new(), move_buttons:Vec::new(), search_query:String::new(), search_scope:None,  search_hits:Vec::new(), search_selection:None,  search_done:true, store, settings, screen: Screen::Files, files, file_state, global_search: TextArea::default(), global_search_focused: false, global_hits: Vec::new(), global_state: ListState::default(), global_edit: false, snippets_state: ListState::default(), file: None, search: TextArea::default(), search_focused: false, trigger: TextArea::default(), title: TextArea::default(), language: "plain_text".into(), code: false, template:false, rich:false, rich_preview:false,rich_image:None,image_source:TextArea::default(),image_alt:TextArea::default(),image_title:TextArea::default(),image_width:Self::text("640"),image_focus:0, variables:Default::default(), template_dialog:None, fill_base:None, copy_identity:None, rich_fill:None, preview_x: 0, expansion: TextArea::default(), name: TextArea::default(), url: TextArea::default(), editor_focus: 0, editing: None, original_entry: None, original_url: String::new(), prefix: TextArea::default(), original_prefix: String::new(), pending: None, pending_delete: None, selected_ids: std::collections::BTreeSet::new(), selection_anchor: None, move_destination: None, move_choices: Vec::new(), move_state: ListState::default(), move_from: Screen::Browse, move_items: Vec::new(), pending_batch: None,pending_merge:None, bulk_buttons: Vec::new(), pending_trash: None, recovery_text: TextArea::default(), trash_rows: Vec::new(), trash_state: ListState::default(), trash_buttons: Vec::new(), confirm_from: Screen::Files, status: "Choose a file, or create a new one".into(), error: false, quit: false, toolbar: Vec::new(), list_area: Rect::default(), field_areas: Vec::new(), save_area: Rect::default(), cancel_area: Rect::default(), confirm_buttons: Vec::new(),merge_button:Rect::default() })
+        Ok(Self { workflow: draft_gate.then(||Workflow::drafts(drafts)), draft_record: None, sync_details, draft_lock: None, identity, draft_gate, operation: None, indent: "\t".into(), ai_dialog:None, writing:None, writing_undo:Vec::new(), writing_buttons:Vec::new(), editor_buttons:Vec::new(), model_button:Rect::default(), selection_buttons:Vec::new(), move_buttons:Vec::new(), search_query:String::new(), search_scope:None,  search_hits:Vec::new(), search_selection:None,  search_done:true, store, settings, screen: Screen::Files, files, file_state, global_search: TextArea::default(), global_search_focused: false, global_hits: Vec::new(), global_state: ListState::default(), global_edit: false, snippets_state: ListState::default(), file: None, search: TextArea::default(), search_focused: false, trigger: TextArea::default(), title: TextArea::default(), language: "plain_text".into(), code: false, template:false, rich:false, rich_preview:false,rich_image:None,image_source:TextArea::default(),image_alt:TextArea::default(),image_title:TextArea::default(),image_width:Self::text("640"),image_focus:0, variables:Default::default(), template_dialog:None, fill_base:None, copy_identity:None, rich_fill:None, preview_x: 0, expansion: TextArea::default(), name: TextArea::default(), url: TextArea::default(), editor_focus: 0, editing: None, original_entry: None, original_url: String::new(), prefix: TextArea::default(), original_prefix: String::new(), pending: None, pending_delete: None, selected_ids: std::collections::BTreeSet::new(), selection_anchor: None, move_destination: None, move_audience: None, move_choices: Vec::new(), move_state: ListState::default(), move_from: Screen::Browse, move_items: Vec::new(), pending_batch: None,pending_merge:None, bulk_buttons: Vec::new(), pending_trash: None, recovery_text: TextArea::default(), trash_rows: Vec::new(), trash_state: ListState::default(), trash_buttons: Vec::new(), confirm_from: Screen::Files, status: "Choose a file, or create a new one".into(), error: false, quit: false, toolbar: Vec::new(), list_area: Rect::default(), field_areas: Vec::new(), save_area: Rect::default(), cancel_area: Rect::default(), confirm_buttons: Vec::new(),merge_button:Rect::default() })
     }
     fn cancel_writing(&mut self) {
         if let Some((id,_,_,_))=self.writing.take(){let root=self.settings.config_dir().to_path_buf();std::thread::spawn(move||{let _=typerelay_client::native_ai::NativeAi::request(&root,serde_json::json!({"op":"cancel","id":id}));});self.message("Refinement cancelled",false);}
@@ -261,8 +262,8 @@ impl App {
     fn open_selected_file(&mut self) -> Result<()> {
         let index = self.file_state.selected().unwrap_or(0);
         if index == 0 { self.name = TextArea::default(); self.screen = Screen::NewFile; return Ok(()); }
-        let name = &self.files.get(index - 1).context("Select a file")?.name;
-        let next = self.store.open(name)?;
+        let id = &self.files.get(index - 1).context("Select a file")?.id;
+        let next = Database::open(&self.store.directory)?.editor_id(id)?;
         if self.file.as_ref().is_none_or(|file| file.id != next.id) { self.selected_ids.clear(); self.selection_anchor = None; }
         self.file = Some(next);
         self.search = TextArea::default();
@@ -275,9 +276,7 @@ impl App {
     }
     fn open_global_hit(&mut self) -> Result<()> {
         let hit = self.selected_global().cloned().context("Select a snippet")?;
-        let name = self.files.get(hit.file_index).context("Library is no longer available")?.name.clone();
-        let current = self.store.open(&name)?;
-        anyhow::ensure!(current.id == hit.library_id, "Library changed; search again");
+        let current = Database::open(&self.store.directory)?.editor_id(&hit.library_id).context("Library changed; search again")?;
         let index = current.ids.iter().position(|id| id == &hit.snippet_id).context("Snippet moved or was removed; search again")?;
         let previous_file = self.file.replace(current);
         let previous_search = std::mem::take(&mut self.search);
@@ -292,6 +291,7 @@ impl App {
         self.ensure_idle()?;
         self.settings.reload()?;
         self.move_destination = None;
+        self.move_audience = None;
         let file = self.file.as_ref().context("Choose a file first")?;
         typerelay_client::sync::Sync::editable(self.settings.config_dir(), &self.store.directory, &file.name)?;
         self.editing = if new { None } else { Some(self.selected().context("Select a snippet")?) };
@@ -393,13 +393,14 @@ impl App {
         self.screen = Screen::Move;
         Ok(())
     }
-	fn request_merge(&mut self)->Result<()>{anyhow::ensure!(self.screen==Screen::Files,"Open the library picker first");anyhow::ensure!(!self.global_active(),"Clear search before merging a library");let index=self.file_state.selected().unwrap_or(0);anyhow::ensure!(index>0,"Choose a library to merge");let name=&self.files.get(index-1).context("Choose a source library")?.name;let db=typerelay_client::database::Database::open(&self.store.directory)?;let transaction=db.connection.unchecked_transaction()?;let source=db.editor(name)?;let source_version=db.merge_version(&source.id)?;let mut choices=db.merge_destinations(&source.id)?;for library in &mut choices{let id=library["_id"].as_str().context("Missing destination ID")?.to_owned();library["merge_version"]=serde_json::json!(db.merge_version(&id)?);library["merge_sync"]=serde_json::json!(if db.synced(&id)?{"Synced"}else{"Local only"});library["merge_count"]=serde_json::json!(db.records(&id)?.iter().filter(|record|record["state"]=="active").count());}transaction.commit()?;anyhow::ensure!(!choices.is_empty(),"No eligible destination. Upload a local destination before merging a synced library into it.");self.move_choices=choices;self.move_items=vec![serde_json::json!({"source":source.id,"version":source_version,"name":source.name,"count":source.entries.len()})];self.move_state.select(Some(0));self.move_from=Screen::Files;self.screen=Screen::Move;Ok(())}
+	fn request_merge(&mut self)->Result<()>{anyhow::ensure!(self.screen==Screen::Files,"Open the library picker first");anyhow::ensure!(!self.global_active(),"Clear search before merging a library");let index=self.file_state.selected().unwrap_or(0);anyhow::ensure!(index>0,"Choose a library to merge");let id=&self.files.get(index-1).context("Choose a source library")?.id;let db=typerelay_client::database::Database::open(&self.store.directory)?;let transaction=db.connection.unchecked_transaction()?;let source=db.editor_id(id)?;let source_version=db.merge_version(&source.id)?;let mut choices=db.merge_destinations(&source.id)?;for library in &mut choices{let id=library["_id"].as_str().context("Missing destination ID")?.to_owned();library["merge_version"]=serde_json::json!(db.merge_version(&id)?);library["merge_sync"]=serde_json::json!(if db.synced(&id)?{"Synced"}else{"Local only"});library["merge_count"]=serde_json::json!(db.records(&id)?.iter().filter(|record|record["state"]=="active").count());}transaction.commit()?;anyhow::ensure!(!choices.is_empty(),"No eligible destination. Upload a local destination before merging a synced library into it.");self.move_choices=choices;self.move_items=vec![serde_json::json!({"source":source.id,"version":source_version,"name":source.name,"count":source.entries.len()})];self.move_state.select(Some(0));self.move_from=Screen::Files;self.screen=Screen::Move;Ok(())}
     fn choose_move(&mut self) -> Result<()> {
         let choice = self.move_choices.get(self.move_state.selected().unwrap_or(0)).context("Choose a destination")?;
         let destination = choice["_id"].as_str().context("Missing destination")?.to_owned();
 		let source=if self.move_from==Screen::Files{self.move_items.first().and_then(|item|item["source"].as_str()).context("Missing merge source")?.to_owned()}else{self.file.as_ref().context("Choose a source")?.id.clone()};
         if self.move_from == Screen::Edit {
-            self.move_destination = if destination == source { None } else { Some(destination) };
+            self.move_destination = (destination != source).then_some(destination);
+            self.move_audience = self.move_destination.as_ref().map(|_| Database::audience(choice).to_owned());
             self.screen = Screen::Edit;
 		}else if self.move_from==Screen::Files{let count=self.move_items.first().and_then(|item|item["count"].as_u64()).unwrap_or(0)as usize;self.pending_merge=Some((source,destination,count,self.move_items[0]["version"].as_str().context("Missing source version")?.to_owned(),choice["merge_version"].as_str().context("Missing destination version")?.to_owned()));self.confirm_from=Screen::Move;self.screen=Screen::Confirm;
 		}else {
@@ -427,9 +428,10 @@ impl App {
 		if let Some((source,destination,_,source_version,destination_version))=self.pending_merge.clone(){if choice==0{let queued=typerelay_client::database::Database::open(&self.store.directory)?.merge_reviewed(&source,&destination,&source_version,&destination_version)?;if queued{let _=typerelay_client::sync::Sync::trigger(self.settings.config_dir());}self.reload_files(false)?;self.file_state.select(Some(0));self.screen=Screen::Files;self.message(if queued{"Merge queued"}else{"Libraries merged"},false);}else{self.screen=Screen::Files;}self.pending_merge=None;return Ok(());}
         if let Some((source, destination, items)) = self.pending_batch.clone() {
             if choice == 0 {
-                typerelay_client::database::Database::open(&self.store.directory)?.batch(&source, destination.as_deref(), &items)?;
-                let name = self.file.as_ref().unwrap().name.clone();
-                self.file = Some(self.store.open(&name)?);
+                let db = Database::open(&self.store.directory)?;
+                let reviewed = destination.as_ref().map(|id| self.move_choices.iter().find(|row| row["_id"] == *id).context("Choose a destination again")).transpose()?;
+                db.batch_reviewed(&source, reviewed, &items)?;
+                self.file = Some(db.editor_id(&source)?);
                 self.selected_ids.clear(); self.selection_anchor = None; self.snippets_state.select(Some(0));
                 self.screen = Screen::Browse;self.rebuild_global_hits();
                 self.message(if destination.is_some() { "Selected snippets moved" } else { "Selected snippets moved to Trash" }, false);
@@ -489,15 +491,15 @@ impl App {
         self.copy_identity=match self.screen { Screen::Edit=>self.file.as_ref().and_then(|file|self.editing.and_then(|index|file.ids.get(index)).map(|id|(file.id.clone(),id.clone()))), Screen::Browse=>self.file.as_ref().and_then(|file|self.selected().and_then(|index|file.ids.get(index)).map(|id|(file.id.clone(),id.clone()))), Screen::Files=>self.selected_global().map(|hit|(hit.library_id.clone(),hit.snippet_id.clone())), _=>None };
 
         let (entry, base) = match self.screen {
-            Screen::Edit => (self.draft(), self.file.as_ref().map(|file| (file.name.clone(), file.revision))),
+            Screen::Edit => (self.draft(), self.file.as_ref().map(|file| (file.id.clone(), file.revision))),
             Screen::Browse => {
                 let file = self.file.as_ref().context("Choose a library")?;
-                (file.entries[self.selected().context("Select a snippet")?].clone(), Some((file.name.clone(), file.revision)))
+                (file.entries[self.selected().context("Select a snippet")?].clone(), Some((file.id.clone(), file.revision)))
             }
             Screen::Files => {
                 let hit = self.selected_global().context("Select a snippet")?;
                 let file = &self.files[hit.file_index];
-                (file.entries[hit.entry_index].clone(), Some((file.name.clone(), file.revision)))
+                (file.entries[hit.entry_index].clone(), Some((file.id.clone(), file.revision)))
             }
             _ => return Ok(()),
         };
@@ -600,7 +602,7 @@ impl App {
                     }
                 },
 				crate::template_dialog::Outcome::Copy{rendered,values}=>{
-					if let Some((name,revision))=&self.fill_base{let current=self.store.open(name)?;anyhow::ensure!(current.revision==*revision,"Library changed; reopen the template before copying");}
+					if let Some((id,revision))=&self.fill_base{let current=Database::open(&self.store.directory)?.editor_id(id)?;anyhow::ensure!(current.revision==*revision,"Library changed; reopen the template before copying");}
 					if let Some(content)=&self.rich_fill{let(result,payload)=typerelay_client::panel::Panel::rich_payload(&self.store.directory,content,values,false)?;typerelay_client::clipboard::PasteJob::copy_payload(payload)?;self.record_copy(result.characters);self.message(Self::copy_status(true,false,result.enter_actions,result.tab_actions),false);}else{let characters=rendered.text.chars().count();typerelay_client::clipboard::PasteJob::copy_text(rendered.text)?;self.record_copy(characters);self.message(Self::copy_status(false,rendered.cursor.is_some(),rendered.enter_actions,rendered.tab_actions),false);}
 				}
 			} self.template_dialog=None; self.fill_base=None;self.rich_fill=None; } return Ok(());
@@ -839,7 +841,7 @@ impl App {
         else if self.screen == Screen::Files { let _ = self.reload_files(true); }
         else if self.screen == Screen::Browse && let Some(file) = &self.file {
             let selected = self.selected().and_then(|index| file.ids.get(index)).cloned();
-            match self.store.open(&file.name) {
+            match Database::open(&self.store.directory).and_then(|db| db.editor_id(&file.id)) {
                 Ok(current) => {
                     if typerelay_client::database::Database::open(&self.store.directory).and_then(|db|db.editable(&current.id)).is_err() { self.selected_ids.clear(); self.selection_anchor = None; }
                     self.search_selection = selected.map(|id| (current.id.clone(), id));
@@ -855,7 +857,7 @@ impl App {
     fn sync_status(&self, brief: bool) -> String {
         let worker = std::fs::read_to_string(self.settings.config_dir().join("sync/status")).ok();
         let failure = self.sync_details.failure.as_deref().unwrap_or_default();
-        let draft = if self.draft_record.as_ref().is_some_and(|draft|draft.entry==self.draft()&&draft.destination==self.move_destination) { "Draft stored locally · " } else if self.draft_record.is_some() { "Latest changes NOT stored · " } else { "" };
+        let draft = if self.draft_record.as_ref().is_some_and(|draft|draft.entry==self.draft()&&draft.destination==self.move_destination&&draft.destination_audience==self.move_audience) { "Draft stored locally · " } else if self.draft_record.is_some() { "Latest changes NOT stored · " } else { "" };
         if let Some(reason) = &self.sync_details.recovery {
             let editing = self.effective_screen() == Screen::Edit;
             let duplicate_failure = self.sync_details.recovery_reports_failure && failure == reason;
@@ -951,7 +953,7 @@ impl App {
             }
             Screen::Move => {
                 let move_parts=Layout::vertical([Constraint::Min(3),Constraint::Length(3)]).split(body);self.list_area=move_parts[0];self.move_buttons=Self::button_layout(move_parts[1],&["Choose (enter)","Cancel (esc)"]);Self::button(frame,self.move_buttons[0],"Choose (enter)",!self.move_choices.is_empty());Self::button(frame,self.move_buttons[1],"Cancel (esc)",true);
-				let items=self.move_choices.iter().map(|library|ListItem::new(if self.move_from==Screen::Files{format!("{} · {} snippets · {}",library["merge_sync"].as_str().unwrap_or("Local only"),library["merge_count"].as_u64().unwrap_or(0),library["name"].as_str().unwrap_or("Library"))}else{format!("{} · {}",if library["shared"]==true{"Shared"}else{"Personal"},library["name"].as_str().unwrap_or("Library"))})).collect::<Vec<_>>();let title=if self.move_from==Screen::Files{"Merge destination"}else{"Destination"};frame.render_stateful_widget(List::new(items).block(Self::border(title,true)).highlight_style(Style::default().bg(Color::DarkGray)).highlight_symbol("› "),move_parts[0],&mut self.move_state);
+				let items=self.move_choices.iter().map(|library|ListItem::new(if self.move_from==Screen::Files{format!("{} · {} · {} snippets · {}",if library["shared"]==true{"Shared"}else{"Personal"},library["merge_sync"].as_str().unwrap_or("Local only"),library["merge_count"].as_u64().unwrap_or(0),library["name"].as_str().unwrap_or("Library"))}else{format!("{} · {}",if library["shared"]==true{"Shared"}else{"Personal"},library["name"].as_str().unwrap_or("Library"))})).collect::<Vec<_>>();let title=if self.move_from==Screen::Files{"Merge destination"}else{"Destination"};frame.render_stateful_widget(List::new(items).block(Self::border(title,true)).highlight_style(Style::default().bg(Color::DarkGray)).highlight_symbol("› "),move_parts[0],&mut self.move_state);
             }
             Screen::Browse => {
                 let parts=Layout::vertical([Constraint::Length(3),Constraint::Length(browse_height),Constraint::Min(3)]).split(body);let actions=Self::button_layout(parts[1],&browse_labels);self.selection_buttons=actions[..4].to_vec();self.bulk_buttons=actions[4..].to_vec();for(index,label)in browse_labels.iter().enumerate(){Self::button(frame,actions[index],label,index==2||self.selected().is_some());}
@@ -981,7 +983,11 @@ impl App {
 				frame.render_widget(&self.trigger, trigger_row[2]);if self.rich&&self.rich_preview{if let Some(image)=&self.rich_image{let preview=Layout::horizontal([Constraint::Percentage(65),Constraint::Percentage(35)]).split(parts[2]);frame.render_widget(Paragraph::new(tui_markdown::from_str(&Self::value(&self.expansion))).wrap(Wrap{trim:false}).block(Self::border("Rich preview",false)),preview[0]);frame.render_widget(ratatui_image::Image::new(image),preview[1]);}else{frame.render_widget(Paragraph::new(tui_markdown::from_str(&Self::value(&self.expansion))).wrap(Wrap{trim:false}).block(Self::border("Rich preview",false)),parts[2]);}}else{frame.render_widget(&self.expansion, parts[2]);}
                 self.field_areas.extend([trigger_row[2], parts[2], title_area]);
                 frame.render_widget(Paragraph::new(self.status.as_str()).wrap(Wrap{trim:false}).style(Style::default().fg(if self.error{Color::Red}else{Color::Gray})),parts[3]);
-                let destination = self.move_destination.as_ref().and_then(|id| self.move_choices.iter().find(|library|library["_id"] == *id)).and_then(|library|library["name"].as_str()).unwrap_or("Current library");
+                let destination = self.move_destination.as_ref().map(|id| {
+                    let name = self.move_choices.iter().find(|library|library["_id"] == *id).and_then(|library|library["name"].as_str()).unwrap_or(id);
+                    let sharing = if self.move_audience.as_deref().unwrap_or("personal") == "personal" { "Personal" } else { "Shared" };
+                    format!("{sharing} · {name}")
+                }).unwrap_or_else(|| "Current library".into());
                 frame.render_widget(Paragraph::new(format!("Library: {destination}")),parts[4]);
                 self.editor_buttons=Self::button_layout(parts[5],&editor_labels);for(index,label)in editor_labels.iter().enumerate(){Self::button(frame,self.editor_buttons[index],label,match index{2=>!self.code,3|4=>self.rich,_=>true});if self.editor_focus==index+5{frame.render_widget(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan)),self.editor_buttons[index]);}}
                 self.form_buttons(frame,parts[6]);
@@ -1464,6 +1470,27 @@ mod tests {
     }
 
     #[test]
+    fn fill_and_refresh_stay_with_original_library_after_name_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = Fixture::app(temp.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.create("Templates").unwrap();
+        let file = db.edit(&file, None, Some(Match { replace: "Hello {{name}}".into(), kind: "template".into(), ..Match::default() })).unwrap();
+        app.file = Some(file.clone());
+        app.screen = Screen::Browse;
+        app.snippets_state.select(Some(0));
+        app.copy_current().unwrap();
+        app.handle(Event::Paste("Alice".into()));
+        db.connection.execute("UPDATE libraries SET name='Renamed',version=version+1 WHERE id=?1", [&file.id]).unwrap();
+        let replacement = db.create("Templates").unwrap();
+        let replacement = db.edit(&replacement, None, Some(Match { replace: "Unrelated".into(), ..Match::default() })).unwrap();
+        assert_eq!(replacement.revision, file.revision);
+        app.refresh();
+        assert_eq!(app.file.as_ref().unwrap().id, file.id);
+        let result = app.handle_inner(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(result.unwrap_err().to_string().contains("Library changed"));
+    }
+    #[test]
     fn global_search_f10_opens_the_existing_fill_dialog() {
         let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
         let file = app.store.create("Templates").unwrap();
@@ -1473,7 +1500,7 @@ mod tests {
         app.handle(Event::Paste("welcome".into()));
         Fixture::key(&mut app, KeyCode::F(10), KeyModifiers::NONE);
         assert!(app.template_dialog.is_some());
-        assert_eq!(app.fill_base.as_ref().unwrap().0, "Templates");
+        assert_eq!(app.fill_base.as_ref().unwrap().0, file.id);
         assert_eq!(app.screen, Screen::Files);
     }
     #[test]
@@ -1491,7 +1518,7 @@ mod tests {
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::SUPER, KeyModifiers::META] {
             Fixture::key(&mut app, KeyCode::Char('c'), modifiers);
             assert!(app.template_dialog.is_some());
-            assert_eq!(app.fill_base.as_ref().unwrap().0, "Beta");
+            assert_eq!(app.fill_base.as_ref().unwrap().0, beta.id);
             assert_eq!(app.screen, Screen::Files);
             assert_eq!(app.global_state.selected(), Some(1));
             assert_eq!(App::value(&app.global_search), "shared");
@@ -1504,7 +1531,7 @@ mod tests {
         assert!(screen.contains("Copy (ctrl+c)"));
         let button = app.toolbar[6];
         app.handle(Event::Mouse(ratatui::crossterm::event::MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: button.x + 1, row: button.y + 1, modifiers: KeyModifiers::NONE }));
-        assert_eq!(app.fill_base.as_ref().unwrap().0, "Beta");
+        assert_eq!(app.fill_base.as_ref().unwrap().0, beta.id);
     }
     #[test]
     fn copy_uses_highlighted_filtered_row_not_checked_rows() {

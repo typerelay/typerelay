@@ -217,7 +217,7 @@ impl Sync {
         self.credentials()?;
         Database::open(&self.directory)?.enroll_id(id)
     }
-	pub fn resolve_conflict_as(&self, expected: Option<&Value>, id: &str, library: &str, revision: i64, choice: &str, value: Option<Value>) -> Result<()> {
+	pub fn resolve_conflict_as(&self, expected: Option<&Value>, id: &str, library: &str, revision: i64, choice: &str, value: Option<Value>) -> Result<Option<String>> {
         ensure!(["local","server","merged"].contains(&choice), "Choose a conflict resolution");
         let _lock = self.lock()?;
         if let Some(expected) = expected { ensure!(crate::drafts::Draft::identity(&self.root)? == *expected, "Connection changed; nothing was sent"); }
@@ -231,11 +231,18 @@ impl Sync {
         }
         let body = json!({"operation_id":Uuid::new_v4().to_string(),"base_library":library,"base_revision":revision,"choice":choice,"value":value});
         let result = self.request(&mut credentials,reqwest::Method::POST,&format!("conflicts/{id}"),Some(&body))?;
-        db.apply(&result,None)?;
-        let fresh = self.request(&mut credentials,reqwest::Method::GET,"sync?cursor=0",None)?;
-        self.download_assets(&credentials,&db,&fresh)?;
-        db.apply_pull(&fresh, &db.meta("statistics_identity")?.unwrap_or(Value::Null))?;
-        Ok(())
+        // The write has committed. Never ask the user to resubmit it if refreshing fails.
+        let refresh = (|| -> Result<()> {
+            db.apply(&result, None)?;
+            let fresh = self.request(&mut credentials, reqwest::Method::GET, "sync?cursor=0", None)?;
+            self.download_assets(&credentials, &db, &fresh)?;
+            db.apply_pull(&fresh, &db.meta("statistics_identity")?.unwrap_or(Value::Null))
+        })();
+        Ok(refresh.err().map(|error| {
+            let _ = db.set_meta("cursor", &json!(0));
+            let _ = Self::trigger(&self.root);
+            format!("Conflict resolved. Sync again to refresh local data. {error}")
+        }))
     }
     fn legacy(&self, credentials: &mut Credentials, db: &Database) -> Result<()> {
         let Some(pending) = db.meta("legacy_pending")?.filter(|value| !value.is_null()) else { return Ok(()); };
@@ -265,11 +272,21 @@ impl Sync {
         let _lock = self.lock()?;
         self.cycle_inner(credentials)
     }
+    fn send_reviewed(&self, credentials: &mut Credentials, path: &str, body: &Value) -> Result<Value> {
+        if body.get("destination_audience").is_some() { return self.request(credentials, reqwest::Method::POST, path, Some(body)); }
+        // An older client might have lost the response. Never change the payload of a completed operation.
+        let id = body["operation_id"].as_str().context("Missing operation ID")?;
+        let receipt = self.request(credentials, reqwest::Method::GET, &format!("operations/{id}"), None)?;
+        if receipt["found"] == true { return Ok(receipt); }
+        let mut guarded = body.clone();
+        guarded["destination_audience"] = json!("personal");
+        self.request(credentials, reqwest::Method::POST, path, Some(&guarded))
+    }
     fn cycle_inner(&self, credentials: &mut Credentials) -> Result<()> {
         let db = Database::open(&self.directory)?;
         db.cleanup()?;
         self.legacy(credentials, &db)?;
-        let cursor = if !db.has_pending()? && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
+        let cursor = if !db.has_pending()? && db.meta("sync_protocol")? == Some(json!(6)) && db.meta("audience_sync")? == Some(json!(true)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
         let response = self.request(credentials, reqwest::Method::GET, &format!("sync?cursor={cursor}"), None)?;
         ensure!(response["protocol"] == 6, "Server upgrade required: sync protocol 6");
         let usage_identity = response.get("statistics_identity").filter(|value| value["user"].is_string() && value["account"].is_string()).map(|value| json!({"server":credentials.server,"account":value["account"],"user":value["user"]}));
@@ -294,6 +311,7 @@ impl Sync {
             db.apply_pull(&response, actor)?;
         }
         db.set_meta("sync_protocol", &json!(6))?;
+        db.set_meta("audience_sync", &json!(true))?;
         // Operations queued during network I/O may reference assets that have not been staged.
         let last_seq = db.latest_pending_seq()?;
         while let Some((seq, mut operation)) = db.next_pending()? && seq <= last_seq {
@@ -302,7 +320,7 @@ impl Sync {
                 self.upload_assets(credentials, &db, seq)?;
                 if operation["kind"] == "merge_synced" {
                     if operation.get("trash_body").is_none() {
-                        let moved = self.request(credentials, reqwest::Method::POST, "snippets/batch", Some(&operation["move_body"]))?;
+                        let moved = self.send_reviewed(credentials, "snippets/batch", &operation["move_body"])?;
                         let source = operation["source"].as_str().context("Missing merge source")?;
                         let library = moved["libraries"].as_array().and_then(|rows| rows.iter().find(|library| library["_id"] == source)).context("Merge response omitted source library")?;
                         let remaining = library["records"].as_array().context("Merge response omitted source records")?;
@@ -325,6 +343,9 @@ impl Sync {
                     Some("resolve") => format!("conflicts/{}", operation["conflict"].as_str().context("Missing conflict")?),
                     _ => anyhow::bail!("Unknown pending operation"),
                 };
+                if matches!(operation["kind"].as_str(), Some("edit" | "merge_local")) || operation["body"]["action"] == "move" {
+                    return self.send_reviewed(credentials, &path, &operation["body"]);
+                }
                 self.request(credentials, reqwest::Method::POST, &path, Some(&operation["body"]))
             })();
             match result {
@@ -373,8 +394,10 @@ impl Sync {
         db.connection.execute("UPDATE assets SET source_urls=(SELECT json_group_array(value) FROM (
             SELECT DISTINCT source.value FROM library_asset_sources binding, json_each(binding.urls) source WHERE binding.asset=assets.id LIMIT 10
         )) WHERE source_urls<>'[]'", [])?;
-        db.connection.execute("UPDATE libraries SET synced=0", [])?;
+        for id in &libraries { db.restore_local_trash(id)?; }
+        db.connection.execute("UPDATE libraries SET synced=0,version=version+1 WHERE synced=1", [])?;
         for (seq, operation) in db.pending()? { if !matches!(operation["kind"].as_str(),Some("merge_local"|"merge_synced")){db.recover_operation(&operation,"Disconnected before the change was synced")?;}db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
+        db.cleanup_inner()?;
         let previous = db.meta("statistics_identity")?.unwrap_or(Value::Null);
         db.set_meta("statistics_identity", &Value::Null)?;
         db.set_meta("conflicts", &json!([]))?;
@@ -829,6 +852,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_move_checks_the_receipt_before_adding_a_personal_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let sync = Sync::new(root.path().into(), root.path().join("snippets")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let mut credentials = Credentials { server, user:None, account:None, device:None, access_token:"test".into(), refresh_token:String::new() };
+        let worker = std::thread::spawn(move || {
+            for (path, response) in [
+                ("GET /api/v2/operations/delivered ", json!({"found":true,"moved":["original"]})),
+                ("GET /api/v2/operations/pending ", json!({"found":false})),
+                ("POST /api/v2/snippets/batch ", json!({"moved":["pending"]})),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut headers = Vec::new();
+                let mut byte = [0];
+                while !headers.ends_with(b"\r\n\r\n") { stream.read_exact(&mut byte).unwrap(); headers.push(byte[0]); }
+                let headers = String::from_utf8(headers).unwrap();
+                assert!(headers.starts_with(path));
+                if path.starts_with("POST") {
+                    let length = headers.to_lowercase().lines().find_map(|line| line.strip_prefix("content-length: ").and_then(|n| n.parse().ok())).unwrap();
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"operation_id":"pending","destination_audience":"personal"}));
+                }
+                let body = response.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut send = |id| sync.send_reviewed(&mut credentials, "snippets/batch", &json!({"operation_id":id})).unwrap()["moved"].clone();
+        assert_eq!(send("delivered"), json!(["original"]));
+        assert_eq!(send("pending"), json!(["pending"]));
+        worker.join().unwrap();
+    }
+    #[test]
     fn stale_conflict_revision_or_library_stops_before_sending() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("snippets");
@@ -863,6 +920,30 @@ mod tests {
         assert_eq!(db.meta("cursor").unwrap(), Some(json!(1)));
     }
 
+    #[test]
+    fn disconnect_returns_pending_purges_to_trash_and_scrubs_expired_items() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let sync = Sync::new(root.path().into(), directory.clone()).unwrap();
+        let db = Database::open(&directory).unwrap();
+        let expires = (chrono::Utc::now() + chrono::Duration::days(4)).to_rfc3339();
+        let library = |id: &str| json!({"_id":id,"name":id,"revision":1,"state":"trashed","permissions":{"read":true,"edit":true,"manage":true},"expires_at":expires,"records":[]});
+        let mut active = library("active");
+        active["state"] = json!("active");
+        active["records"] = json!(["one","expired"].map(|id| json!({"id":id,"revision":1,"state":"trashed","expires_at":expires,"content":{"version":1,"type":"plain_text","text":"Private"}})));
+        db.apply(&json!({"libraries":[active,library("group")]}), None).unwrap();
+        db.empty(&db.trash().unwrap()).unwrap();
+        assert_eq!(db.pending_count().unwrap(), 3);
+        db.connection.execute("UPDATE snippets SET data=json_set(data,'$.expires_at','2020-01-01T00:00:00Z') WHERE id='expired'", []).unwrap();
+        sync.disconnect().unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.trash().unwrap().len(), 2);
+        assert_eq!(db.library("group").unwrap()["expires_at"], expires);
+        assert_eq!(db.record("active", "one").unwrap().unwrap()["expires_at"], expires);
+        let expired = db.record("active", "expired").unwrap().unwrap();
+        assert_eq!(expired["state"], "purged");
+        assert!(expired.get("content").is_none());
+    }
     #[test]
     fn disconnecting_a_second_account_preserves_the_first_accounts_offline_edits() {
         let root = tempfile::tempdir().unwrap();
@@ -980,6 +1061,7 @@ mod tests {
                     let response = if first.starts_with("POST /api/v2/snippets/batch ") {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body["operation_id"], move_id);
+                        assert_eq!(body["destination_audience"], "personal");
                         json!({"libraries":[moved_source,moved_destination],"moved":["snippet-source-000000"]})
                     } else if first.starts_with("POST /api/v2/trash/action ") {
                         let body: Value = serde_json::from_slice(&body).unwrap();
