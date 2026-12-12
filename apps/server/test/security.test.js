@@ -274,6 +274,15 @@ test('unconfirmed signups get access, confirm once through the form, and existin
 	await squatter.json('/auth/signup', 'POST', { name: 'Squatter', email: pending }); await squatter.page();
 	await squatter.json('/api/v2/security/password', 'POST', {}, 403);
 	const before = (await User.findOne({ email: pending }).lean()).auth_version || 0;
+	await User.updateOne({ email: pending }, { $set: { email_confirm_by: new Date(Date.now() - 1000) } });
+	const expired = await squatter.json('/api/v2/email-confirmation', 'POST', {}, 410);
+	assert.equal(expired.code, 'confirmation_expired');
+	assert.match(expired.error, /deadline.*magic link/);
+	assert.equal((await squatter.json('/api/v2/email-confirmation', 'GET', null)).confirmed, false);
+	const page = new JSDOM(await (await squatter.call('/')).text());
+	assert.equal(page.window.document.querySelector('#email-confirmation-resend').hidden, true);
+	assert.equal(page.window.document.querySelector('[data-confirm-expired] a').getAttribute('href'), '/login');
+	page.window.close();
 	await Auth.login(pending); const magic = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === pending && /Sign in/.test(mail.subject)));
 	const owner = await Auth.consume(magic.searchParams.get('token'));
 	const claimed = await User.findById(owner).select('+password').lean();

@@ -4,6 +4,7 @@ import pug from 'pug';
 import { Account } from '../model/index.js';
 import { AccountAccess } from '../services/account_access.js';
 import { Billing } from '../services/billing.js';
+import { StripeSchedule } from './stripe-schedule.js';
 import { StripeProvisioner } from '../scripts/provision-stripe.js';
 import { hostedServers } from '../public/server-region.js';
 
@@ -88,13 +89,13 @@ test('EU validates Free tracking, renewal reductions, and legacy USD subscriptio
 	const account = Fixture.account(t, { stripe_subscription_id: 'sub_team', status: 'active', seat_quantity: 3 });
 	account.plan = 'team';
 	const subscription = { id: 'sub_team', customer: 'cus_regional', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ price: Fixture.price('team', 'eur'), quantity: 3, current_period_start: 100, current_period_end: 200 }] } };
-	const phases = [];
 	const stripe = {
 		prices: { retrieve: async id => Fixture.price(id.replace('price_', ''), 'eur') },
 		subscriptions: { retrieve: async () => subscription, list: async () => ({ data: [] }), create: async params => { assert.deepEqual(params.items, [{ price: 'price_free', quantity: 1 }]); return { id: 'sub_free_eu' }; } },
-		subscriptionSchedules: { retrieve: async id => ({ id, customer: subscription.customer, status: 'active', phases: [{}] }), create: async () => { subscription.schedule = 'sched'; return { id: 'sched', current_phase: { start_date: 100 } }; }, update: async (_, params) => phases.push(...params.phases) },
+		subscriptionSchedules: new StripeSchedule(subscription),
 	};
 	await Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 2 }, { stripe });
+	const { phases } = await stripe.subscriptionSchedules.retrieve();
 	assert.deepEqual(phases[1].items, [{ price: 'price_pro', quantity: 2 }]);
 	account.billing.status = 'canceled';
 	assert.equal(await Billing.ensureFreeSubscription(account, {}, { stripe }), 'sub_free_eu');

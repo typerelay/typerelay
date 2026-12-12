@@ -5,7 +5,7 @@ import { AccountAccess } from './account_access.js';
 import { scopes } from '../api/catalog.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mongoose, User, Account, Member, Ticket, Device, Integration, IntegrationToken, OAuthClient, Passkey } from '../model/index.js';
-import { Support } from './support.js';
+import { Fault, Support } from './support.js';
 import { Security } from './security.js';
 import { Billing } from './billing.js';
 import { Helpmonks } from './helpmonks.js';
@@ -175,8 +175,10 @@ export class Auth {
 	static async sendConfirmation(user) {
 		const token = Support.token();
 		await mongoose.connection.transaction(async session => {
-			const current = await User.findOneAndUpdate({ _id: user._id, $or: [{ email_confirm_by: { $gt: new Date() } }, { email_confirmation_retained: true, email_confirm_by: { $ne: null } }], 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
-			Support.assert(current, 'Your email address is already confirmed', 409);
+			const current = await User.findOneAndUpdate({ _id: user._id, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
+			Support.assert(current, 'This account is no longer available', 410);
+			Support.assert(current.email_confirm_by, 'Your email address is already confirmed', 409);
+			if (!current.email_confirmation_retained && current.email_confirm_by <= new Date()) throw new Fault(410, 'The confirmation deadline has passed. Sign in with a magic link to confirm your email address.', 'confirmation_expired');
 			const recent = await Ticket.exists({ kind: 'email-confirm', 'data.user': String(current._id), _id: { $gt: mongoose.Types.ObjectId.createFromTime(Math.floor(Date.now() / 1000) - 60) } }).session(session).read('primary');
 			Support.assert(!recent, 'A confirmation email was just sent. Wait a minute before sending another.', 429);
 			await Ticket.create([{ hash: Support.hash(token), kind: 'email-confirm', email: current.email, data: { user: String(current._id) }, expires: current.email_confirmation_retained ? new Date(Date.now() + Auth.confirmWindow) : current.email_confirm_by }], { session });

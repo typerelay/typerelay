@@ -2,9 +2,19 @@ extends layout
 block content
 	#workspace(data-account=account._id data-user=ctx.user data-managani-feature="workspace" data-managani-section="workspace" data-managani-label="Workspace")
 		if profile.email_confirm_by
+			- const deadline = profile.email_confirmation_retained ? null : new Date(profile.email_confirm_by)
+			- const expired = deadline && deadline <= new Date()
 			#email-confirmation-banner.alert.alert-warning.d-flex.align-items-center.justify-content-between.gap-3.mb-5(role="alert")
-				span Check your email to confirm your email address.
-				button#email-confirmation-resend.btn.btn-sm.btn-warning(type="button") Resend
+				span(data-confirm-pending hidden=expired)
+					span Check your email to confirm your email address
+					span(data-confirm-deadline hidden=!deadline)
+						span= ' by '
+						time(datetime=deadline && deadline.toISOString())= deadline && deadline.toUTCString()
+					span .
+				span(data-confirm-expired hidden=!expired)
+					span The confirmation deadline has passed.
+					a.ms-1.alert-link(href="/login") Sign in with a magic link to confirm your email address.
+				button#email-confirmation-resend.btn.btn-sm.btn-warning(type="button" hidden=expired) Resend
 		.row#workspace-content
 			aside.col-md-4(data-managani-feature="libraries" data-managani-section="libraries" data-managani-label="Libraries")
 				.library-controls.d-flex.align-items-center.gap-3.mb-3
