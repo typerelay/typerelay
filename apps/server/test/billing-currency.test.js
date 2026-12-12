@@ -228,3 +228,36 @@ test('an incomplete or canceled checkout retains the unexpired no-card trial unt
 	assert.equal(Billing.entitlements(account).plan, 'team');
 	assert.equal(Billing.entitlements(account).trial, false);
 });
+
+test('unpaid subscriptions retain their identity and recover through the billing portal', async t => {
+	Fixture.env(t, 'us');
+	const account = Fixture.account(t, { status: 'unpaid', stripe_subscription_id: 'sub_unpaid' });
+	account.plan = 'free';
+	const usage = { libraries: 0, snippets: 0, machines: 0, people: 1, invitations: 0 };
+	const locals = Billing.locals(account, { role: 'owner' }, usage);
+	const page = pug.renderFile('views/ajax/subscription.pug', locals);
+	assert.match(page, /data-billing-portal/);
+	assert.doesNotMatch(page, /data-(checkout-plan|billing-checkout|start-trial)/);
+	assert.match(pug.renderFile('views/ajax/trial-button.pug', locals), /Review payment/);
+	await assert.rejects(Billing.checkout(account._id, null, { plan: 'team' }, { stripe: {} }), { code: 'subscription_active' });
+	await assert.rejects(Billing.startTrial(account._id), { code: 'trial_unavailable' });
+	const subscription = { id: 'sub_unpaid', customer: account.billing.stripe_customer_id, metadata: Billing.metadata(account, 'team'), status: 'active', items: { data: [{ price: Fixture.price('team', 'usd'), quantity: 1 }] } };
+	await assert.rejects(Billing.applySubscription(account, { ...subscription, id: 'sub_other' }), { code: 'billing_mismatch' });
+	assert.equal(Account.updateOne.mock.callCount(), 0);
+	await Billing.processWebhook(account, { type: 'customer.subscription.updated', data: { object: subscription } }, { subscriptions: { retrieve: async id => { assert.equal(id, 'sub_unpaid'); return subscription; } } });
+	assert.equal(account.billing.stripe_subscription_id, 'sub_unpaid');
+	assert.equal(account.plan, 'team');
+});
+
+test('a subscription becoming unpaid before checkout reservation closes the new checkout', async t => {
+	Fixture.env(t, 'us');
+	const account = Fixture.account(t);
+	const expired = [];
+	const stripe = { prices: { retrieve: async () => Fixture.price('team', 'usd') }, checkout: { sessions: {
+		create: async () => { Object.assign(account.billing, { status: 'unpaid', stripe_subscription_id: 'sub_unpaid' }); return { id: 'cs_late' }; },
+		expire: async id => expired.push(id),
+	} } };
+	await assert.rejects(Billing.checkout(account._id, null, { plan: 'team' }, { stripe }), { code: 'checkout_pending' });
+	assert.deepEqual(expired, ['cs_late']);
+	assert.equal(Account.updateOne.mock.callCount(), 0);
+});

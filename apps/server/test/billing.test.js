@@ -902,3 +902,13 @@ test('over-cap snippets can be edited and deleted, while only capped growth coun
 	assert.equal(wide.mock.callCount(), 0);
 	assert.equal(await Snippet.countDocuments({ account: account._id, state: 'active' }), 1);
 });
+
+test('an expired incomplete checkout does not block an unused trial or its next checkout', async () => {
+	const account = await Account.create({ name: 'Expired checkout', plan: 'free', billing: { status: 'incomplete_expired', stripe_subscription_id: 'sub_expired' } });
+	assert.equal(Billing.locals(account, { role: 'owner' }).trialAvailable, true);
+	await Billing.startTrial(account._id);
+	const trial = await Billing.account(account._id, null, true);
+	assert.equal(Billing.entitlements(trial).trial, true);
+	assert.equal(trial.billing.stripe_subscription_id, undefined);
+	assert.equal(Billing.hasSubscription(trial), false);
+});

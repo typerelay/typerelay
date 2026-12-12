@@ -326,6 +326,11 @@ export class Billing {
 
 	static terminalSubscription(status) { return status === 'canceled' || status === 'incomplete_expired'; }
 
+	static hasSubscription(account) {
+		const billing = account?.billing;
+		return Boolean(billing?.stripe_subscription_id && !Billing.terminalSubscription(billing.status));
+	}
+
 	static async closedCheckout(checkout, stripe) {
 		if (checkout.status === 'expired') return true;
 		if (checkout.status !== 'complete' || !checkout.subscription) return false;
@@ -351,7 +356,7 @@ export class Billing {
 		const seats = Billing.checkoutSeats(plan, input.seats);
 		const account = await Billing.account(accountId, null, true);
 		if (account) await AccountAccess.acquire(account._id);
-		if (account.billing?.stripe_subscription_id && ['active', 'past_due', 'trialing'].includes(account.billing.status) && account.billing.trial_source !== 'no_card') throw Billing.error(409, 'Use subscription management to change an active plan', 'subscription_active');
+		if (Billing.hasSubscription(account)) throw Billing.error(409, 'Use subscription management to change an active plan', 'subscription_active');
 		await Billing.validateChangeUsage(account, plan, seats);
 		const stripe = options.stripe || Billing.stripe();
 		if (account.billing?.checkout?.session_id) {
@@ -384,7 +389,7 @@ export class Billing {
 		try {
 			await AccountAccess.write(account._id, async session => {
 				const current = await Billing.account(account._id, session, true);
-				if (current.billing?.checkout?.session_id || (current.billing?.stripe_subscription_id && ['active', 'trialing', 'past_due'].includes(current.billing.status) && current.billing.trial_source !== 'no_card')) throw Billing.error(409, 'A checkout or subscription is already active', 'checkout_pending');
+				if (current.billing?.checkout?.session_id || Billing.hasSubscription(current)) throw Billing.error(409, 'A checkout or subscription is already active', 'checkout_pending');
 				await Billing.validateChangeUsage(current, plan, seats, session);
 				await Account.updateOne({ _id: account._id }, { $set: { 'billing.checkout': { session_id: checkout.id, plan, seat_quantity: seats } } }, { session });
 			});
@@ -660,14 +665,14 @@ export class Billing {
 		if (!Billing.enabled()) throw Billing.error(404, 'Billing is not available', 'not_found');
 		const account = await Billing.account(accountId, null, true);
 		if (account) await AccountAccess.acquire(account._id);
-		if (!account || Billing.entitlements(account, now).plan !== 'free' || account.billing?.trial_started_at) throw Billing.error(409, 'The Pro trial is no longer available', 'trial_unavailable');
+		if (!account || Billing.hasSubscription(account) || Billing.entitlements(account, now).plan !== 'free' || account.billing?.trial_started_at) throw Billing.error(409, 'The Pro trial is no longer available', 'trial_unavailable');
 		const ends = new Date(now.getTime() + Billing.trialDays() * 86400000);
 		return mongoose.connection.transaction(async session => {
 			if (account.billing?.helpmonks_sequence?.status == null) {
 				const owner = await Billing.owner(accountId, session);
 				if (owner?.email && !owner.email_confirm_by && !owner.deletion?.requested_at) await Helpmonks.queue(accountId, session, now);
 			}
-			const trial = await Account.findOneAndUpdate({ _id: accountId, ...AccountAccess.available, plan: { $in: ['free', null] }, 'billing.trial_started_at': null, $or: [{ 'billing.status': { $in: ['incomplete', 'trial_expired', 'canceled'] } }, { 'billing.status': { $exists: false } }] }, { $set: { plan: 'free', 'billing.status': 'trialing', 'billing.trial_source': 'no_card', 'billing.trial_started_at': now, 'billing.trial_ends_at': ends, 'billing.status_changed_at': now }, $inc: { 'billing.revision': 1 } }, { session, returnDocument: 'after' }).lean();
+			const trial = await Account.findOneAndUpdate({ _id: accountId, ...AccountAccess.available, plan: { $in: ['free', null] }, 'billing.trial_started_at': null, $or: [{ 'billing.status': { $in: ['canceled', 'incomplete_expired'] } }, { 'billing.status': { $in: [null, 'incomplete', 'trial_expired'] }, 'billing.stripe_subscription_id': null }] }, { $unset: { 'billing.stripe_subscription_id': '' }, $set: { plan: 'free', 'billing.status': 'trialing', 'billing.trial_source': 'no_card', 'billing.trial_started_at': now, 'billing.trial_ends_at': ends, 'billing.status_changed_at': now }, $inc: { 'billing.revision': 1 } }, { session, returnDocument: 'after' }).lean();
 			if (!trial) throw Billing.error(409, 'The Pro trial is no longer available', 'trial_unavailable');
 			return trial;
 		});
@@ -722,7 +727,7 @@ export class Billing {
 			await Billing.releaseSubscriptionCheckout(account, subscription, options);
 			return account;
 		}
-		if (account.billing?.stripe_subscription_id && account.billing.stripe_subscription_id !== subscription.id && ['active', 'past_due', 'trialing'].includes(account.billing.status) && account.billing.trial_source !== 'no_card') throw Billing.error(409, 'Another paid subscription is active', 'billing_mismatch');
+		if (Billing.hasSubscription(account) && account.billing.stripe_subscription_id !== subscription.id) throw Billing.error(409, 'Another paid subscription is active', 'billing_mismatch');
 		Billing.checkoutSeats(plan, item.quantity ?? 1);
 		const now = new Date();
 		const status = subscription.status;
@@ -818,10 +823,11 @@ export class Billing {
 	static locals(account, ctx, usage = null, now = new Date()) {
 		const entitlements = Billing.entitlements(account, now);
 		const status = account?.billing?.status || 'incomplete';
+		const needsPayment = status === 'unpaid' || (status === 'incomplete' && Boolean(account?.billing?.price_id || account?.billing?.stripe_subscription_id));
 		const currency = Billing.currency();
 		const format = new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 0 });
 		const prices = Object.fromEntries(Object.entries(Billing.plans).map(([key, plan]) => [key, format.format(plan.price)]));
-		return { account, ctx, usage, entitlements, currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan: entitlements.plan, billingStatus: status, isTrialing: entitlements.trial, trialText: entitlements.trial ? Billing.trialText(account, now) : '', trialStartedAt: entitlements.trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: entitlements.trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), trialAvailable: Billing.enabled() && entitlements.plan === 'free' && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), whiteLabelEnabled: WhiteLabel.enabled(), plans: Billing.plans };
+		return { account, ctx, usage, entitlements, currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan: entitlements.plan, billingStatus: status, isTrialing: entitlements.trial, trialText: entitlements.trial ? Billing.trialText(account, now) : '', trialStartedAt: entitlements.trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: entitlements.trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), needsPayment, trialAvailable: Billing.enabled() && entitlements.plan === 'free' && !needsPayment && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), whiteLabelEnabled: WhiteLabel.enabled(), plans: Billing.plans };
 	}
 
 	static async fragments(accountId, ctx) {

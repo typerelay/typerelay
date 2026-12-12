@@ -782,3 +782,53 @@ test('security changes accept older browser sessions without an authentication t
 test('security changes still require the matching browser identity', () => {
 	for (const req of [{ session: {} }, { session: { user: 'user' }, ctx: { user: 'other' } }, { session: { user: 'user' }, ctx: { user: 'user', device: 'device' } }]) assert.throws(() => Security.browserSession(req), /Sign in/);
 });
+
+test('team additions and invitations recheck permissions after the initial request context is loaded', async () => {
+	const actor = await User.create({ email: randomUUID() + '@example.test' });
+	const account = await Account.create({ name: 'Admin changes' });
+	const member = await Member.create({ account: account._id, user: actor._id, role: 'admin' });
+	const ctx = await Support.context(String(actor._id), String(account._id));
+	const email = randomUUID() + '@example.test';
+	await Member.updateOne({ _id: member._id }, { $set: { role: 'member' } });
+	await assert.rejects(Team.adminWrite(ctx, () => assert.fail('Revocation requires an active administrator')), { status: 403 });
+	await assert.rejects(Team.invite(ctx, email), { status: 403 });
+	await assert.rejects(Team.add(ctx, { email, name: 'Unexpected', send_welcome_email: false }), { status: 403 });
+	await Member.deleteOne({ _id: member._id });
+	await assert.rejects(Team.invite(ctx, email), { status: 403 });
+	await assert.rejects(Team.add(ctx, { email, name: 'Unexpected', send_welcome_email: false }), { status: 403 });
+	assert.equal(await Ticket.exists({ kind: 'invite', email }), null);
+	assert.equal(await User.exists({ email }), null);
+});
+
+test('an authenticated user without any remaining workspace can confirm an invitation exactly once', async () => {
+	const { browser, user, email } = await Fixture.account();
+	await Member.deleteMany({ user: user._id });
+	browser.account = '';
+	const target = await Account.create({ name: 'Rejoin here' });
+	const token = Support.token();
+	await Ticket.create({ hash: Support.hash(token), kind: 'invite', account: target._id, email, expires: new Date(Date.now() + 60000) });
+	const response = await browser.call('/?invite=' + token);
+	assert.equal(response.status, 200);
+	const dom = new JSDOM(await response.text());
+	const form = dom.window.document.querySelector('#team-invite-form');
+	const fields = Object.fromEntries(new dom.window.FormData(form));
+	const path = form.getAttribute('action');
+	dom.window.close();
+	assert.equal(fields.token, token);
+	assert.equal(await Member.exists({ user: user._id }), null);
+	const csrf = browser.csrf;
+	browser.csrf = '';
+	await browser.json(path, 'POST', { ...fields, _csrf: '' }, 403);
+	browser.csrf = csrf;
+	await browser.json(path, 'POST', { ...fields, token: Support.token() }, 400);
+	const result = await browser.json(path, 'POST', fields);
+	assert.equal(result.account, String(target._id));
+	assert.equal(result.redirect, '/?account=' + target._id);
+	assert.deepEqual(await browser.json(path, 'POST', fields), result);
+	await browser.json(path, 'POST', { ...fields, token: Support.token() }, 409);
+	assert.equal(await Member.countDocuments({ user: user._id, account: target._id }), 1);
+	assert.equal(await Change.countDocuments({ account: target._id, kind: 'membership' }), 1);
+	await Member.deleteMany({ user: user._id });
+	await browser.json(path, 'POST', fields, 403);
+	assert.equal(await Member.exists({ user: user._id }), null);
+});
