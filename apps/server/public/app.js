@@ -182,6 +182,13 @@ class TypeRelay {
 			if (node) this.updateAbbreviation(node, snippet);
 		}
 	}
+	keepNewerOverrides(previous, library) {
+		if (!previous?.shared || !library.shared) return;
+		// A personal edit does not advance the shared library or snippet revision.
+		const revisions = new Map(library.snippets.map(row => [row.id, row.personal?.revision || 0]));
+		const newer = previous.snippets.filter(row => row.personal?.revision > revisions.get(row.id));
+		if (newer.length) this.applyPersonal(newer.map(row => row.personal));
+	}
 	updateAbbreviation(node, snippet) {
 		const trigger = snippet.effective_trigger ?? snippet.trigger;
 		const title = snippet.title || trigger || 'Untitled snippet';
@@ -244,6 +251,7 @@ class TypeRelay {
 				before = document.querySelector('[data-snippet="' + fragment.id + '"]');
 			}
 		}
+		this.keepNewerOverrides(prior, library);
 		const node = document.querySelector('[data-id="' + library._id + '"]');
 		node?.classList.toggle('active-library', this.selected === library._id);
 		node?.setAttribute('aria-pressed', String(this.selected === library._id));
@@ -401,6 +409,7 @@ class TypeRelay {
 		this.libraries.set(id, result.library);
 		this.update('[data-id="' + id + '"]', '#libraries', result.card);
 		document.querySelector('#editor').replaceChildren(this.fragment(html));
+		this.keepNewerOverrides(current, result.library);
 		this.syncSelection();
 		this.updateScrollTop();
 		document.querySelectorAll('.library').forEach(node => {

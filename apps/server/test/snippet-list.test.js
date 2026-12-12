@@ -398,6 +398,27 @@ test('Trash uses the reviewed revision if sync updates a snippet during confirma
 	assert.equal(sent.changes[0].value, null);
 });
 
+test('delayed library rows and editor HTML cannot undo a newer personal revision', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	const snippet = { id: 'same', trigger: 'default', revision: 1, replace: 'Before', personal: { snippet: 'same', revision: 0 } };
+	library.snippets = [snippet]; library.shared = true;
+	client.selected = library._id;
+	document.querySelector('#editor').innerHTML = pug.renderFile('./views/ajax/editor.pug', { library });
+	const stale = structuredClone(library);
+	await client.apply({ personal_sequence: 5, personal_abbreviations: [{ snippet: 'same', revision: 1, trigger: 'mine', conflicts: [] }] });
+	for (const revision of [1, 2]) {
+		const next = { ...stale, revision, snippets: [{ ...stale.snippets[0], revision }] };
+		const card = pug.renderFile('./views/ajax/library.pug', { library: next });
+		const html = pug.renderFile('./views/ajax/editor.pug', { library: next });
+		client.request = async () => ({ html, card, library: structuredClone(next) });
+		await client.apply({ library: structuredClone(next), html: card, fragments: [{ id: 'same', revision, html: pug.renderFile('./views/ajax/snippet.pug', { library: next, snippet: next.snippets[0] }) }] });
+		assert.equal(document.querySelector('[data-snippet] h3').textContent, 'mine');
+		await client.open('one');
+		assert.equal(document.querySelector('[data-snippet] h3').textContent, 'mine');
+		assert.equal(client.libraries.get('one').snippets[0].personal.revision, 1);
+	}
+});
+
 test('a change in another row toggles a collision warning at the same snippet revision', async t => {
 	const { client, library, document } = await SyncFixture.create(t);
 	const snippet = { id: 'same', trigger: 'test', revision: 1, replace: 'Test' };
