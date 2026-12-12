@@ -28,6 +28,8 @@ All date/time values use one timestamp captured for the confirmed insertion. The
 
 Set a label, default answer, required/optional status and single-line/multiline mode. The fill form previews the result before insertion. Entered answers stay in memory; only template definitions and defaults synchronize.
 
+On the iOS and Android keyboards, your answers stay in place when other snippets sync. If the selected snippet or your access changes, reopen the snippet and review the new version before filling it in.
+
 Answers are literal. You can enter `{{key:enter}}` or `{{key:tab}}` as field text. There are no scripts, conditions, loops or nested evaluation.
 
 Rich text answers preserve literal character references such as `&copy;`. Answers inside inline or fenced code keep their punctuation without added backslashes.

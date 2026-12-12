@@ -173,7 +173,7 @@ class TypeRelay {
 	async bundle(file) { const response = await fetch('/api/v2/import/bundle', { method: 'POST', headers: { 'Content-Type': 'application/zip', 'X-CSRF-Token': document.querySelector('meta[name=csrf-token]').content, 'X-Account-Id': this.account || '', 'X-Operation-Id': this.formOperation }, body: file }); const result = await response.json(); if (!response.ok) throw new Error(result.error); return result; }
 	fragment(html) { const template = document.createElement('template'); template.innerHTML = html; for (const image of template.content.querySelectorAll('[data-viewer-avatar] .avatar-image')) { if (this.avatarStyle) { const url = new URL(image.src); const path = url.pathname.split('/'); path[2] = this.avatarStyle; url.pathname = path.join('/'); image.src = url.href; } } for (const time of template.content.querySelectorAll('time[data-local-time]')) time.textContent = new Date(time.dateTime).toLocaleString(); for (const time of template.content.querySelectorAll('time[data-local-date]')) time.textContent = new Date(time.dateTime).toLocaleDateString(); return template.content.firstElementChild; }
 	update(selector, container, html, before) {
-		const old = document.querySelector(selector);
+		const old = typeof selector === 'string' ? document.querySelector(selector) : selector;
 		const next = this.fragment(html);
 		const outerFocused = old === document.activeElement;
 		const action = old?.matches('[data-snippet]') && old.contains(document.activeElement) && document.activeElement.getAttributeNames().find(name => name.endsWith('-snippet'));
@@ -185,6 +185,7 @@ class TypeRelay {
 		else if (action) (next.querySelector('[' + action + ']:not(:disabled)') || next).focus({ preventScroll: true });
 		else if (focused >= 0) next.querySelectorAll('button,input,select,textarea,a')[focused]?.focus({ preventScroll: true });
 		if (window.scrollX !== scroll.x || window.scrollY !== scroll.y) window.scrollTo(scroll.x, scroll.y);
+		return next;
 	}
 	applyPersonal(overrides, sequence) {
 		if (sequence < (this.personalSequence || 0)) return;
@@ -236,8 +237,9 @@ class TypeRelay {
 			const previous = this.libraries.get(id);
 			if (previous) await this.apply({ library: { ...previous, deleted: true } });
 		}
-		if (!result.library) return;
-		const library = result.library;
+		const removed = result.access_removed;
+		const library = removed ? { _id: removed.id, revision: removed.revision, deleted: true } : result.library;
+		if (!library) return;
 		const prior = this.libraries.get(library._id);
 		// Trash and restore both bump the revision, so order every update, deletions included, by revision.
 		if (prior && prior.revision > library.revision) return;
@@ -247,6 +249,10 @@ class TypeRelay {
 		if (tombstone > library.revision || (tombstone === library.revision && (library.deleted || !accessConfirmed))) return;
 		this.libraries.set(library._id, library);
 		if (library.deleted) {
+			if (removed) {
+				(this.revoked ??= new Set()).add(library._id);
+				for (const button of document.querySelectorAll('[data-resolve][data-library="' + library._id + '"]')) button.closest('[data-conflict]')?.remove();
+			}
 			this.tombstones.set(library._id, library.revision);
 			this.ai?.removeLibrary(library._id);
 			++this.searchVersion;
@@ -267,20 +273,24 @@ class TypeRelay {
 			document.querySelector('[data-library-settings]').hidden = !library.permissions.manage;
 			document.querySelector('[data-add-snippet]').hidden = !library.permissions.edit;
 			const ids = new Set(library.snippets.map(snippet => snippet.id));
-			document.querySelectorAll('#snippets [data-snippet]').forEach(node => { if (!ids.has(node.dataset.snippet)) node.remove(); });
+			const nodes = new Map();
+			for (const node of document.querySelectorAll('#snippets [data-snippet]')) {
+				if (ids.has(node.dataset.snippet)) nodes.set(node.dataset.snippet, node);
+				else node.remove();
+			}
 			let before = null;
 			const previous = new Map(prior?.snippets?.map(row => [row.id, row]));
 			const fragments = new Map(result.fragments.map(fragment => [fragment.id, fragment]));
 			for (const snippet of [...library.snippets].reverse()) {
 				const fragment = fragments.get(snippet.id);
 				if (!fragment) continue;
-				const node = document.querySelector('#snippets [data-snippet="' + fragment.id + '"]');
-				if (!node || Number(node.dataset.revision) < fragment.revision || prior?.permissions.edit !== library.permissions.edit || prior?.shared !== library.shared) this.update('#snippets [data-snippet="' + fragment.id + '"]', '#snippets', fragment.html, before);
+				let node = nodes.get(fragment.id);
+				if (!node || Number(node.dataset.revision) < fragment.revision || prior?.permissions.edit !== library.permissions.edit || prior?.shared !== library.shared) node = this.update(node, '#snippets', fragment.html, before);
 				else {
 					const old = previous.get(snippet.id);
 					if (old?.abbreviation_collision !== snippet.abbreviation_collision || old?.effective_trigger !== snippet.effective_trigger || old?.personal?.revision !== snippet.personal?.revision) this.updateAbbreviation(node, snippet);
 				}
-				before = document.querySelector('#snippets [data-snippet="' + fragment.id + '"]');
+				before = node;
 			}
 		}
 		this.keepNewerOverrides(prior, library);
@@ -835,7 +845,7 @@ class TypeRelay {
 		if (button.dataset.importPage) { const controls = button.closest('[data-import-pagination]'); this.renderImportPage(Number(controls.dataset.page) + (button.dataset.importPage === 'next' ? 1 : -1)); return; }
 		if (button.dataset.importFormat) { this.importSource = null; this.importFormat = button.dataset.importFormat; return this.form('import', { format: this.importFormat }, async () => {
 			if (!this.importSource || document.querySelector('#import-file').files[0] !== this.importSource.file) throw new Error('Preview the selected file before importing.');
-			const selected = [...document.querySelectorAll('[data-import-key]:checked')].map(input => ({ key: input.dataset.importKey, trigger: Abbreviation.normalize(document.querySelector('[data-import-trigger="' + input.dataset.importKey + '"]').value) }));
+			const selected = [...document.querySelectorAll('[data-import-key]:checked')].map(input => ({ key: input.dataset.importKey, trigger: Abbreviation.normalize(document.getElementById('abbr-' + input.dataset.importKey).value) }));
 			document.querySelector('#import-error').hidden = true;
 			const result = await this.request('import/' + this.importFormat, 'POST', { source: this.importSource.text, filename: this.importSource.file.name, selected });
 			await this.applyBatch(result, false);

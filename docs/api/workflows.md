@@ -11,6 +11,8 @@ Save `operation_id` before sending a request that makes a change. Retry with the
 
 When someone chooses a library for a new snippet, edit or move, save the library’s `audience` value. Send it as `destination_audience` with the write. This optional check returns 409 if the library became shared or its grants changed. Show the new sharing settings and ask the user to review them before sending a new request.
 
+If an admin disables sharing on another user’s library, the [update response](/api/operations/update_library) contains `access_removed` with the library’s `id` and `revision`. Remove that library from the admin’s view unless you already have a newer revision. The creator still has access.
+
 When you [create a library](/api/operations/create_library), supply `snippets` or `yaml`. Sending both returns 400. Omit both to start with an empty library.
 
 When you [change a team member’s role](/api/operations/update_member), set `role` to `member` or `admin`. **Omitting `role` removes the member from the team** and revokes their account access.

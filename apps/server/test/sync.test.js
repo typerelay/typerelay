@@ -1111,3 +1111,19 @@ test('an oversized legacy account can shrink a library with an unknown prior siz
 	assert.equal(result.library.revision, library.revision + 1);
 	await assert.rejects(Fixture.upload(owner, result.library, [Fixture.change(result.library.snippets[0], 'Growth')]), /Active snippets exceed/);
 });
+
+test('unsharing by another admin commits, returns only the access removal and safely replays', async () => {
+	const { library } = await Fixture.create(Fixture.member);
+	const { library: shared } = await Fixture.settings(Fixture.member, library, { editable: false });
+	const body = { name: shared.name, base_revision: shared.revision, shared: false, editable: false, members: [], groups: [] };
+	const operation = randomUUID();
+	const disable = () => Libraries.mutate(Fixture.admin, operation, body, (ctx, session) => Libraries.settings(ctx, shared._id, body, session));
+	const expected = { access_removed: { id: shared._id, revision: shared.revision + 1 } };
+	assert.deepEqual(await disable(), expected);
+	await assert.rejects(Libraries.get(Fixture.admin, shared._id), { status: 404 });
+	const current = await Libraries.get(Fixture.member, shared._id);
+	assert.equal(current.shared, false);
+	assert.equal(current.revision, shared.revision + 1);
+	assert.equal(current.snippets.length, library.snippets.length);
+	assert.deepEqual(await disable(), expected);
+});

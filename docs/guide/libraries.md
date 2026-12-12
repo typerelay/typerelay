@@ -40,6 +40,6 @@ After a successful merge, the source library moves to Trash for 30 days. Local-o
 
 ## Rename, unshare or remove
 
-The creator and account owners/admins can rename or move a shared library to Trash. Disabling sharing removes member and group access on the next sync. When Team features are unavailable after a plan change, saving a previously shared library removes its stored sharing grants.
+The creator and account owners/admins can rename or move a shared library to Trash. Disabling sharing removes member and group access on the next sync. If you turn off sharing on a library someone else created, it disappears from your list immediately. The creator keeps the library and its snippets. When Team features are unavailable after a plan change, saving a previously shared library removes its stored sharing grants.
 
 See [Teams and roles](./teams) for account permissions and [Sync and offline use](./sync) for what happens on connected devices after access changes.

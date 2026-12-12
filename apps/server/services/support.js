@@ -39,7 +39,9 @@ export class Support {
 		if (!Support.equal(ctx.account, library.account) || library.state === 'purged') return { read: false, edit: false, manage: false };
 		const creator = Support.equal(ctx.user, library.creator);
 		const admin = library.shared && Support.admin(ctx);
-		const assigned = library.shared && (library.members.some(id => Support.equal(id, ctx.user)) || library.groups.some(id => ctx.groups.includes(String(id))));
+		const assigned = library.shared && (library.members instanceof Set
+			? library.members.has(ctx.user) || ctx.groups.some(id => library.groups.has(id))
+			: library.members.some(id => Support.equal(id, ctx.user)) || library.groups.some(id => ctx.groups.includes(String(id))));
 		return { read: !!(creator || admin || assigned), edit: !!(creator || admin || (assigned && library.editable)), manage: !!(creator || admin) };
 	}
 	static changeHistory = 10000;

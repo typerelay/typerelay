@@ -109,3 +109,23 @@ test('usage arriving during a send drains immediately and a failed send does not
 	assert.equal(requests.length, 3);
 	assert.deepEqual(Object.keys(dom.window.localStorage), ['user:third']);
 });
+
+test('a late preferences save preserves newer typing until the next save', async () => {
+	const { dom, statistics } = await Fixture.open();
+	try {
+		const patch = Promise.withResolvers();
+		statistics.report = Fixture.report();
+		statistics.client.request = async path => path === 'statistics/preferences' ? patch.promise : Fixture.report();
+		const field = statistics.preferences.elements.wpm;
+		field.value = '50';
+		statistics.dirty = true;
+		const pending = statistics.submit(statistics.preferences);
+		field.value = '89';
+		patch.resolve();
+		await pending;
+		assert.equal(field.value, '89');
+		assert.equal(statistics.dirty, true);
+		await statistics.submit(statistics.preferences);
+		assert.equal(statistics.dirty, false);
+	} finally { dom.window.close(); }
+});

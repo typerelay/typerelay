@@ -593,6 +593,8 @@ export class Libraries {
 		await Library.updateOne({ _id: library._id }, { $set: { name: Support.text(body.name), shared: body.shared, editable: body.editable, members, groups }, $inc: { revision: 1 } }, { session });
 		if (body.shared) await Libraries.checkReaders(ctx, session, { ...library, shared: true, editable: body.editable, members, groups }, { previous: library });
 		await Support.change(ctx.account, library._id, 'permissions', session);
+		// An administrator who unshares another creator's library loses access in this transaction.
+		if (!body.shared && !Support.equal(library.creator, ctx.user)) return { access_removed: { id, revision: library.revision + 1 } };
 		return { library: Libraries.view(ctx, await Libraries.get(ctx, id, session)) };
 	}
 	static same(a, b) { return a === b || (!!a && !!b && JSON.stringify(Libraries.value(a)) === JSON.stringify(Libraries.value(b))); }
@@ -677,9 +679,7 @@ export class Libraries {
 			const conflicts = { account: ctx.account, library: source._id, snippet: { $in: ids }, resolved: false };
 			const hasConflicts = await Conflict.exists(conflicts).session(session).read('primary');
 			if (hasConflicts) {
-				const { groups, members } = await Libraries.directory(ctx.account, session);
-				for (const member of members) {
-					const actor = { account: ctx.account, user: String(member.user), role: member.role, groups: groups.filter(group => group.users.some(user => Support.equal(user, member.user))).map(group => String(group._id)) };
+				for (const actor of await Libraries.directory(ctx.account, session)) {
 					Support.assert(!Support.access(actor, destination).edit || Support.access(actor, source).edit, 'Resolve the selected snippets’ conflicts before moving them to a library with more editors', 409);
 				}
 			}
@@ -728,15 +728,14 @@ export class Libraries {
 		const account = ctx.account;
 		const rows = await Library.find({ account, state: grant ? { $ne: 'purged' } : 'active' }).select('account creator shared editable members groups state engine_bytes').session(session).read('primary').lean();
 		if (!grant && rows.length <= 8) return; // Each library already fits in 1 MiB.
-		let actors = [ctx];
-		if (!library || library.shared) {
-			const { members, groups } = await Libraries.directory(account, session);
-			const users = grant?.users && new Set(grant.users);
-			actors = members.filter(member => !users || users.has(String(member.user))).map(member => ({ account, user: String(member.user), role: member.role, groups: groups.filter(group => group.users.some(user => Support.equal(user, member.user))).map(group => String(group._id)) }));
-		}
+		const actors = !library || library.shared ? await Libraries.directory(account, session, grant?.users) : [ctx];
+		// Index grants once for the whole directory. Keep stored rows unchanged.
+		const index = row => row.shared ? { ...row, members: new Set(row.members.map(String)), groups: new Set(row.groups.map(String)) } : row;
+		const indexed = rows.map(index);
+		const previous = grant?.previous && index(grant.previous);
 		const expanded = new Set();
 		const measured = new Map(); const snapshots = [];
-		const affected = library ? [library] : rows.filter(row => row.shared);
+		const affected = library ? [index(library)] : indexed.filter(row => row.shared);
 		for (const actor of actors) {
 			let check = false;
 			const before = grant?.role ? { ...actor, role: grant.role } : grant?.group ? { ...actor, groups: actor.groups.filter(id => id !== grant.group) } : actor;
@@ -744,12 +743,12 @@ export class Libraries {
 				const next = Support.access(actor, row);
 				if (!next.read) continue;
 				if (!grant) { check = true; break; }
-				const prior = Support.access(before, grant.previous || row);
+				const prior = Support.access(before, previous || row);
 				if (next.edit && !prior.edit) expanded.add(String(row._id));
 				if (!prior.read && row.state === 'active') check = true;
 			}
 			if (!check) continue;
-			const visible = rows.filter(row => row.state === 'active' && Support.access(actor, row).read);
+			const visible = indexed.filter(row => row.state === 'active' && Support.access(actor, row).read);
 			Support.assert(visible.length <= 256, 'Active libraries exceed the engine limit', 409);
 			if (visible.length <= 8) continue;
 			snapshots.push(visible);
@@ -795,7 +794,13 @@ export class Libraries {
 		for (const library of libraries) { total += Libraries.librarySize(matches.slice(offset, offset + library.snippets.length)); offset += library.snippets.length; }
 		Support.assert(total <= 8 * 1048576, 'Active snippets exceed the engine limit', 409);
 	}
-	static async directory(account, session) { return { groups: await Group.find({ account }).session(session).read('primary').lean(), members: await Member.find({ account }).session(session).read('primary').lean() }; }
+	static async directory(account, session, users) {
+		const members = await Member.find({ account, ...(users && { user: { $in: users } }) }).select('user role').session(session).read('primary').lean();
+		const actors = new Map(members.map(member => [String(member.user), { account: String(account), user: String(member.user), role: member.role, groups: [] }]));
+		const groups = await Group.find({ account, ...(users && { users: { $in: users } }) }).select('users').session(session).read('primary').lean();
+		for (const group of groups) for (const user of group.users) actors.get(String(user))?.groups.push(String(group._id));
+		return [...actors.values()];
+	}
 	// entry: one snippet, several snippets of this library, or null for the whole library. One change per call keeps tombstones retryable.
 	static async purge(library, entry, session, directory = null) {
 		const entries = entry ? [].concat(entry) : null;
@@ -806,9 +811,8 @@ export class Libraries {
 		await Snippet.updateMany(filter, { $set: { state: 'purged', purge_sequence }, $inc: { revision: 1 }, $unset: { title: 1, trigger: 1, content: 1, position: 1, trashed_by: 1, trashed_at: 1, expires_at: 1 } }, { session });
 		await Conflict.deleteMany({ account: library.account, library: library._id, ...(entries ? { snippet: { $in: ids } } : {}) }, { session });
 		if (!entries) {
-			const readers = [];
-			const { groups, members } = directory || await Libraries.directory(library.account, session);
-			for (const member of members) if (Support.access({ account: String(library.account), user: String(member.user), role: member.role, groups: groups.filter(group => group.users.some(user => Support.equal(user, member.user))).map(group => String(group._id)) }, library).read) readers.push(member.user);
+			const actors = directory || await Libraries.directory(library.account, session);
+			const readers = actors.filter(actor => Support.access(actor, library).read).map(actor => actor.user);
 			await Library.updateOne({ _id: library._id }, { $set: { state: 'purged', purge_sequence, purge_readers: readers }, $unset: { name: 1, members: 1, groups: 1, shared: 1, editable: 1, creator: 1, trashed_at: 1, trashed_by: 1, expires_at: 1 } }, { session });
 		}
 		await Library.updateOne({ _id: library._id }, { $inc: { revision: 1 } }, { session });

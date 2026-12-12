@@ -679,3 +679,44 @@ test('trashing a library during rich rendering prevents clipboard writes', async
 	await assert.rejects(client.onClick({ target }), /Snippet changed/);
 	assert.equal(copies, 0);
 });
+
+test('unsharing removes the current editor immediately and cannot undo a later grant', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	client.selected = library._id;
+	document.querySelector('#editor').innerHTML = pug.renderFile('./views/ajax/editor.pug', { library });
+	const detail = { library, html: pug.renderFile('./views/ajax/library.pug', { library }) };
+	await client.apply(detail);
+	const removal = { access_removed: { id: library._id, revision: 2 } };
+	await client.apply(removal);
+	await client.apply(removal);
+	await client.apply(detail);
+	assert.equal(document.querySelector('[data-editor], [data-id="one"], [data-conflict]'), null);
+	assert.equal(client.selected, null);
+	assert.equal(client.libraries.has('one'), false);
+	const restored = { ...detail, library: { ...library, revision: 3 } };
+	await client.apply(restored, true);
+	await client.apply(removal);
+	assert.equal(client.libraries.get('one'), restored.library);
+	assert.equal(client.revoked.has('one'), false);
+});
+
+test('a large refresh indexes unchanged snippet nodes once and keeps the replacement order', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	client.selected = library._id;
+	library.snippets = Array.from({ length: 100 }, (_, i) => ({ id: 's' + i, revision: 1, replace: 'hello' }));
+	const render = pug.compileFile('./views/ajax/snippet.pug');
+	document.querySelector('#editor').innerHTML = pug.renderFile('./views/ajax/editor.pug', { library: { ...library, snippets: [] } });
+	const list = document.querySelector('#snippets');
+	list.innerHTML = library.snippets.map(snippet => render({ snippet, library })).join('');
+	const retained = list.children[3];
+	retained.focus();
+	client.selectedSnippets.add('s3');
+	const snippets = [{ id: 'new', revision: 1 }, { id: 's2', revision: 2 }, ...library.snippets.slice(3)];
+	const fragments = snippets.map(snippet => ({ ...snippet, html: render({ library, snippet }) }));
+	const query = t.mock.method(document, 'querySelector');
+	await client.apply({ library: { ...library, revision: 2, snippets }, html: pug.renderFile('./views/ajax/library.pug', { library }), fragments });
+	assert.equal(query.mock.calls.filter(call => call.arguments[0].startsWith('#snippets [data-snippet=')).length, 0);
+	assert.deepEqual(Array.from(list.children, node => node.dataset.snippet), snippets.map(row => row.id));
+	assert.equal(document.activeElement, retained);
+	assert.equal(retained.querySelector('input').checked, true);
+});

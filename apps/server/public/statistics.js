@@ -19,7 +19,13 @@ export class Statistics {
 	async submit(form, button) {
 		if (button) button.disabled = true;
 		try {
-			if (form === this.preferences) { if (this.report?.scope !== this.filters.elements.scope.value) throw new Error('Refresh this report before saving its settings'); await this.client.request('statistics/preferences', 'PATCH', { ...Object.fromEntries(new FormData(form)), scope: this.filters.elements.scope.value }); this.dirty = false; }
+			if (form === this.preferences) {
+				const scope = this.filters.elements.scope.value;
+				if (this.report?.scope !== scope) throw new Error('Refresh this report before saving its settings');
+				const submitted = Object.fromEntries(new FormData(form));
+				await this.client.request('statistics/preferences', 'PATCH', { ...submitted, scope });
+				if (scope === this.filters.elements.scope.value && Object.entries(submitted).every(([key, value]) => form.elements[key].value === value)) this.dirty = false;
+			}
 			await this.load();
 		} catch (error) { this.client.toast(error.message, 'error'); } finally { if (button) button.disabled = false; }
 	}
