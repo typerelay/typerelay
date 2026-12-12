@@ -21,7 +21,7 @@ const LINKED_FAILURE_CTE: &str = ", linked AS (
 pub struct Database { pub connection: Connection, directory: PathBuf }
 
 #[derive(Debug)]
-struct SnapshotLimit(&'static str);
+pub(crate) struct SnapshotLimit(&'static str);
 impl std::fmt::Display for SnapshotLimit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.write_str(self.0) }
 }

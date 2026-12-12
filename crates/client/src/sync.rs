@@ -257,7 +257,18 @@ impl Sync {
 
 		db.reconcile_detached(&response,&credentials.server,credentials.account.as_deref())?;
 		self.download_assets(credentials,&db,&response)?;
-        db.apply(&response, None)?;
+        if let Err(error) = db.apply(&response, None) {
+            // A lost create reply can make a full download count the same library twice.
+            // Only the head of the queue could have reached the server without an acknowledgement.
+            if !error.is::<crate::database::SnapshotLimit>() { return Err(error); }
+            let Some((seq, operation)) = db.next_pending()?.filter(|(_, op)| op["kind"] == "create") else { return Err(error); };
+            let operation_id = operation["body"]["operation_id"].as_str().context("Missing enrollment operation ID")?;
+            let receipt = self.request(credentials, reqwest::Method::GET, &format!("operations/{operation_id}"), None)?;
+            let Some(id) = receipt["library"]["_id"].as_str().filter(|_| receipt["found"] == true) else { return Err(error); };
+            let Some(remote) = response["libraries"].as_array().into_iter().flatten().find(|library| library["_id"] == id) else { return Err(error); };
+            db.apply(&json!({"library":remote}), Some((seq, &operation)))?;
+            db.apply(&response, None)?;
+        }
         db.set_meta("sync_protocol", &json!(6))?;
         // Operations queued during network I/O may reference assets that have not been staged.
         let last_seq = db.latest_pending_seq()?;
@@ -697,6 +708,58 @@ mod tests {
         sync.cycle().unwrap();worker.join().unwrap();let db=Database::open(&directory).unwrap();let (cached,stored)=db.asset(&asset).unwrap().unwrap();
         assert_eq!(stored,expected);assert_eq!(cached["size"],json!(expected.len()));assert!(db.pending().unwrap().is_empty());
     }
+    #[test]
+    fn full_store_recovers_enrollment_only_with_a_confirmed_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let db = Database::open(&directory).unwrap();
+        let library = |id: &str| json!({"_id":id,"name":id,"state":"active","revision":1,"permissions":{"read":true,"edit":true,"manage":true},"records":[]});
+        let mut libraries = (0..255).map(|i| library(&format!("library-{i}"))).collect::<Vec<_>>();
+        db.apply(&json!({"libraries":libraries,"cursor":12}), None).unwrap();
+        let file = db.import("Offline", "matches: [{trigger: item, replace: Active}]").unwrap();
+        db.enroll("Offline").unwrap();
+        let (_, operation) = db.next_pending().unwrap().unwrap();
+        let id = "0123456789abcdef01234567";
+        let mut remote = library(id);
+        remote["name"] = json!("Offline");
+        remote["records"] = operation["body"]["snippets"].clone();
+        libraries.push(remote.clone());
+        let accessible = libraries.iter().map(|row| row["_id"].clone()).collect::<Vec<_>>();
+        let full = json!({"protocol":6,"cursor":13,"libraries":libraries,"accessible":accessible});
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let path = format!("GET /api/v2/operations/{} ", operation["body"]["operation_id"].as_str().unwrap());
+            for (expected, response) in [
+                ("GET /api/v2/sync?cursor=0 ", full.clone()),
+                (path.as_str(), json!({"found":false})),
+                ("GET /api/v2/sync?cursor=0 ", full),
+                (path.as_str(), json!({"found":true,"library_id":id,"library":remote})),
+                ("GET /api/v2/sync?cursor=13 ", json!({"protocol":6,"cursor":13,"libraries":[],"accessible":accessible})),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut headers = Vec::new();
+                let mut byte = [0];
+                while !headers.ends_with(b"\r\n\r\n") { stream.read_exact(&mut byte).unwrap(); headers.push(byte[0]); }
+                assert!(headers.starts_with(expected.as_bytes()));
+                let body = response.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let sync = Sync::new(root.path().into(), directory).unwrap();
+        let mut credentials = Credentials { server,access_token:"test".into(),refresh_token:String::new(),account:None,device:None };
+        assert!(sync.cycle_authenticated(&mut credentials).unwrap_err().is::<crate::database::SnapshotLimit>());
+        assert!(db.has_pending().unwrap());
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(12)));
+        assert!(db.editor_id(&file.id).is_ok());
+        sync.cycle_authenticated(&mut credentials).unwrap();
+        worker.join().unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.names().unwrap().len(), 256);
+        assert_eq!(db.editor_id(id).unwrap().entries[0].replace, "Active");
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(13)));
+    }
+
     #[test]
     fn failed_asset_download_applies_only_server_restrictions() {
         let root = tempfile::tempdir().unwrap();
