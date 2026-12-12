@@ -517,7 +517,8 @@ export class Libraries {
 	static async mutate(ctx, operation, body, action, options = {}) {
 		Support.assert(typeof operation === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(operation), 'Stable operation ID required');
 		const fingerprint = Support.hash(JSON.stringify(options.v2 ? { ...options.v2, body } : body));
-		const replay = await Operation.exists({ account: ctx.account, user: ctx.user, operation, ...Libraries.live() });
+		const replay = await Operation.findOne({ account: ctx.account, user: ctx.user, operation, ...Libraries.live() }).select('fingerprint').lean();
+		if (replay && !options.v2) Support.assert(replay.fingerprint === fingerprint, 'Operation ID already used with different content', 409);
 		if (!replay) {
 			const input = options.input ?? body?.body ?? body;
 			const budget = Assets.budget();
