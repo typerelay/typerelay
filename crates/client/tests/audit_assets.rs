@@ -84,7 +84,7 @@ fn sync_only_transfers_pending_references_and_checks_each_account() {
             paths
         });
         let sync = Sync::new(root.path().join("sync-root"), directory.clone()).unwrap();
-        assert!(sync.cycle_authenticated(&mut Credentials { server, access_token:"test".into(), refresh_token:String::new(), account:Some(account.into()), device:None }).is_err());
+        assert!(sync.cycle_authenticated(&mut Credentials { user:None, server, access_token:"test".into(), refresh_token:String::new(), account:Some(account.into()), device:None }).is_err());
         let paths = worker.join().unwrap(); assert!(paths[1].contains("assets/presence")); assert_eq!(paths.iter().any(|path| path.starts_with("PUT ")), account == "first" || account == "second"); assert_eq!(paths.iter().any(|path| path.starts_with("PATCH ")), account != "complete"); assert!(!paths.iter().any(|path| path.contains(&private_id)));
     }
 }
@@ -152,7 +152,7 @@ fn cached_image_sync_merges_sources_without_fetching_or_rewriting_unchanged_byte
     let root = tempfile::tempdir().unwrap(); let db = Database::open(&root.path().join("data")).unwrap(); let id = image(&db, 1);
     let (mut metadata, original) = db.asset(&id).unwrap().unwrap(); metadata["source_urls"] = json!(["https://example.test/two.png", "https://example.test/new.png"]);
     let sync = Sync::new(root.path().join("sync-root"), root.path().join("data")).unwrap();
-    let credentials = Credentials { server:"http://127.0.0.1:1".into(), access_token:"test".into(), refresh_token:String::new(), account:None, device:None };
+    let credentials = Credentials { user:None, server:"http://127.0.0.1:1".into(), access_token:"test".into(), refresh_token:String::new(), account:None, device:None };
     sync.download_asset(&credentials, &db, &metadata).unwrap();
     let (merged, bytes) = db.asset(&id).unwrap().unwrap(); assert_eq!(bytes, original);
     assert_eq!(merged["source_urls"], json!(["https://example.test/one.png","https://example.test/two.png","https://example.test/new.png"]));

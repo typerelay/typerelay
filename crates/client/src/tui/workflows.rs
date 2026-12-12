@@ -87,7 +87,7 @@ impl App {
     pub(super) fn save_snippet(&mut self, as_new: bool) -> Result<()> {
         self.persist_draft(true)?;
         let draft=self.draft_record.as_ref().context("No draft to save")?;
-        if !as_new && let Some(id)=&draft.conflict {return self.start_operation(Action::MergeConflict,json!({"id":id,"choice":"merged","value":draft.entry.value(),"draft":draft}));}
+        if !as_new && let Some(id)=&draft.conflict {return self.start_operation(Action::MergeConflict,json!({"id":id,"library":draft.origin_library,"base_revision":draft.conflict_revision,"choice":"merged","value":draft.entry.value(),"draft":draft}));}
         let saved=Database::open(&self.store.directory)?.save_draft(&self.identity,draft,as_new)?;
         self.original_entry=Some(draft.entry.clone());self.file=Some(saved);self.editing=None;self.move_destination=None;self.draft_record=None;self.draft_lock=None;
         self.screen=if std::mem::take(&mut self.global_edit){Screen::Files}else{Screen::Browse};
@@ -99,7 +99,10 @@ impl App {
     pub(super) fn show_drafts(&mut self) -> Result<()> {
         // An active resumed draft keeps navigation gated until it is saved or discarded.
         if self.draft_record.is_some() {self.draft_gate=true;return Ok(());}
-        self.check_identity()?;let rows=Draft::available(&self.store.directory,Database::open(&self.store.directory)?.drafts(&self.identity)?)?;
+        self.check_identity()?;
+        let db = Database::open(&self.store.directory)?;
+        db.restore_draft_identity(self.settings.config_dir(), &self.identity)?;
+        let rows = Draft::available(&self.store.directory,db.drafts(&self.identity)?)?;
         self.draft_gate = !rows.is_empty();self.workflow=Some(Workflow::drafts(rows));
         if !self.draft_gate { self.workflow=None;self.screen=Screen::Files;self.reload_files(false)?;self.message("All drafts resolved",false); }
         Ok(())
@@ -139,7 +142,7 @@ impl App {
         self.check_identity()?;
         anyhow::ensure!(self.operation.is_none(),"An operation is running; use Cancel operation in Commands (esc)");
         let root=self.settings.config_dir().to_path_buf();let expected=self.identity.clone();let directory=self.store.directory.clone();let cancelled=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let signal=cancelled.clone();let(sender,receiver)=std::sync::mpsc::channel();
-        std::thread::spawn(move||{let result=(||{let identity=Draft::identity(&root)?;let sync=Sync::new(root,directory.clone())?;match action {Action::Connect=>sync.connect_cancellable(context["server"].as_str().context("Server URL required")?,true,false,&signal)?,Action::Disconnect=>sync.disconnect()?,Action::Enroll=>sync.enroll(context["name"].as_str().context("Library required")?)?,Action::Conflicts|Action::MergeConflict=>sync.resolve_conflict_as(Some(&expected),context["id"].as_str().context("Conflict required")?,context["choice"].as_str().context("Choice required")?,context.get("value").cloned())?,_=>anyhow::bail!("Unsupported operation")};if let Some(draft)=context.get("draft"){let draft:Draft=serde_json::from_value(draft.clone())?;Database::open(&directory)?.discard_draft(&identity,&draft)?;}Ok(format!("{} complete",action.label()))})();let _=sender.send(result);});
+        std::thread::spawn(move||{let result=(||{let identity=Draft::identity(&root)?;let sync=Sync::new(root,directory.clone())?;match action {Action::Connect=>sync.connect_cancellable(context["server"].as_str().context("Server URL required")?,true,false,&signal)?,Action::Disconnect=>sync.disconnect()?,Action::Enroll=>sync.enroll(context["name"].as_str().context("Library required")?)?,Action::Conflicts|Action::MergeConflict=>sync.resolve_conflict_as(Some(&expected),context["id"].as_str().context("Conflict required")?,context["library"].as_str().context("Conflict library required")?,context["base_revision"].as_i64().context("Review the conflict again before submitting")?,context["choice"].as_str().context("Choice required")?,context.get("value").cloned())?,_=>anyhow::bail!("Unsupported operation")};if let Some(draft)=context.get("draft"){let draft:Draft=serde_json::from_value(draft.clone())?;Database::open(&directory)?.discard_draft(&identity,&draft)?;}Ok(format!("{} complete",action.label()))})();let _=sender.send(result);});
         self.operation=Some((cancelled,receiver));self.workflow=None;if matches!(action,Action::Connect|Action::Disconnect|Action::MergeConflict){self.screen=Screen::Files;}self.message("Operation running · ctrl+p, esc cancels browser authentication · terminal remains responsive",false);Ok(())
     }
     pub(super) fn command(&mut self, action: Action) -> Result<()> {
@@ -289,8 +292,8 @@ impl App {
                     }
                     },
                     Mode::Conflicts=>match code.unwrap() {
-                        KeyCode::Char('l'|'s')=>{let mut view=Workflow::new(Mode::Confirm,"Resolve conflict with selected version? y confirms · esc cancels");view.context=json!({"id":row["_id"],"choice":if code==Some(KeyCode::Char('l')){"local"}else{"server"}});self.workflow=Some(view);},
-                        KeyCode::Char('m')=>{self.ensure_idle()?;let value=["local","server","base"].iter().find_map(|key|row.get(*key).filter(|value|value["content"].is_object())).context("Conflict has no remaining version to merge")?;let entry=Self::recovered_entry(&json!({"data":value}))?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(row["library"].as_str().context("Conflict library unavailable")?)?;let index=file.ids.iter().position(|id|row["snippet"]==*id);let mut draft=Draft::new(&file,index,entry,None);draft.conflict=row["_id"].as_str().map(str::to_owned);db.put_draft(&self.identity,&draft,None)?;self.draft_gate=true;self.resume_draft(draft)?;},_=>(),
+                        KeyCode::Char('l'|'s')=>{let mut view=Workflow::new(Mode::Confirm,"Resolve conflict with selected version? y confirms · esc cancels");view.context=json!({"id":row["_id"],"library":row["library"],"base_revision":row["base_revision"],"choice":if code==Some(KeyCode::Char('l')){"local"}else{"server"}});self.workflow=Some(view);},
+                        KeyCode::Char('m')=>{self.ensure_idle()?;let value=["local","server","base"].iter().find_map(|key|row.get(*key).filter(|value|value["content"].is_object())).context("Conflict has no remaining version to merge")?;let entry=Self::recovered_entry(&json!({"data":value}))?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(row["library"].as_str().context("Conflict library unavailable")?)?;let index=file.ids.iter().position(|id|row["snippet"]==*id);let mut draft=Draft::new(&file,index,entry,None);draft.conflict=row["_id"].as_str().map(str::to_owned);draft.conflict_revision=row["base_revision"].as_i64();db.put_draft(&self.identity,&draft,None)?;self.draft_gate=true;self.resume_draft(draft)?;},_=>(),
                     },_=>(),
                 }
             }
@@ -389,7 +392,7 @@ mod tests {
     #[test]
     fn merged_conflict_edits_are_durable_when_resolution_fails() {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let file=db.import("Local","matches: [{replace: Server}]").unwrap();let local=Match{replace:"Local proposal".into(),..Default::default()}.value();db.set_meta("conflicts",&json!([{"_id":"conflict","library":file.id,"snippet":file.ids[0],"local":local,"server":file.entries[0].value(),"base":local}])).unwrap();
-        app.command(Action::Conflicts).unwrap();key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Edit);assert_eq!(app.draft_record.as_ref().unwrap().conflict.as_deref(),Some("conflict"));app.expansion=App::text("Reviewed merge");key(&mut app,KeyCode::Char('s'),KeyModifiers::CONTROL);assert!(app.operation.is_some());
+        app.command(Action::Conflicts).unwrap();key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Edit);assert_eq!(app.draft_record.as_ref().unwrap().conflict.as_deref(),Some("conflict"));assert_eq!(app.draft_record.as_ref().unwrap().conflict_revision,db.library(&file.id).unwrap()["revision"].as_i64());app.expansion=App::text("Reviewed merge");key(&mut app,KeyCode::Char('s'),KeyModifiers::CONTROL);assert!(app.operation.is_some());
         for _ in 0..100 {if app.operation.is_none(){break;}std::thread::sleep(std::time::Duration::from_millis(5));app.ai_tick();}
         assert!(app.operation.is_none());assert!(app.error);assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace,"Reviewed merge");assert_eq!(db.editor("Local").unwrap().entries[0].replace,"Server");assert!(app.workflow.is_some());
     }
@@ -423,7 +426,7 @@ mod tests {
     fn merge_resolution_rejects_changed_connection_before_sending() {
         let root=tempfile::tempdir().unwrap();std::fs::create_dir(root.path().join("sync")).unwrap();let path=root.path().join("sync/credentials.json");std::fs::write(&path,json!({"server":"https://one.invalid","account":"one","access_token":"a","refresh_token":"r"}).to_string()).unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let file=db.import("Local","matches: [{replace: Server}]").unwrap();let local=Match{replace:"Local".into(),..Default::default()}.value();db.set_meta("conflicts",&json!([{"_id":"conflict","library":file.id,"snippet":file.ids[0],"local":local,"server":file.entries[0].value(),"base":local}])).unwrap();
         app.command(Action::Conflicts).unwrap();key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);app.expansion=App::text("Private merge");app.persist_draft(true).unwrap();let expected=app.identity.clone();std::fs::write(&path,json!({"server":"https://two.invalid","account":"two","access_token":"b","refresh_token":"s"}).to_string()).unwrap();
-        let error=Sync::new(root.path().to_path_buf(),app.store.directory.clone()).unwrap().resolve_conflict_as(Some(&expected),"conflict","merged",Some(app.draft().value())).unwrap_err();assert_eq!(error.to_string(),"Connection changed; nothing was sent");assert_eq!(db.drafts(&expected).unwrap()[0].entry.replace,"Private merge");assert_eq!(db.editor("Local").unwrap().entries[0].replace,"Server");
+        let error=Sync::new(root.path().to_path_buf(),app.store.directory.clone()).unwrap().resolve_conflict_as(Some(&expected),"conflict",&file.id,1,"merged",Some(app.draft().value())).unwrap_err();assert_eq!(error.to_string(),"Connection changed; nothing was sent");assert_eq!(db.drafts(&expected).unwrap()[0].entry.replace,"Private merge");assert_eq!(db.editor("Local").unwrap().entries[0].replace,"Server");
     }
     #[test]
     fn closing_commands_over_quit_confirmation_keeps_resumed_draft_gated() {

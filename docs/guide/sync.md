@@ -93,7 +93,7 @@ Different snippet IDs merge independently. If the same snippet changed from an o
 - keep the current server version; or
 - edit and save a merged version.
 
-If the library changes while the web dialog is open, reopen the conflict to review the latest version before saving.
+If the library changes or the snippet moves while you review a conflict, reopen it to see the latest version before saving. Desktop and terminal editors also check the library and version you reviewed. You can save an older terminal merge draft as a new snippet.
 
 Review conflicts in **Desktop Settings → Sync → Needs review**. It shows the base, local and server records and lets you keep either side or edit a merged record. You need current edit access to resolve a conflict. Other libraries and non-conflicting changes continue to sync.
 
@@ -111,7 +111,9 @@ Use the account’s **Connected devices** settings to revoke a machine remotely,
 typerelay disconnect
 ```
 
-Local disconnect revokes the current device, removes its credentials, marks synchronized libraries as local and preserves snippets and their last server baselines. Pending changes are moved to recovery. When the same account reconnects, independent local and server edits are merged by stable snippet ID and same-snippet changes become reviewable conflicts. Libraries from another server or account remain independent local libraries. Changing only the server URL never redirects existing credentials.
+Local disconnect revokes the current device, removes its credentials, marks synchronized libraries as local and preserves snippets and their last server baselines. Pending changes are moved to recovery. When the same user reconnects to the same account and server, TypeRelay merges independent edits by snippet ID. If two people changed the same snippet, review the conflict. Offline library Trash and restore actions sync when the server version still matches. If someone changed the library, review its current state before trying again.
+
+Libraries from another user, account or server remain local. TypeRelay also keeps older libraries locally when it cannot verify who disconnected them. To review older terminal drafts that have no saved owner, open **Drafts** while disconnected. Changing only the server URL never redirects existing credentials.
 
 Disconnect discards usage statistics that have not uploaded yet. Connecting to another account or server also removes usage queued for the previous identity. This applies to native clients and the browser extension.
 

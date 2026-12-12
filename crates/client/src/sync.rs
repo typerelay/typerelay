@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::{ErrorKind, Read, Write}, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, sync::atomic::{AtomicBool,Ordering}, time::{Duration, Instant}};
 use uuid::Uuid;
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Credentials { pub server: String, pub access_token: String, pub refresh_token: String, #[serde(default)] pub account: Option<String>, #[serde(default)] pub device: Option<String> }
+pub struct Credentials { pub server: String, pub access_token: String, pub refresh_token: String, #[serde(default)] pub account: Option<String>, #[serde(default)] pub device: Option<String>, #[serde(default)] pub user: Option<String> }
 #[derive(Debug)]
 pub struct ServerError { pub status: u16, message: String }
 impl std::fmt::Display for ServerError {
@@ -88,6 +88,10 @@ impl Sync {
             credentials.access_token = tokens["access_token"].as_str().context("Missing access token")?.into();
             credentials.refresh_token = tokens["refresh_token"].as_str().context("Missing refresh token")?.into();
 			credentials.account=tokens["account"].as_str().map(str::to_owned).or(credentials.account.take());credentials.device=tokens["device"].as_str().map(str::to_owned).or(credentials.device.take());
+            if let Some(user) = tokens["user"].as_str() {
+                ensure!(credentials.user.as_deref().is_none_or(|expected| expected == user), "Connection changed; reconnect before continuing");
+                credentials.user = Some(user.into());
+            }
             self.secret(credentials)?;
 			}
 			fs2::FileExt::unlock(&lock)?;
@@ -186,14 +190,14 @@ impl Sync {
                 let params:BTreeMap<_,_>=callback.query_pairs().into_owned().collect();
 				if params.get("state")!=Some(&state){continue;}
                 let tokens = Self::response(self.client.post(format!("{server}/oauth/token")).json(&json!({"grant_type":"authorization_code","client_id":"typerelay-desktop","code":params.get("code"),"redirect_uri":redirect,"code_verifier":verifier})).send()?)?;
-				ensure!(!cancelled.load(Ordering::SeqCst),"Authentication cancelled");self.secret(&Credentials { server: server.into(), access_token: tokens["access_token"].as_str().context("Missing token")?.into(), refresh_token: tokens["refresh_token"].as_str().context("Missing token")?.into(), account:tokens["account"].as_str().map(str::to_owned), device:tokens["device"].as_str().map(str::to_owned) })?;return Ok(());
+				ensure!(!cancelled.load(Ordering::SeqCst),"Authentication cancelled");self.secret(&Credentials { server: server.into(), access_token: tokens["access_token"].as_str().context("Missing token")?.into(), refresh_token: tokens["refresh_token"].as_str().context("Missing token")?.into(), account:tokens["account"].as_str().map(str::to_owned), device:tokens["device"].as_str().map(str::to_owned), user:tokens["user"].as_str().map(str::to_owned) })?;return Ok(());
             }
             let Some(listener)=&listener else {std::thread::sleep(Duration::from_millis(100));continue;};
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let Some(params) = Self::callback(&mut stream, &state, Duration::from_secs(2))? else { continue; };
                     let tokens = Self::response(self.client.post(format!("{server}/oauth/token")).json(&json!({"grant_type":"authorization_code","client_id":"typerelay-desktop","code":params.get("code"),"redirect_uri":redirect,"code_verifier":verifier})).send()?)?;
-					ensure!(!cancelled.load(Ordering::SeqCst),"Authentication cancelled");self.secret(&Credentials { server: server.into(), access_token: tokens["access_token"].as_str().context("Missing token")?.into(), refresh_token: tokens["refresh_token"].as_str().context("Missing token")?.into(), account:tokens["account"].as_str().map(str::to_owned), device:tokens["device"].as_str().map(str::to_owned) })?;
+					ensure!(!cancelled.load(Ordering::SeqCst),"Authentication cancelled");self.secret(&Credentials { server: server.into(), access_token: tokens["access_token"].as_str().context("Missing token")?.into(), refresh_token: tokens["refresh_token"].as_str().context("Missing token")?.into(), account:tokens["account"].as_str().map(str::to_owned), device:tokens["device"].as_str().map(str::to_owned), user:tokens["user"].as_str().map(str::to_owned) })?;
                     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 37\r\nConnection: close\r\n\r\nTypeRelay connected. Close this tab.\n")?;
                     return Ok(());
                 }
@@ -209,13 +213,26 @@ impl Sync {
         Database::open(&self.directory)?.enroll(name)?;
         Ok(())
     }
-	pub fn resolve_conflict(&self,id:&str,choice:&str,value:Option<Value>)->Result<()> { self.resolve_conflict_as(None,id,choice,value) }
-	/// `expected` pins the account/server identity the caller reviewed; a mismatch fails before any request.
-	pub fn resolve_conflict_as(&self,expected:Option<&Value>,id:&str,choice:&str,value:Option<Value>)->Result<()> {
-		ensure!(["local","server","merged"].contains(&choice),"Choose a conflict resolution");let _lock=self.lock()?;if let Some(expected)=expected{ensure!(crate::drafts::Draft::identity(&self.root)?==*expected,"Connection changed; nothing was sent");}let mut credentials=self.credentials()?;let db=Database::open(&self.directory)?;let conflicts=db.meta("conflicts")?.and_then(|value|value.as_array().cloned()).unwrap_or_default();let conflict=conflicts.iter().find(|conflict|conflict["_id"]==id).context("Conflict no longer exists")?;let library_id=conflict["library"].as_str().context("Missing conflict library")?;let library=db.library(library_id)?;
-		if choice=="merged"{let value=value.as_ref().context("Enter the merged record")?;Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?;}
-		let result=self.request(&mut credentials,reqwest::Method::POST,&format!("conflicts/{id}"),Some(&json!({"operation_id":Uuid::new_v4().to_string(),"base_revision":library["revision"],"choice":choice,"value":value})))?;db.apply(&result,None)?;let fresh=self.request(&mut credentials,reqwest::Method::GET,"sync?cursor=0",None)?;self.download_assets(&credentials,&db,&fresh)?;db.apply(&fresh,None)?;Ok(())
-	}
+	pub fn resolve_conflict_as(&self, expected: Option<&Value>, id: &str, library: &str, revision: i64, choice: &str, value: Option<Value>) -> Result<()> {
+        ensure!(["local","server","merged"].contains(&choice), "Choose a conflict resolution");
+        let _lock = self.lock()?;
+        if let Some(expected) = expected { ensure!(crate::drafts::Draft::identity(&self.root)? == *expected, "Connection changed; nothing was sent"); }
+        let mut credentials = self.credentials()?;
+        let db = Database::open(&self.directory)?;
+        let conflict = db.review_conflicts()?.into_iter().find(|row| row["_id"] == id).context("Conflict no longer exists")?;
+        ensure!(conflict["library"] == library && conflict["base_revision"] == revision, "Library changed. Review the conflict again.");
+        if choice == "merged" {
+            let value = value.as_ref().context("Enter the merged record")?;
+            Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?;
+        }
+        let body = json!({"operation_id":Uuid::new_v4().to_string(),"base_library":library,"base_revision":revision,"choice":choice,"value":value});
+        let result = self.request(&mut credentials,reqwest::Method::POST,&format!("conflicts/{id}"),Some(&body))?;
+        db.apply(&result,None)?;
+        let fresh = self.request(&mut credentials,reqwest::Method::GET,"sync?cursor=0",None)?;
+        self.download_assets(&credentials,&db,&fresh)?;
+        db.apply_pull(&fresh, &db.meta("statistics_identity")?.unwrap_or(Value::Null))?;
+        Ok(())
+    }
     fn legacy(&self, credentials: &mut Credentials, db: &Database) -> Result<()> {
         let Some(pending) = db.meta("legacy_pending")?.filter(|value| !value.is_null()) else { return Ok(()); };
         let operation_id = pending["body"]["operation_id"].as_str().context("Invalid legacy pending operation")?;
@@ -252,12 +269,15 @@ impl Sync {
         let response = self.request(credentials, reqwest::Method::GET, &format!("sync?cursor={cursor}"), None)?;
         ensure!(response["protocol"] == 6, "Server upgrade required: sync protocol 6");
         let usage_identity = response.get("statistics_identity").filter(|value| value["user"].is_string() && value["account"].is_string()).map(|value| json!({"server":credentials.server,"account":value["account"],"user":value["user"]}));
-        if let Some(identity) = &usage_identity { db.set_meta("statistics_identity", identity)?; } else { db.set_meta("statistics_identity", &Value::Null)?; }
+        if let Some(identity) = &usage_identity {
+            ensure!(credentials.account.as_deref().is_none_or(|account| identity["account"] == account) && credentials.user.as_deref().is_none_or(|user| identity["user"] == user), "Sync identity changed. Reconnect before continuing.");
+            db.set_meta("statistics_identity", identity)?;
+        } else { db.set_meta("statistics_identity", &Value::Null)?; }
         db.retain_usage(usage_identity.as_ref())?;
 
-		db.reconcile_detached(&response,&credentials.server,credentials.account.as_deref())?;
+        let actor = usage_identity.as_ref().unwrap_or(&Value::Null);
 		self.download_assets(credentials,&db,&response)?;
-        if let Err(error) = db.apply(&response, None) {
+        if let Err(error) = db.apply_pull(&response, actor) {
             // A lost create reply can make a full download count the same library twice.
             // Only the head of the queue could have reached the server without an acknowledgement.
             if !error.is::<crate::database::SnapshotLimit>() { return Err(error); }
@@ -267,7 +287,7 @@ impl Sync {
             let Some(id) = receipt["library"]["_id"].as_str().filter(|_| receipt["found"] == true) else { return Err(error); };
             let Some(remote) = response["libraries"].as_array().into_iter().flatten().find(|library| library["_id"] == id) else { return Err(error); };
             db.apply(&json!({"library":remote}), Some((seq, &operation)))?;
-            db.apply(&response, None)?;
+            db.apply_pull(&response, actor)?;
         }
         db.set_meta("sync_protocol", &json!(6))?;
         // Operations queued during network I/O may reference assets that have not been staged.
@@ -317,13 +337,13 @@ impl Sync {
                         // Full refresh rolls back rejected optimistic moves on both sides.
                         let fresh = self.request(credentials, reqwest::Method::GET, "sync?cursor=0", None)?;
                         self.download_assets(credentials, &db, &fresh)?;
-                        db.apply(&fresh, None)?;
+                        db.apply_pull(&fresh, actor)?;
                     } else { return Err(error); }
                 }
             }
         }
         let cursor = if !db.has_pending()? && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
-		let response=self.request(credentials,reqwest::Method::GET,&format!("sync?cursor={cursor}"),None)?;self.download_assets(credentials,&db,&response)?;db.apply(&response,None)?;
+		let response=self.request(credentials,reqwest::Method::GET,&format!("sync?cursor={cursor}"),None)?;self.download_assets(credentials,&db,&response)?;db.apply_pull(&response,actor)?;
         if let Some(identity) = usage_identity {
             loop {
                 let events = db.pending_usage(&identity)?; if events.is_empty() { break; }
@@ -351,14 +371,23 @@ impl Sync {
         )) WHERE source_urls<>'[]'", [])?;
         db.connection.execute("UPDATE libraries SET synced=0", [])?;
         for (seq, operation) in db.pending()? { if !matches!(operation["kind"].as_str(),Some("merge_local"|"merge_synced")){db.recover_operation(&operation,"Disconnected before the change was synced")?;}db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
+        let previous = db.meta("statistics_identity")?.unwrap_or(Value::Null);
         db.set_meta("statistics_identity", &Value::Null)?;
+        db.set_meta("conflicts", &json!([]))?;
         db.retain_usage(None)?;
         db.set_meta("cursor", &json!(0))?;
         db.set_meta("personal_abbreviations", &json!([]))?; db.set_meta("personal_capability", &Value::Null)?;
         db.connection.execute("DELETE FROM meta WHERE key LIKE 'personal_rejected:%'", [])?;
         if !libraries.is_empty() {
             let mut accounts = db.detached_accounts()?;
-            accounts.push(json!({"server":credentials.as_ref().map(|value|value.server.as_str()),"account":credentials.as_ref().and_then(|value|value.account.as_deref()),"libraries":libraries}));
+            let mut detached = json!({"libraries":libraries});
+            if let Some(credentials) = credentials {
+                let verified = previous["server"] == credentials.server && credentials.account.as_deref().is_none_or(|account| previous["account"] == account);
+                detached["server"] = json!(credentials.server);
+                detached["account"] = json!(credentials.account.as_deref().or_else(|| previous["account"].as_str().filter(|_| verified)));
+                detached["user"] = json!(credentials.user.as_deref().or_else(|| previous["user"].as_str().filter(|_| verified)));
+            }
+            accounts.push(detached);
             db.set_meta("detached", &Value::Array(accounts))?;
         }
         transaction.commit()?;
@@ -471,7 +500,7 @@ mod tests {
             }
         });
         let sync = Sync::new(root.path().into(), directory).unwrap();
-        let mut credentials = Credentials { server, access_token:"access".into(), refresh_token:String::new(), account:None, device:None };
+        let mut credentials = Credentials { user:None, server, access_token:"access".into(), refresh_token:String::new(), account:None, device:None };
         sync.cycle_authenticated(&mut credentials).unwrap();
         worker.join().unwrap();
         assert!(!db.has_pending().unwrap());
@@ -533,7 +562,7 @@ mod tests {
             }
         });
         let sync = Sync::new(root.path().into(), directory).unwrap();
-        let mut credentials = Credentials { server, access_token:"access".into(), refresh_token:String::new(), account:None, device:None };
+        let mut credentials = Credentials { user:None, server, access_token:"access".into(), refresh_token:String::new(), account:None, device:None };
         sync.cycle_authenticated(&mut credentials).unwrap();
         assert_eq!(db.pending_count().unwrap(), 1);
         sync.cycle_authenticated(&mut credentials).unwrap();
@@ -578,7 +607,7 @@ mod tests {
                 write!(stream,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();stream.write_all(&body).unwrap();
             }
         });
-        let sync=Sync::new(root.path().into(),directory.clone()).unwrap(); sync.secret(&Credentials{server,access_token:"access".into(),refresh_token:"".into(),account:None,device:None}).unwrap();
+        let sync=Sync::new(root.path().into(),directory.clone()).unwrap(); sync.secret(&Credentials{user:None,server,access_token:"access".into(),refresh_token:"".into(),account:None,device:None}).unwrap();
         let expected_reason = format!("Server 422: {rejection}");
         assert!(sync.cycle().unwrap_err().to_string().contains("Refresh failed"));
         assert!(!db.has_pending().unwrap());
@@ -634,7 +663,7 @@ mod tests {
                 }
             });
             let sync=Sync::new(root.path().into(),directory.clone()).unwrap();
-            sync.secret(&Credentials{server,access_token:"access".into(),refresh_token:String::new(),account:Some("account".into()),device:Some("device".into())}).unwrap();
+            sync.secret(&Credentials{user:None,server,access_token:"access".into(),refresh_token:String::new(),account:Some("account".into()),device:Some("device".into())}).unwrap();
             sync.cycle().unwrap(); worker.join().unwrap();
             let personal=db.personal(snippet).unwrap(); assert!(db.pending().unwrap().is_empty()); assert_eq!(personal["trigger"],"server");
             assert_eq!(db.records(id).unwrap()[0]["trigger"],"tw");
@@ -704,7 +733,7 @@ mod tests {
                 write!(stream,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();stream.write_all(&body).unwrap();
             }
         });
-        let sync=Sync::new(root.path().into(),directory.clone()).unwrap(); sync.secret(&Credentials{server,access_token:"access".into(),refresh_token:"".into(),account:None,device:None}).unwrap();
+        let sync=Sync::new(root.path().into(),directory.clone()).unwrap(); sync.secret(&Credentials{user:None,server,access_token:"access".into(),refresh_token:"".into(),account:None,device:None}).unwrap();
         sync.cycle().unwrap();worker.join().unwrap();let db=Database::open(&directory).unwrap();let (cached,stored)=db.asset(&asset).unwrap().unwrap();
         assert_eq!(stored,expected);assert_eq!(cached["size"],json!(expected.len()));assert!(db.pending().unwrap().is_empty());
     }
@@ -747,7 +776,7 @@ mod tests {
             }
         });
         let sync = Sync::new(root.path().into(), directory).unwrap();
-        let mut credentials = Credentials { server,access_token:"test".into(),refresh_token:String::new(),account:None,device:None };
+        let mut credentials = Credentials { user:None, server,access_token:"test".into(),refresh_token:String::new(),account:None,device:None };
         assert!(sync.cycle_authenticated(&mut credentials).unwrap_err().is::<crate::database::SnapshotLimit>());
         assert!(db.has_pending().unwrap());
         assert_eq!(db.meta("cursor").unwrap(), Some(json!(12)));
@@ -761,12 +790,61 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_with_failed_image_does_not_consume_detached_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let sync = Sync::new(root.path().into(),directory.clone()).unwrap();
+        let db = Database::open(&directory).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}",listener.local_addr().unwrap());
+        let mut credentials = Credentials { server:server.clone(), user:Some("alice".into()), account:Some("team".into()), device:None, access_token:"offline".into(), refresh_token:String::new() };
+        let response = json!({"protocol":6,"statistics_identity":{"account":"team","user":"alice"},"libraries":[{"_id":"lib","name":"Mine","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","state":"active","trigger":"one","revision":1,"content":{"version":1,"type":"plain_text","text":"One"}}]}],"accessible":["lib"]});
+        db.apply(&response,None).unwrap();
+        db.connection.execute("UPDATE libraries SET synced=0",[]).unwrap();
+        db.set_meta("detached",&json!([{"server":server,"account":"team","user":"alice","libraries":["lib"]}])).unwrap();
+        let edit = |text:&str| { db.edit(&db.editor("Mine").unwrap(),Some(0),Some(crate::config::Match{trigger:"one".into(),replace:text.into(),..Default::default()})).unwrap(); };
+        edit("Two");
+        let mut broken = response.clone();
+        broken["assets"] = json!([{"id":"a".repeat(64),"size":42}]);
+        let worker = std::thread::spawn(move || {
+            for (status,body) in [("200 OK",broken.to_string()),("503 Unavailable","{}".into())] {
+                let (mut stream,_) = listener.accept().unwrap();
+                let mut buffer = [0u8;4096];
+                let _ = stream.read(&mut buffer).unwrap();
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        assert!(sync.cycle_authenticated(&mut credentials).is_err());
+        worker.join().unwrap();
+        assert_eq!(db.detached_accounts().unwrap().len(),1);
+        assert!(!db.has_pending().unwrap());
+        edit("Three");
+        db.apply_pull(&response,&db.meta("statistics_identity").unwrap().unwrap()).unwrap();
+        assert_eq!(db.editor("Mine").unwrap().entries[0].replace,"Three");
+        assert_eq!(db.pending().unwrap()[0].1["body"]["changes"][0]["value"]["content"]["text"],"Three");
+    }
+
+    #[test]
+    fn stale_conflict_revision_or_library_stops_before_sending() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let sync = Sync::new(root.path().into(),directory.clone()).unwrap();
+        let db = Database::open(&directory).unwrap();
+        sync.secret(&Credentials { server:"http://127.0.0.1:9".into(),user:Some("alice".into()),account:Some("team".into()),device:None,access_token:"offline".into(),refresh_token:String::new() }).unwrap();
+        db.apply(&json!({"libraries":[{"_id":"new","name":"Current","revision":7,"state":"active","permissions":{"read":true,"edit":true},"records":[]}],"conflicts":[{"_id":"conflict","library":"new","snippet":"one"}]}),None).unwrap();
+        for (library,revision) in [("new",6),("old",7)] {
+            assert!(sync.resolve_conflict_as(None,"conflict",library,revision,"local",None).unwrap_err().to_string().contains("Library changed"));
+        }
+        assert_eq!(db.review_conflicts().unwrap().len(),1);
+    }
+
+    #[test]
     fn failed_asset_download_applies_only_server_restrictions() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("snippets");
         let sync = Sync::new(root.path().into(), directory.clone()).unwrap();
         let db = Database::open(&directory).unwrap();
-        let credentials = Credentials { server:"http://127.0.0.1:9".into(), access_token:"offline".into(), refresh_token:String::new(), account:None, device:None };
+        let credentials = Credentials { user:None, server:"http://127.0.0.1:9".into(), access_token:"offline".into(), refresh_token:String::new(), account:None, device:None };
         let library = |id: &str| json!({"_id":id,"name":id,"state":"active","revision":1,"permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":id,"state":"active","revision":1,"content":{"version":1,"type":"plain_text","text":id}}]});
         db.apply(&json!({"libraries":[library("lost"),library("purged"),library("retained")],"cursor":1}), None).unwrap();
         let mut response = json!({"protocol":6,"cursor":2,"accessible":["retained"],"purged":["purged"],"libraries":[library("retained")],"assets":[{"id":"a".repeat(64),"size":42}]});
@@ -790,14 +868,12 @@ mod tests {
         let server = "http://127.0.0.1:9";
         let response = |id: &str| json!({"protocol":6,"accessible":[id],"libraries":[{"_id":id,"name":id,"state":"active","revision":1,"permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":format!("snippet-{id}"),"trigger":id,"state":"active","revision":1,"content":{"version":1,"type":"plain_text","text":"Server"}}]}]});
         for id in ["first","second"] {
-            sync.secret(&Credentials { server:server.into(), access_token:"offline".into(), refresh_token:String::new(), account:Some(id.into()), device:None }).unwrap();
-            db.reconcile_detached(&response(id), server, Some(id)).unwrap();
-            db.apply(&response(id), None).unwrap();
+            sync.secret(&Credentials { user:Some("alice".into()), server:server.into(), access_token:"offline".into(), refresh_token:String::new(), account:Some(id.into()), device:None }).unwrap();
+            db.apply_pull(&response(id), &json!({"server":server,"account":id,"user":"alice"})).unwrap();
             sync.disconnect().unwrap();
             db.edit(&db.editor(id).unwrap(), Some(0), Some(crate::config::Match { trigger:id.into(), replace:"Offline".into(), ..Default::default() })).unwrap();
         }
-        db.reconcile_detached(&response("first"), server, Some("first")).unwrap();
-        db.apply(&response("first"), None).unwrap();
+        db.apply_pull(&response("first"), &json!({"server":server,"account":"first","user":"alice"})).unwrap();
         assert_eq!(db.editor("first").unwrap().entries[0].replace, "Offline");
         assert_eq!(db.pending().unwrap().len(), 1);
         assert_eq!(db.detached_accounts().unwrap()[0]["account"], "second");
@@ -808,7 +884,7 @@ mod tests {
     fn disconnect_succeeds_when_server_is_unavailable() {
         let root = tempfile::tempdir().unwrap(); let directory = root.path().join("snippets");
         let sync = Sync::new(root.path().into(), directory.clone()).unwrap();
-        sync.secret(&Credentials { server: "http://127.0.0.1:9".into(), access_token: "offline".into(), refresh_token: "offline".into(), account:Some("account-one".into()), device:Some("device-one".into()) }).unwrap();
+        sync.secret(&Credentials { user:None, server: "http://127.0.0.1:9".into(), access_token: "offline".into(), refresh_token: "offline".into(), account:Some("account-one".into()), device:Some("device-one".into()) }).unwrap();
 		let db=Database::open(&directory).unwrap();let id="0123456789abcdef01234567";db.apply(&json!({"libraries":[{"_id":id,"name":"Mine","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"One"},"revision":1,"state":"active","position":0}]}],"accessible":[id]}),None).unwrap();db.set_meta("cursor", &json!(42)).unwrap();
         let identity=json!({"server":"http://127.0.0.1:9","account":"account-one","user":"user"});db.queue_usage(&identity,&Database::usage_event(id,"snippet-0000000001",false,"copy","terminal",3)).unwrap();
         sync.disconnect().unwrap();
@@ -820,7 +896,7 @@ mod tests {
     }
 	#[test]
 	fn disconnect_cancels_pending_local_merge_without_removing_source() {
-		let root=tempfile::tempdir().unwrap();let directory=root.path().join("snippets");let sync=Sync::new(root.path().into(),directory.clone()).unwrap();sync.secret(&Credentials{server:"http://127.0.0.1:9".into(),access_token:"offline".into(),refresh_token:"offline".into(),account:Some("account".into()),device:Some("device".into())}).unwrap();let db=Database::open(&directory).unwrap();let destination="0123456789abcdef01234567";db.apply(&json!({"libraries":[{"_id":destination,"name":"Destination","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]}],"accessible":[destination]}),None).unwrap();let source=db.import("Recovered","matches: [{trigger: recovered, replace: Recovered}]").unwrap();assert!(db.merge(&source.id,destination).unwrap());assert!(db.pending_merge(&source.id).unwrap());sync.disconnect().unwrap();let db=Database::open(&directory).unwrap();assert_eq!(db.library(&source.id).unwrap()["state"],"active");assert_eq!(db.records(&source.id).unwrap().len(),1);assert!(!db.pending_merge(&source.id).unwrap());assert_eq!(db.connection.query_row("SELECT count(*) FROM recovery",[],|row|row.get::<_,i64>(0)).unwrap(),0);
+		let root=tempfile::tempdir().unwrap();let directory=root.path().join("snippets");let sync=Sync::new(root.path().into(),directory.clone()).unwrap();sync.secret(&Credentials{user:None,server:"http://127.0.0.1:9".into(),access_token:"offline".into(),refresh_token:"offline".into(),account:Some("account".into()),device:Some("device".into())}).unwrap();let db=Database::open(&directory).unwrap();let destination="0123456789abcdef01234567";db.apply(&json!({"libraries":[{"_id":destination,"name":"Destination","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]}],"accessible":[destination]}),None).unwrap();let source=db.import("Recovered","matches: [{trigger: recovered, replace: Recovered}]").unwrap();assert!(db.merge(&source.id,destination).unwrap());assert!(db.pending_merge(&source.id).unwrap());sync.disconnect().unwrap();let db=Database::open(&directory).unwrap();assert_eq!(db.library(&source.id).unwrap()["state"],"active");assert_eq!(db.records(&source.id).unwrap().len(),1);assert!(!db.pending_merge(&source.id).unwrap());assert_eq!(db.connection.query_row("SELECT count(*) FROM recovery",[],|row|row.get::<_,i64>(0)).unwrap(),0);
 	}
     #[test]
     fn idle_browser_connection_does_not_cancel_callback_listener() {
@@ -918,7 +994,7 @@ mod tests {
                 paths
             });
             let sync = Sync::new(root.path().into(), directory.clone()).unwrap();
-            sync.secret(&Credentials { server, access_token: "access".into(), refresh_token: "refresh".into(), account: Some("account".into()), device: Some("device".into()) }).unwrap();
+            sync.secret(&Credentials { user:None, server, access_token: "access".into(), refresh_token: "refresh".into(), account: Some("account".into()), device: Some("device".into()) }).unwrap();
             sync.cycle().unwrap();
             let paths = worker.join().unwrap();
             assert!(paths[1].contains("snippets/batch"));

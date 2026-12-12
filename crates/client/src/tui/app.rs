@@ -134,6 +134,7 @@ impl App {
         file_state.select(Some(0));
         let identity = Draft::identity(settings.config_dir())?;
         let db = Database::open(&store.directory)?;
+        db.restore_draft_identity(settings.config_dir(), &identity)?;
         let drafts = Draft::available(&store.directory, db.drafts(&identity)?)?;
         let sync_details = SyncDetails::load(&db)?;
         let draft_gate = !drafts.is_empty();

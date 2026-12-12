@@ -493,11 +493,11 @@ for(const os of ['macos','windows','linux'])test(`${os} authentication stays vis
 
 test('desktop conflict review renders both records and submits an edited merge incrementally',async()=>{
  const f=await Fixture.create();try{
-  let rows=[{_id:'conflict-one',library:'library-one',library_name:'My snippets',base:{trigger:'same',title:'Base',content:{version:1,type:'plain_text',text:'Base'}},local:{trigger:'same',title:'Local',content:{version:1,type:'plain_text',text:'Local'}},server:{trigger:'same',title:'Server',content:{version:1,type:'plain_text',text:'Server'}}}];
+  let rows=[{_id:'conflict-one',library:'library-one',base_revision:6,library_name:'My snippets',base:{trigger:'same',title:'Base',content:{version:1,type:'plain_text',text:'Base'}},local:{trigger:'same',title:'Local',content:{version:1,type:'plain_text',text:'Local'}},server:{trigger:'same',title:'Server',content:{version:1,type:'plain_text',text:'Server'}}}];
   const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='conflicts')return structuredClone(rows);if(name==='resolve_conflict'){f.calls.push({name,args});rows=[];return null;}return original(name,args);};
   await f.panel.refreshConflicts();const section=f.dom.window.document.querySelector('#conflict-section');assert.equal(section.hidden,false);const row=section.querySelector('[data-id="conflict-one"]');row.querySelector('.conflict-open').click();assert.match(row.querySelector('.conflict-local').textContent,/Local/);assert.match(row.querySelector('.conflict-server').textContent,/Server/);
-	  row.querySelector('.conflict-body').value='Merged';await f.panel.resolveConflict(row,row.querySelector('.conflict-form button[type="submit"]'));
-  const call=f.calls.findLast(call=>call.name==='resolve_conflict');assert.equal(call.args.choice,'merged');assert.equal(call.args.value.content.text,'Merged');assert.equal(section.querySelector('[data-id="conflict-one"]'),null);assert.equal(section.hidden,true);
+	  rows[0].library='library-two';rows[0].base_revision=7;await f.panel.refreshConflicts();row.querySelector('.conflict-body').value='Merged';await f.panel.resolveConflict(row,row.querySelector('.conflict-form button[type="submit"]'));
+  const call=f.calls.findLast(call=>call.name==='resolve_conflict');assert.equal(call.args.baseLibrary,'library-one');assert.equal(call.args.baseRevision,6);assert.equal(call.args.choice,'merged');assert.equal(call.args.value.content.text,'Merged');assert.equal(section.querySelector('[data-id="conflict-one"]'),null);assert.equal(section.hidden,true);
  }finally{f.dom.window.close();}
 });
 

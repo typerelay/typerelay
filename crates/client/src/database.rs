@@ -170,6 +170,27 @@ impl Database {
         let text: String = self.connection.query_row("SELECT data FROM libraries WHERE id=?1", [id], |row| row.get(0))?;
         Ok(serde_json::from_str(&text)?)
     }
+    pub fn review_conflicts(&self) -> Result<Vec<Value>> {
+        let transaction = if self.connection.is_autocommit() { Some(self.connection.unchecked_transaction()?) } else { None };
+        let mut conflicts = Vec::new();
+        // Review the canonical record and its revision together, before any pending edits are overlaid.
+        let mut read = self.connection.prepare("SELECT COALESCE(b.data,l.data),b.id IS NOT NULL,s.data FROM libraries l
+            LEFT JOIN base_libraries b ON b.id=l.id LEFT JOIN base_snippets s ON s.library=b.id AND s.id=?2
+            WHERE l.id=?1 AND json_extract(l.data,'$.permissions.edit')=1 AND json_extract(l.data,'$.permissions.read')=1")?;
+        for mut conflict in self.meta("conflicts")?.and_then(|value| value.as_array().cloned()).unwrap_or_default() {
+            let info = read.query_row(params![conflict["library"].as_str(), conflict["snippet"].as_str()], |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?,row.get::<_,Option<String>>(2)?))).optional()?;
+            let Some((library, canonical, record)) = info else { continue; };
+            let library: Value = serde_json::from_str(&library)?;
+            if canonical {
+                conflict["server"] = record.map(|text| serde_json::from_str::<Value>(&text)).transpose()?.filter(|record| record["state"] == "active").unwrap_or(Value::Null);
+            }
+            conflict["library_name"] = library["name"].clone();
+            conflict["base_revision"] = library["revision"].clone();
+            conflicts.push(conflict);
+        }
+        if let Some(transaction) = transaction { transaction.commit()?; }
+        Ok(conflicts)
+    }
     pub fn records(&self, id: &str) -> Result<Vec<Value>> {
         let mut statement = self.connection.prepare("SELECT data FROM snippets WHERE library=?1 ORDER BY CAST(json_extract(data,'$.position') AS INTEGER),id")?;
         statement.query_map([id], |row| row.get::<_, String>(0))?.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
@@ -190,7 +211,27 @@ impl Database {
     }
     pub fn synced(&self, id: &str) -> Result<bool> { Ok(self.connection.query_row("SELECT synced FROM libraries WHERE id=?1", [id], |row| row.get(0))?) }
 	fn sync_value(record:&Value)->Option<Value>{(record["state"]=="active").then(||json!({"trigger":record["trigger"],"title":record.get("title").cloned().unwrap_or(Value::Null),"content":record["content"]}))}
-	fn preserve_collision(&self,id:&str)->Result<()> {let replacement=Uuid::new_v4().to_string();self.remap(id,&replacement)?;let mut library=self.library(&replacement)?;library["_id"]=json!(replacement);self.connection.execute("UPDATE libraries SET data=?2,synced=0,version=version+1 WHERE id=?1",params![replacement,library.to_string()])?;Ok(())}
+    fn detached_snippets(&self, id: &str) -> Result<Vec<(String,String)>> {
+        // Include copies moved into a separate local library while disconnected.
+        let mut records = self.connection.prepare("SELECT id,library FROM snippets WHERE library=?1 OR id IN (SELECT id FROM base_snippets WHERE library=?1)")?;
+        Ok(records.query_map([id], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+    fn preserve_collision(&self, id: &str, replacements: &mut std::collections::BTreeMap<String,String>, rekeyed: &mut std::collections::BTreeSet<String>) -> Result<()> {
+        // Snippet IDs are global in SQLite. A new library ID alone cannot isolate a restored server copy.
+        for (snippet, library) in self.detached_snippets(id)? {
+            if !rekeyed.contains(&snippet) {
+                let replacement = self.rekey_detached_move(&snippet, &library)?;
+                rekeyed.insert(replacement.clone());
+                replacements.insert(snippet, replacement);
+            }
+        }
+        self.connection.execute("DELETE FROM base_snippets WHERE library=?1", [id])?;
+        self.connection.execute("DELETE FROM base_libraries WHERE id=?1", [id])?;
+        let replacement = Uuid::new_v4().to_string();
+        self.remap(id, &replacement)?;
+        self.connection.execute("UPDATE libraries SET synced=0,version=version+1 WHERE id=?1", [&replacement])?;
+        Ok(())
+    }
 	fn finish_local_merge(&self,id:&str)->Result<()> {let mut library=self.library(id)?;if library["state"]!="active"{return Ok(());}Self::mark_trash(&mut library,true);library["revision"]=json!(library["revision"].as_i64().unwrap_or(0)+1);self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1",params![id,library.to_string()])?;Ok(())}
     fn rekey_detached_move(&self, snippet: &str, destination: &str) -> Result<String> {
         // The server keeps the original ID. Preserve the independent local move before applying its record.
@@ -198,8 +239,8 @@ impl Database {
         self.connection.execute("UPDATE snippets SET id=?2,data=json_set(data,'$.id',?2) WHERE id=?1", params![snippet,replacement])?;
         self.connection.execute("UPDATE snippet_assets SET snippet=?2 WHERE snippet=?1", params![snippet,replacement])?;
         self.connection.execute("UPDATE tui_drafts SET data=json_set(data,'$.file.ids[0]',?2) WHERE json_extract(data,'$.file.id')=?3 AND json_extract(data,'$.file.ids[0]')=?1", params![snippet,replacement,destination])?;
-        self.connection.execute("UPDATE tui_drafts SET data=json_set(data,'$.origin_snippet',?2) WHERE json_extract(data,'$.origin_library')=?3 AND json_extract(data,'$.origin_snippet')=?1", params![snippet,replacement,destination])?;
-        self.connection.execute("UPDATE recovery SET snippet=?2 WHERE snippet=?1 AND library=?3", params![snippet,replacement,destination])?;
+        self.connection.execute("UPDATE tui_drafts SET data=json_set(data,'$.origin_snippet',?2) WHERE json_extract(data,'$.origin_snippet')=?1", params![snippet,replacement])?;
+        self.connection.execute("UPDATE recovery SET snippet=?2 WHERE snippet=?1", params![snippet,replacement])?;
         Ok(replacement)
     }
     fn remap_pending_snippets(&self, last_seq: i64, replacements: &std::collections::BTreeMap<String, String>) -> Result<()> {
@@ -228,34 +269,63 @@ impl Database {
             _ => Vec::new(),
         })
     }
-    pub fn reconcile_detached(&self, response: &Value, server: &str, account: Option<&str>) -> Result<()> {
+    fn same_actor(group: &Value, identity: &Value) -> bool {
+        ["server","account","user"].iter().all(|key| identity[*key].is_string() && group[*key] == identity[*key])
+    }
+    pub(crate) fn apply_pull(&self, response: &Value, identity: &Value) -> Result<()> {
         let mut detached = self.detached_accounts()?;
-        if detached.is_empty() { return Ok(()); }
-        let remotes: std::collections::BTreeSet<_> = response["libraries"].as_array().into_iter().flatten().filter_map(|library| library["_id"].as_str()).collect();
+        if detached.is_empty() || ["libraries","purged","tombstones"].iter().all(|key| response[*key].as_array().is_none_or(Vec::is_empty)) { return self.apply(response, None); }
+        let remotes: std::collections::BTreeMap<_,_> = response["libraries"].as_array().into_iter().flatten().filter_map(|library| Some((library["_id"].as_str()?,library))).collect();
+        let purged: std::collections::BTreeSet<_> = response["tombstones"].as_array().into_iter().flatten().filter_map(|record| record["id"].as_str()).collect();
+        let purged_libraries: std::collections::BTreeSet<_> = response["purged"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let incoming: std::collections::BTreeSet<_> = remotes.values().flat_map(|row| row["records"].as_array().into_iter().flatten()).filter_map(|record| record["id"].as_str()).chain(purged.iter().copied()).collect();
         let mut matched = Vec::new();
         let mut collisions = Vec::new();
         for group in &mut detached {
-            let same_account = group["server"] == server && group["account"].as_str().is_none_or(|stored| account == Some(stored));
+            let same_user = Self::same_actor(group, identity);
             let Some(ids) = group["libraries"].as_array_mut() else { continue; };
-            ids.retain(|id| {
-                let Some(id) = id.as_str().filter(|id| remotes.contains(id)) else { return true; };
-                if same_account { matched.push(id.to_owned()); } else { collisions.push(id.to_owned()); }
-                false
-            });
+            let mut remaining = Vec::new();
+            for value in ids.drain(..) {
+                let id = value.as_str().context("Invalid detached library ID")?;
+                if same_user && remotes.contains_key(id) { matched.push(id.to_owned()); }
+                else if !same_user && (remotes.contains_key(id) || purged_libraries.contains(id) || (!incoming.is_empty() && self.detached_snippets(id)?.iter().any(|(key,_)| incoming.contains(key.as_str())))) {
+                    collisions.push(id.to_owned());
+                } else { remaining.push(value); }
+            }
+            *ids = remaining;
         }
-        if matched.is_empty() && collisions.is_empty() { return Ok(()); }
+        if matched.is_empty() && collisions.is_empty() { return self.apply(response, None); }
         detached.retain(|group| group["libraries"].as_array().is_some_and(|ids| !ids.is_empty()));
-		let backup=self.directory.parent().context("Missing configuration directory")?.join("backups").join(format!("reconnect-{}",Uuid::new_v4()));
-		fs::create_dir_all(&backup)?;self.connection.backup(rusqlite::MAIN_DB,backup.join("typerelay.sqlite"),rusqlite::backup::NO_PROGRESS)?;
-		let transaction=rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
-		let purged: std::collections::BTreeSet<_> = response["tombstones"].as_array().into_iter().flatten().filter_map(|record| record["id"].as_str()).collect();
+        let backup = self.directory.parent().context("Missing configuration directory")?.join("backups").join(format!("reconnect-{}",Uuid::new_v4()));
+        fs::create_dir_all(&backup)?;
+        self.connection.backup(rusqlite::MAIN_DB,backup.join("typerelay.sqlite"),rusqlite::backup::NO_PROGRESS)?;
+        let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
         let last_seq = self.latest_pending_seq()?;
         let mut statement = self.connection.prepare("SELECT DISTINCT json_extract(entry.value,'$.id') FROM outbox, json_each(operation,'$.body.snippets') entry WHERE json_extract(operation,'$.kind')='create' AND json_type(entry.value,'$.id')='text'")?;
         let enrolling = statement.query_map([], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
         let mut replacements = std::collections::BTreeMap::new();
         let mut moved = std::collections::BTreeSet::new();
+        let mut rekeyed = std::collections::BTreeSet::new();
+        let mut advances = std::collections::BTreeMap::<String,i64>::new();
+        let mut trash = Vec::new();
         for id in collisions {
-            self.preserve_collision(&id)?;
+            self.preserve_collision(&id, &mut replacements, &mut rekeyed)?;
+        }
+        // Restore before edits and moves. Trash after them, using the expected revision after our own writes.
+        for id in &matched {
+            let local = self.library(id)?;
+            let remote = remotes[id.as_str()];
+            let base: Option<String> = self.connection.query_row("SELECT data FROM base_libraries WHERE id=?1", [id], |row| row.get(0)).optional()?;
+            let Some(base) = base else { continue; };
+            let base: Value = serde_json::from_str(&base)?;
+            if local["state"] == base["state"] || local["state"] == remote["state"] { continue; }
+            let action = match local["state"].as_str() { Some("active") => "restore", Some("trashed") => "trash", _ => continue };
+            if remote["revision"] != base["revision"] || remote["permissions"]["manage"] != true {
+                self.write_last_failure(&format!("{} changed while disconnected. Review the library before trying to {action} it again.", local["name"].as_str().unwrap_or("Library")), &[])?;
+                continue;
+            }
+            let op = json!({"kind":"trash","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"action":action,"target":{"type":"library","id":id,"library":id,"revision":base["revision"]}}});
+            if action == "restore" { self.queue(&op)?; } else { trash.push(op); }
         }
         {
             let mut bases = std::collections::BTreeMap::new();
@@ -290,13 +360,15 @@ impl Database {
                     item["value"] = Self::sync_value(local).unwrap();
                 }
                 self.queue(&json!({"kind":"batch","library":source,"records":[base],"body":{"operation_id":Uuid::new_v4().to_string(),"action":"move","source_library":source,"destination_library":destination,"items":[item]}}))?;
+                *advances.entry(source.clone()).or_default() += 1;
+                *advances.entry(destination.clone()).or_default() += 1;
                 moved.insert(id.clone());
             }
         }
         for id in &matched {
             let base_library: Option<String> = self.connection.query_row("SELECT data FROM base_libraries WHERE id=?1", [id], |row| row.get(0)).optional()?;
             let Some(base_library) = base_library else {
-                self.preserve_collision(id)?;
+                self.preserve_collision(id, &mut replacements, &mut rekeyed)?;
                 continue;
             };
             let base_library: Value = serde_json::from_str(&base_library)?;
@@ -314,12 +386,18 @@ impl Database {
 			for record in bases.iter().chain(locals.iter()){if let Some(record_id)=record["id"].as_str(){record_ids.insert(record_id.to_owned());}}
 			let mut changes=Vec::new();
 			for record_id in record_ids {if moved.contains(&record_id)||purged.contains(record_id.as_str()){continue;}let base=bases.iter().find(|record|record["id"]==record_id);let local=locals.iter().find(|record|record["id"]==record_id);let base_value=base.and_then(Self::sync_value);let local_value=local.and_then(Self::sync_value);if base_value==local_value{continue;}changes.push(json!({"id":record_id,"base_revision":base.and_then(|record|record["revision"].as_i64()),"base":base.cloned().unwrap_or(Value::Null),"value":local_value}));}
-			if !changes.is_empty(){self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":base_library["revision"],"changes":changes}}))?;}
+			if !changes.is_empty(){*advances.entry(id.clone()).or_default() += 1;self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":base_library["revision"],"changes":changes}}))?;}
 		}
+        for mut op in trash {
+            let count = advances.get(op["library"].as_str().unwrap()).copied().unwrap_or(0);
+            let revision = op["body"]["target"]["revision"].as_i64().context("Missing Trash revision")?;
+            op["body"]["target"]["revision"] = json!(revision + count);
+            self.queue(&op)?;
+        }
         self.remap_pending_snippets(last_seq, &replacements)?;
         self.set_meta("detached", &Value::Array(detached))?;
         self.set_meta("last_reconnect_backup", &json!(backup))?;
-		transaction.commit()?;Ok(())
+        self.commit_snapshot(transaction, response, None)
 	}
     pub fn entries(records: &[Value]) -> Result<Vec<Match>> {
         records.iter().filter(|entry| entry["state"] == "active").map(|entry| {
@@ -1002,6 +1080,7 @@ impl Database {
         self.connection.execute("UPDATE tui_drafts SET data=json_set(data,'$.origin_library',?2) WHERE json_extract(data,'$.origin_library')=?1",params![old,new])?;
         self.connection.execute("UPDATE tui_drafts SET data=json_set(data,'$.file.id',?2) WHERE json_extract(data,'$.file.id')=?1",params![old,new])?;
         self.connection.execute("UPDATE tui_drafts SET data=json_set(data,'$.destination',?2) WHERE json_extract(data,'$.destination')=?1",params![old,new])?;
+        self.connection.execute("UPDATE recovery SET library=?2 WHERE library=?1", params![old,new])?;
         self.connection.execute("UPDATE base_libraries SET id=?2 WHERE id=?1", params![old,new])?;
         self.connection.execute("UPDATE base_snippets SET library=?2 WHERE library=?1", params![old,new])?;
         self.connection.execute("UPDATE usage_events SET event=json_set(event,'$.library',?2) WHERE json_extract(event,'$.library')=?1", params![old,new])?;
@@ -1262,7 +1341,21 @@ impl Database {
     }
     fn apply_server_removals(&self, response: &Value, admission_failed: bool) -> Result<Vec<(i64, Value)>> {
         let mut tombstoned = std::collections::BTreeSet::new();
-        let purged: std::collections::BTreeSet<_> = response["purged"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        // Failed admission rolls back collision remapping. A different actor's purge must
+        // not visit the detached originals while we wait for a successful retry.
+        let mut protected = std::collections::BTreeSet::new();
+        let mut protected_snippets = std::collections::BTreeSet::new();
+        if admission_failed {
+            let identity = self.meta("statistics_identity")?.unwrap_or(Value::Null);
+            for group in self.detached_accounts()? {
+                if Self::same_actor(&group, &identity) { continue; }
+                for library in group["libraries"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    protected.insert(library.to_owned());
+                    protected_snippets.extend(self.detached_snippets(library)?.into_iter().map(|(id,_)|id));
+                }
+            }
+        }
+        let purged: std::collections::BTreeSet<_> = response["purged"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|id| !protected.contains(*id)).collect();
         // A declined snapshot may still confirm that a moved snippet survived outside a purged library.
         let destinations: std::collections::BTreeMap<_,_> = if admission_failed {
             response.get("library").into_iter().chain(response["libraries"].as_array().into_iter().flatten())
@@ -1298,6 +1391,7 @@ impl Database {
         for record in response["tombstones"].as_array().into_iter().flatten() {
             let library = record["library"].as_str().context("Missing tombstone library")?;
             let id = record["id"].as_str().context("Missing tombstone ID")?;
+            if protected.contains(library) || protected_snippets.contains(id) { continue; }
             self.apply_snippet_tombstone(library, id, &record["revision"])?;
             tombstoned.insert(id.to_owned());
         }
@@ -1385,14 +1479,19 @@ impl Database {
         Ok(())
     }
     pub fn apply(&self, response: &Value, ack: Option<(i64, &Value)>) -> Result<()> {
-        let result = self.apply_snapshot(response, ack);
-        if result.as_ref().is_err_and(|error| error.is::<SnapshotLimit>()) {
-            self.apply_restrictions(response)?;
+        let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
+        self.commit_snapshot(transaction, response, ack)
+    }
+    fn commit_snapshot(&self, transaction: rusqlite::Transaction<'_>, response: &Value, ack: Option<(i64, &Value)>) -> Result<()> {
+        if let Err(error) = self.apply_snapshot(response, ack) {
+            transaction.rollback()?;
+            if error.is::<SnapshotLimit>() { self.apply_restrictions(response)?; }
+            return Err(error);
         }
-        result
+        transaction.commit()?;
+        Ok(())
     }
     fn apply_snapshot(&self, response: &Value, ack: Option<(i64, &Value)>) -> Result<()> {
-        let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
 		let mut merged_source=None;
         if let Some(rows)=response["personal_abbreviations"].as_array() {
             let mut stored=self.meta("personal_abbreviations")?.and_then(|value|value.as_array().cloned()).unwrap_or_default();
@@ -1432,7 +1531,6 @@ impl Database {
         self.validated_snapshot()?;
         if let Some(conflicts) = response.get("conflicts") && conflicts.as_array().is_some_and(|rows| rows.is_empty() || rows[0].is_object()) { self.set_meta("conflicts", conflicts)?; }
         if let Some(cursor) = response.get("cursor") { self.set_meta("cursor", cursor)?; }
-        transaction.commit()?;
         Ok(())
     }
     pub fn reconcile_legacy(&self, name: &str, remote: &Value, source: &str, versions: &Value) -> Result<()> {
@@ -2114,14 +2212,132 @@ mod tests {
         db.enroll("Offline").unwrap();
         assert_eq!(db.next_pending().unwrap().unwrap().1["body"]["snippets"].as_array().unwrap().len(), 2);
     }
+    fn disconnected(db: &Database) -> (Value, Value) {
+        let identity = json!({"server":"https://app.example.test","account":"team","user":"alice"});
+        let response = json!({"protocol":6,"cursor":3,"accessible":["source"],"libraries":[{"_id":"source","name":"Source","revision":3,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","trigger":"one","content":{"version":1,"type":"plain_text","text":"One"},"revision":1,"state":"active","position":0}]}]});
+        db.apply(&response,None).unwrap();
+        db.connection.execute("UPDATE libraries SET synced=0", []).unwrap();
+        let mut detached = identity.clone();
+        detached["libraries"] = json!(["source"]);
+        db.set_meta("detached",&json!([detached])).unwrap();
+        db.set_meta("statistics_identity",&identity).unwrap();
+        (identity,response)
+    }
+
+    #[test]
+    fn rejected_reconnect_rolls_back_queue_and_retains_next_offline_edit() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let (identity,response) = disconnected(&db);
+        db.edit(&db.editor("Source").unwrap(),Some(0),Some(Fixture::entry("one","Two"))).unwrap();
+        let mut rejected = response.clone();
+        for i in 0..256 {
+            rejected["libraries"].as_array_mut().unwrap().push(json!({"_id":format!("extra-{i}"),"name":format!("Extra {i}"),"state":"active","records":[],"permissions":{"read":true}}));
+            rejected["accessible"].as_array_mut().unwrap().push(json!(format!("extra-{i}")));
+        }
+        assert!(db.apply_pull(&rejected,&identity).unwrap_err().is::<SnapshotLimit>());
+        assert_eq!(db.detached_accounts().unwrap().len(),1);
+        assert!(!db.synced("source").unwrap());
+        assert!(!db.has_pending().unwrap());
+        db.edit(&db.editor("Source").unwrap(),Some(0),Some(Fixture::entry("one","Three"))).unwrap();
+        db.apply_pull(&response,&identity).unwrap();
+        assert_eq!(db.editor("Source").unwrap().entries[0].replace,"Three");
+        assert_eq!(db.pending().unwrap()[0].1["body"]["changes"][0]["value"]["content"]["text"],"Three");
+    }
+
+    #[test]
+    fn reconnect_never_publishes_a_teammates_or_unverified_offline_edits() {
+        for moved in [false,true] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let (mut identity,response) = disconnected(&db);
+            let entry = Fixture::entry("one","Offline");
+            if moved {
+                let local = db.create("Personal").unwrap();
+                db.edit_move(&db.editor("Source").unwrap(),0,entry.clone(),&local.id).unwrap();
+                identity["user"] = json!("bob");
+            } else {
+                db.set_meta("detached",&json!({"server":identity["server"],"account":"team","libraries":["source"]})).unwrap();
+            }
+            let name = if moved { "Personal" } else { "Source" };
+            let local = db.editor(name).unwrap();
+            db.edit(&local,Some(0),Some(entry.clone())).unwrap();
+            let draft = crate::drafts::Draft::new(&local,Some(0),entry.clone(),None);
+            db.put_draft(&Value::Null,&draft,None).unwrap();
+            db.recover(&local.id,Some(&local.ids[0]),&entry.value(),"Offline").unwrap();
+            db.set_meta("statistics_identity",&identity).unwrap();
+            db.apply_restrictions(&json!({"purged":["source"],"tombstones":[{"library":"source","id":local.ids[0],"revision":4}]})).unwrap();
+            assert_eq!(db.editor(name).unwrap().entries[0].replace,"Offline");
+            db.apply_pull(&response,&identity).unwrap();
+            assert!(!db.has_pending().unwrap());
+            let kept = db.editor(name).unwrap();
+            assert!(!db.synced(&kept.id).unwrap());
+            assert_eq!(kept.entries[0].replace,"Offline");
+            assert_ne!(kept.ids[0],local.ids[0]);
+            assert_eq!(db.editor_id("source").unwrap().entries[0].replace,"One");
+            assert_eq!(db.drafts(&Value::Null).unwrap()[0].file.ids,kept.ids);
+            let recovered = &db.recovery().unwrap()[0];
+            assert_eq!(recovered["library"],kept.id);
+            assert_eq!(recovered["snippet"],kept.ids[0]);
+        }
+    }
+
+    #[test]
+    fn disconnected_trash_and_restore_use_the_reviewed_library_revision() {
+        for (restore,edited,stale) in [(false,false,false),(false,true,false),(false,false,true),(true,false,false)] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let (identity,mut response) = disconnected(&db);
+            let action = if restore { "restore" } else { "trash" };
+            if restore {
+                let remote = &mut response["libraries"][0];
+                remote["state"] = json!("trashed");
+                remote["expires_at"] = json!((Utc::now() + Duration::days(5)).to_rfc3339());
+                db.apply(&response,None).unwrap();
+                db.connection.execute("UPDATE libraries SET synced=0", []).unwrap();
+            }
+            if edited { db.edit(&db.editor("Source").unwrap(),Some(0),Some(Fixture::entry("one","Two"))).unwrap(); }
+            let revision = db.library("source").unwrap()["revision"].clone();
+            db.trash_action(&json!({"type":"library","library":"source","id":"source","revision":revision}),action).unwrap();
+            if stale { response["libraries"][0]["revision"] = json!(4); }
+            db.apply_pull(&response,&identity).unwrap();
+            if stale {
+                assert!(!db.has_pending().unwrap());
+                assert_eq!(db.library("source").unwrap()["state"],"active");
+                assert!(db.meta("last_failure").unwrap().unwrap().to_string().contains("changed while disconnected"));
+            } else {
+                let pending = db.pending().unwrap();
+                let op = &pending.last().unwrap().1;
+                assert_eq!(op["body"]["action"],action);
+                assert_eq!(op["body"]["target"]["revision"],revision);
+                assert_eq!(db.library("source").unwrap()["state"],if restore {"active"} else {"trashed"});
+            }
+        }
+    }
+
+    #[test]
+    fn conflict_review_uses_the_current_server_version_and_omits_revoked_rows() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let (identity,mut response) = disconnected(&db);
+        response["conflicts"] = json!([{"_id":"one","library":"source","snippet":"snippet-0000000001","server":{"title":"Old"}},{"_id":"two","library":"gone"}]);
+        db.apply_pull(&response,&identity).unwrap();
+        db.edit(&db.editor("Source").unwrap(),Some(0),Some(Fixture::entry("one","Queued"))).unwrap();
+        let rows = db.review_conflicts().unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["base_revision"],3);
+        assert_eq!(rows[0]["server"]["content"]["text"],"One");
+        response["libraries"][0]["records"][0]["state"] = json!("trashed");
+        db.apply(&response,None).unwrap();
+        assert!(db.review_conflicts().unwrap()[0]["server"].is_null());
+        response["libraries"][0]["permissions"]["edit"] = json!(false);
+        db.apply(&response,None).unwrap();
+        assert!(db.review_conflicts().unwrap().is_empty());
+    }
 	#[test]
 	fn detached_reconnect_backs_up_and_overlays_local_edits_on_new_server_base() {
 		let fixture=Fixture::new();let db=fixture.db();let id="0123456789abcdef01234567";
 		let original=json!({"_id":id,"name":"Mine","revision":3,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"One"},"revision":1,"state":"active","position":0},{"id":"snippet-0000000002","trigger":"two","title":"","content":{"version":1,"type":"plain_text","text":"Two"},"revision":1,"state":"active","position":1}]});
-		db.apply(&json!({"libraries":[original],"accessible":[id]}),None).unwrap();db.connection.execute("UPDATE libraries SET synced=0 WHERE id=?1",[id]).unwrap();db.set_meta("detached",&json!({"server":"https://app.example.test","account":"account-one","libraries":[id]})).unwrap();
+		db.apply(&json!({"libraries":[original],"accessible":[id]}),None).unwrap();db.connection.execute("UPDATE libraries SET synced=0 WHERE id=?1",[id]).unwrap();db.set_meta("detached",&json!({"server":"https://app.example.test","user":"alice","account":"account-one","libraries":[id]})).unwrap();
 		let file=db.editor("Mine").unwrap();db.edit(&file,Some(0),Some(Fixture::entry("one","Local one"))).unwrap();assert!(db.pending().unwrap().is_empty());
 		let remote=json!({"_id":id,"name":"Mine","revision":4,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"One"},"revision":1,"state":"active","position":0},{"id":"snippet-0000000002","trigger":"two","title":"","content":{"version":1,"type":"plain_text","text":"Server two"},"revision":2,"state":"active","position":1}]});let response=json!({"libraries":[remote],"accessible":[id],"cursor":4});
-		db.reconcile_detached(&response,"https://app.example.test",Some("account-one")).unwrap();assert_eq!(db.pending().unwrap().len(),1);let backup=PathBuf::from(db.meta("last_reconnect_backup").unwrap().unwrap().as_str().unwrap());
+		db.apply_pull(&response, &json!({"server":"https://app.example.test","user":"alice","account":"account-one"})).unwrap();assert_eq!(db.pending().unwrap().len(),1);let backup=PathBuf::from(db.meta("last_reconnect_backup").unwrap().unwrap().as_str().unwrap());
 		let restored=Database::open(&backup).unwrap();
 		let integrity:String=restored.connection.query_row("PRAGMA integrity_check",[],|row|row.get(0)).unwrap();
 		assert_eq!(integrity,"ok");
@@ -2129,15 +2345,15 @@ mod tests {
 		assert_eq!(entries[0].replace,"Local one");
 		assert_eq!(entries[1].replace,"Two");
 		assert!(restored.pending().unwrap().is_empty());
-		db.apply(&response,None).unwrap();let entries=db.editor("Mine").unwrap().entries;assert_eq!(entries[0].replace,"Local one");assert_eq!(entries[1].replace,"Server two");
+		let entries=db.editor("Mine").unwrap().entries;assert_eq!(entries[0].replace,"Local one");assert_eq!(entries[1].replace,"Server two");
 	}
 	#[test]
 	fn detached_library_from_another_account_is_preserved_as_independent_local_data() {
-		let fixture=Fixture::new();let db=fixture.db();let id="0123456789abcdef01234567";let original=json!({"_id":id,"name":"Mine","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"Local"},"revision":1,"state":"active","position":0}]});db.apply(&json!({"libraries":[original],"accessible":[id]}),None).unwrap();db.connection.execute("UPDATE libraries SET synced=0 WHERE id=?1",[id]).unwrap();db.set_meta("detached",&json!({"server":"https://app.example.test","account":"old-account","libraries":[id]})).unwrap();let remote=json!({"_id":id,"name":"Mine","revision":2,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000002","trigger":"two","title":"","content":{"version":1,"type":"plain_text","text":"Remote"},"revision":1,"state":"active","position":0}]});let response=json!({"libraries":[remote],"accessible":[id]});db.reconcile_detached(&response,"https://app.example.test",Some("new-account")).unwrap();db.apply(&response,None).unwrap();let libraries=db.libraries().unwrap();assert_eq!(libraries.len(),2);assert_eq!(db.snapshot().unwrap().len(),2);assert_eq!(libraries.iter().filter(|library|db.synced(library["_id"].as_str().unwrap()).unwrap()).count(),1);
+		let fixture=Fixture::new();let db=fixture.db();let id="0123456789abcdef01234567";let original=json!({"_id":id,"name":"Mine","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000001","trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"Local"},"revision":1,"state":"active","position":0}]});db.apply(&json!({"libraries":[original],"accessible":[id]}),None).unwrap();db.connection.execute("UPDATE libraries SET synced=0 WHERE id=?1",[id]).unwrap();db.set_meta("detached",&json!({"server":"https://app.example.test","user":"alice","account":"old-account","libraries":[id]})).unwrap();let remote=json!({"_id":id,"name":"Mine","revision":2,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":"snippet-0000000002","trigger":"two","title":"","content":{"version":1,"type":"plain_text","text":"Remote"},"revision":1,"state":"active","position":0}]});let response=json!({"libraries":[remote],"accessible":[id]});db.apply_pull(&response, &json!({"server":"https://app.example.test","user":"alice","account":"new-account"})).unwrap();let libraries=db.libraries().unwrap();assert_eq!(libraries.len(),2);assert_eq!(db.snapshot().unwrap().len(),2);assert_eq!(libraries.iter().filter(|library|db.synced(library["_id"].as_str().unwrap()).unwrap()).count(),1);
 	}
 	#[test]
 	fn detached_reconnect_replays_a_local_move_as_one_revisioned_batch() {
-		let fixture=Fixture::new();let db=fixture.db();let source="0123456789abcdef01234567";let destination="1123456789abcdef01234567";let record=json!({"id":"snippet-0000000001","trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"One"},"revision":1,"state":"active","position":0});let source_remote=json!({"_id":source,"name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record]});let destination_remote=json!({"_id":destination,"name":"Destination","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]});db.apply(&json!({"libraries":[source_remote,destination_remote],"accessible":[source,destination]}),None).unwrap();db.connection.execute("UPDATE libraries SET synced=0",[]).unwrap();db.set_meta("detached",&json!({"server":"https://app.example.test","account":"account-one","libraries":[source,destination]})).unwrap();let file=db.editor("Source").unwrap();let items=db.batch_items(&file,&file.ids).unwrap();db.batch(source,Some(destination),&items).unwrap();let response=json!({"libraries":[source_remote,destination_remote],"accessible":[source,destination]});db.reconcile_detached(&response,"https://app.example.test",Some("account-one")).unwrap();let pending=db.pending().unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0].1["kind"],"batch");assert_eq!(pending[0].1["body"]["destination_library"],destination);db.apply(&response,None).unwrap();assert!(db.editor("Source").unwrap().entries.is_empty());assert_eq!(db.editor("Destination").unwrap().entries[0].trigger,"one");
+		let fixture=Fixture::new();let db=fixture.db();let source="0123456789abcdef01234567";let destination="1123456789abcdef01234567";let record=json!({"id":"snippet-0000000001","trigger":"one","title":"","content":{"version":1,"type":"plain_text","text":"One"},"revision":1,"state":"active","position":0});let source_remote=json!({"_id":source,"name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record]});let destination_remote=json!({"_id":destination,"name":"Destination","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]});db.apply(&json!({"libraries":[source_remote,destination_remote],"accessible":[source,destination]}),None).unwrap();db.connection.execute("UPDATE libraries SET synced=0",[]).unwrap();db.set_meta("detached",&json!({"server":"https://app.example.test","user":"alice","account":"account-one","libraries":[source,destination]})).unwrap();let file=db.editor("Source").unwrap();let items=db.batch_items(&file,&file.ids).unwrap();db.batch(source,Some(destination),&items).unwrap();let response=json!({"libraries":[source_remote,destination_remote],"accessible":[source,destination]});db.apply_pull(&response, &json!({"server":"https://app.example.test","user":"alice","account":"account-one"})).unwrap();let pending=db.pending().unwrap();assert_eq!(pending.len(),1);assert_eq!(pending[0].1["kind"],"batch");assert_eq!(pending[0].1["body"]["destination_library"],destination);assert!(db.editor("Source").unwrap().entries.is_empty());assert_eq!(db.editor("Destination").unwrap().entries[0].trigger,"one");
 	}
     #[test]
     fn detached_reconnect_preserves_edited_moves_into_local_libraries() {
@@ -2149,7 +2365,7 @@ mod tests {
             let response = json!({"libraries":[remote],"accessible":[source]});
             db.apply(&response, None).unwrap();
             db.connection.execute("UPDATE libraries SET synced=0", []).unwrap();
-            db.set_meta("detached", &json!({"server":"https://app.example.test","account":"one","libraries":[source]})).unwrap();
+            db.set_meta("detached", &json!({"server":"https://app.example.test","user":"alice","account":"one","libraries":[source]})).unwrap();
             let local = db.create("Private").unwrap();
             let asset = "a".repeat(64);
             db.put_asset(&json!({"id":asset,"mime_type":"image/png","source_urls":[]}), b"image", false).unwrap();
@@ -2164,8 +2380,7 @@ mod tests {
             }
             let draft = crate::drafts::Draft::new(&local, Some(0), entry.clone(), None);
             db.put_draft(&Value::Null, &draft, None).unwrap();
-            db.reconcile_detached(&response, "https://app.example.test", Some("one")).unwrap();
-            db.apply(&response, None).unwrap();
+            db.apply_pull(&response, &json!({"server":"https://app.example.test","user":"alice","account":"one"})).unwrap();
 
             let local = db.editor_id(&local.id).unwrap();
             assert_eq!(local.entries, vec![entry]);
@@ -2203,7 +2418,7 @@ mod tests {
             let mut remote = json!({"_id":source,"name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[record]});
             db.apply(&json!({"libraries":[remote],"accessible":[source]}), None).unwrap();
             db.connection.execute("UPDATE libraries SET synced=0", []).unwrap();
-            db.set_meta("detached", &json!({"server":"https://app.example.test","account":"one","libraries":[source]})).unwrap();
+            db.set_meta("detached", &json!({"server":"https://app.example.test","user":"alice","account":"one","libraries":[source]})).unwrap();
             let mut local = db.import("Private", "matches: [{trigger: safe, replace: Keep me}]").unwrap();
             let edited = Fixture::entry("one", "Purged content must not return");
             db.edit_move(&db.editor_id(source).unwrap(), 0, edited.clone(), &local.id).unwrap();
@@ -2217,8 +2432,7 @@ mod tests {
             remote["records"] = json!([]);
             let response = if whole { json!({"libraries":[],"accessible":[],"purged":[source]}) }
                 else { json!({"libraries":[remote],"accessible":[source],"tombstones":[{"id":snippet,"library":source,"revision":2}]}) };
-            db.reconcile_detached(&response, "https://app.example.test", Some("one")).unwrap();
-            db.apply(&response, None).unwrap();
+            db.apply_pull(&response, &json!({"server":"https://app.example.test","user":"alice","account":"one"})).unwrap();
             assert_eq!(db.editor_id(&local.id).unwrap().entries, [Fixture::entry("safe", "Keep me")]);
             let pending = db.pending().unwrap();
             assert_eq!(pending.len(), 1);
