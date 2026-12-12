@@ -181,14 +181,14 @@ test('checkout retries and cancellation release only completed sessions with ter
 		return { matchedCount: 1 };
 	});
 	await assert.rejects(Billing.checkout(account._id, null, { plan: 'team' }, { stripe }), error => error.code === 'checkout_pending');
-	await assert.rejects(Billing.cancelCheckout(account._id, { stripe }), error => error.code === 'checkout_complete');
+	await assert.rejects(Billing.cancelCheckout(account._id, { stripe, version: Billing.cancellationVersion(account.billing.checkout) }), error => error.code === 'checkout_complete');
 	assert.equal(updates.length, 0);
 	subscription.status = 'incomplete_expired';
 	assert.equal(await Billing.checkout(account._id, null, { plan: 'team' }, { stripe }), 'https://checkout.example/new');
 	assert.equal(updates[0]['billing.checkout.session_id'], 'cs_old');
 	assert.equal(account.billing.checkout.session_id, 'cs_new');
 	subscription.status = 'canceled';
-	await Billing.cancelCheckout(account._id, { stripe });
+	await Billing.cancelCheckout(account._id, { stripe, version: Billing.cancellationVersion(account.billing.checkout) });
 	assert.equal(updates.at(-1)['billing.checkout.session_id'], 'cs_new');
 	assert.equal(account.billing.checkout, null);
 });
