@@ -372,7 +372,7 @@ impl Database {
             }
         }
         let mut changes = std::collections::BTreeMap::<_,Vec<Value>>::new();
-        let mut snippet_trash = Vec::new();
+        let mut snippet_trash = std::collections::BTreeMap::new();
         let mut held_triggers = std::collections::BTreeMap::<_,std::collections::BTreeMap<String,String>>::new();
         let ids = bases.keys().chain(locals.keys()).cloned().collect::<std::collections::BTreeSet<_>>();
         for id in ids {
@@ -423,9 +423,12 @@ impl Database {
             // Sending null alone would put the old server content in Trash.
             if deleted && (edited || source != destination) {
                 if let Some(trigger) = local["trigger"].as_str().filter(|trigger| !trigger.is_empty()) {
-                    held_triggers.entry(destination).or_default().insert(trigger.to_owned(),id.clone());
+                    // Replay the original owner first, regardless of how the IDs sort.
+                    let owners = held_triggers.entry(destination).or_default();
+                    if base["trigger"] == trigger { owners.insert(trigger.to_owned(),id.clone()); }
+                    else { owners.entry(trigger.to_owned()).or_insert_with(|| id.clone()); }
                 }
-                snippet_trash.push(Self::snippet_trash_operation(destination,&id,revision+1,"trash"));
+                snippet_trash.insert(id.clone(),Self::snippet_trash_operation(destination,&id,revision+1,"trash"));
                 *advances.entry(destination.clone()).or_default() += 1;
             }
         }
@@ -435,6 +438,7 @@ impl Database {
             self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":base["revision"],"destination_audience":Self::audience(base),"changes":changes}}))
         };
         // An edit saved just before Trash still owns its trigger until Trash succeeds.
+        let mut deferred_trash = Vec::new();
         let mut deferred = Vec::new();
         for (id,changes) in changes {
             let Some(held) = held_triggers.get(id) else { queue_changes(id,changes)?; continue; };
@@ -442,9 +446,19 @@ impl Database {
                 change["value"]["trigger"].as_str().and_then(|trigger| held.get(trigger)).is_some_and(|owner| change["id"] != *owner)
             });
             if !now.is_empty() { queue_changes(id,now)?; }
-            if !later.is_empty() { deferred.push((id,later)); }
+            let mut replacements = Vec::new();
+            for change in later {
+                if let Some(op) = change["id"].as_str().and_then(|key| snippet_trash.remove(key)) {
+                    deferred_trash.push((id,change,op));
+                } else { replacements.push(change); }
+            }
+            if !replacements.is_empty() { deferred.push((id,replacements)); }
         }
-        for op in snippet_trash { self.queue(&op)?; }
+        for op in snippet_trash.into_values() { self.queue(&op)?; }
+        for (id,change,op) in deferred_trash {
+            queue_changes(id,vec![change])?;
+            self.queue(&op)?;
+        }
         for (id,changes) in deferred { queue_changes(id,changes)?; }
         for mut op in trash {
             let count = advances.get(op["library"].as_str().unwrap()).copied().unwrap_or(0);
@@ -2661,6 +2675,43 @@ mod tests {
             assert_eq!(db.editor("Source").unwrap().entries[0].replace, "One");
             db.apply_pull(&response, &identity).unwrap();
             assert_eq!(db.recovery().unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn reconnect_saves_each_trashed_owner_before_reusing_its_trigger() {
+        for next_id in ["aaa","zzz"] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let (identity,mut response) = disconnected(&db);
+            let mut second = response["libraries"][0]["records"][0].clone();
+            second["id"] = json!(next_id); second["trigger"] = json!("two"); second["position"] = json!(1);
+            response["libraries"][0]["records"].as_array_mut().unwrap().push(second);
+            db.apply(&response,None).unwrap();
+            db.connection.execute("UPDATE libraries SET synced=0",[]).unwrap();
+            let mut file = db.editor("Source").unwrap();
+            let ids = file.ids.clone();
+            for text in ["First","Second"] {
+                file = db.edit(&file,Some(0),Some(Fixture::entry("one",text))).unwrap();
+                file = db.edit(&file,Some(0),None).unwrap();
+            }
+            let replacement = db.edit(&file,None,Some(Fixture::entry("one","Replacement"))).unwrap();
+            db.apply_pull(&response,&identity).unwrap();
+            let pending = db.pending().unwrap();
+            assert_eq!(pending.len(),5);
+            for (index,id) in ids.iter().enumerate() {
+                let edit = &pending[2*index].1["body"]["changes"];
+                assert_eq!(edit.as_array().unwrap().len(),1);
+                assert_eq!(edit[0]["id"],*id);
+                let trash = &pending[2*index+1].1["body"];
+                assert_eq!(trash["action"],"trash");
+                assert_eq!(trash["target"]["id"],*id);
+                assert_eq!(trash["target"]["revision"],2);
+                let record = db.record("source",id).unwrap().unwrap();
+                assert_eq!(record["state"],"trashed");
+                assert_eq!(record["content"]["text"],["First","Second"][index]);
+            }
+            assert_eq!(pending[4].1["body"]["changes"][0]["id"],replacement.ids[0]);
+            assert_eq!(db.editor("Source").unwrap().entries[0].replace,"Replacement");
         }
     }
 
