@@ -327,8 +327,11 @@ test('Trash restores IDs, keeps independent snippet trash, and removes canonical
 	await Libraries.mutate(ctx, randomUUID(), { parentTarget }, (fresh, session) => Libraries.trashAction(fresh, parentTarget, 'trash', session));
 	const parentTrash = (await Libraries.trash(ctx))[0];
 	await Libraries.mutate(ctx, randomUUID(), { parentTrash }, (fresh, session) => Libraries.empty(fresh, [parentTrash], session));
+	const purged = await Library.findById(library._id).lean();
+	assert.equal(purged.name, undefined);
+	assert.deepEqual(purged.purge_readers.map(String), [ctx.user]);
+	assert.equal((await Member.findOne({ account: ctx.account, user: ctx.user }).lean())?.role, 'owner');
 	assert.ok((await Libraries.download(ctx, 0)).purged.includes(library._id));
-	assert.equal((await Library.findById(library._id).lean()).name, undefined);
 	assert.ok((await Snippet.find({ library: library._id }).lean()).every(row => row.state === 'purged' && !row.content));
 
 });
