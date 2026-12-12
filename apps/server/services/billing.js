@@ -483,10 +483,16 @@ export class Billing {
 		return Billing.subscriptionItem(subscription);
 	}
 
+	static changeVersion(account) {
+		return Support.hash(JSON.stringify([account._id, account.plan, account.billing?.revision || 0, account.billing?.seat_quantity || 1, account.billing?.status]));
+	}
+
 	static async change(accountId, input = {}, options = {}) {
 		if (!Billing.enabled()) throw Billing.error(404, 'Billing is not available', 'not_found');
 		const account = await Billing.account(accountId, null, true);
 		if (account) await AccountAccess.acquire(account._id);
+		const changed = () => Billing.error(409, 'Subscription changed. Refresh and review it again.', 'billing_changed');
+		if (!account || input.version !== Billing.changeVersion(account)) throw changed();
 		const target = ['pro', 'team'].includes(input.plan) ? input.plan : null;
 		if (!target) throw Billing.error(400, 'Choose Pro or Team', 'invalid_plan');
 		const seats = Billing.checkoutSeats(target, input.seats);
@@ -499,10 +505,15 @@ export class Billing {
 			const { request, ...confirmed } = reserved;
 			return { scheduled_change: confirmed };
 		}
+		const reviewedItem = subscription => {
+			const item = Billing.validateSubscription(account, subscription);
+			const currency = subscription.currency || item.price.currency;
+			if (currency && currency !== Billing.currency()) throw Billing.error(409, 'This subscription uses a different currency. Manage it in the billing portal.', 'billing_currency_mismatch');
+			if (subscription.id !== account.billing.stripe_subscription_id || Billing.planFromSubscription(subscription) !== account.plan || Number(item.quantity ?? 1) !== (account.billing.seat_quantity || 1)) throw changed();
+			return item;
+		};
 		let subscription = await stripe.subscriptions.retrieve(account.billing.stripe_subscription_id);
-		let item = Billing.validateSubscription(account, subscription);
-		const currency = subscription.currency || item.price.currency;
-		if (currency && currency !== Billing.currency()) throw Billing.error(409, 'This subscription uses a different currency. Manage it in the billing portal.', 'billing_currency_mismatch');
+		let item = reviewedItem(subscription);
 		if (subscription.schedule && !account.billing?.scheduled_change?.plan) {
 			const schedule = await stripe.subscriptionSchedules.retrieve(subscription.schedule.id || subscription.schedule);
 			const phase = schedule.phases?.at(-1);
@@ -512,11 +523,11 @@ export class Billing {
 			if (schedule.status === 'active' && schedule.end_behavior === 'release' && schedule.phases?.length > 1 && schedule.current_phase?.start_date === phase.start_date && phase.metadata?.catalog === Billing.catalogName && phase.metadata?.account_id === String(account._id) && phase.items?.length === 1 && (phaseItem.price?.id || phaseItem.price) === item.price.id && Number(phaseItem.quantity ?? 1) === Number(item.quantity ?? 1)) {
 				await stripe.subscriptionSchedules.release(schedule.id);
 				subscription = await stripe.subscriptions.retrieve(account.billing.stripe_subscription_id);
-				item = Billing.validateSubscription(account, subscription);
+				item = reviewedItem(subscription);
 			}
 		}
 		if (subscription.schedule || account.billing?.scheduled_change?.plan) throw Billing.error(409, 'Cancel the scheduled change before making another change', 'billing_change_scheduled');
-		const currentPlan = Billing.planFromSubscription(subscription);
+		const currentPlan = account.plan;
 		const currentQuantity = Number(item.quantity || account.billing.seat_quantity || 1);
 		const currentSeats = currentPlan === 'team' && item.price.billing_scheme === 'tiered' && item.price.metadata?.catalog_version === '2026-09' ? Math.max(5, currentQuantity) : currentQuantity;
 		const price = await Billing.configuredPrice(stripe, target);
@@ -843,7 +854,7 @@ export class Billing {
 		const currency = Billing.currency();
 		const format = new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 0 });
 		const prices = Object.fromEntries(Object.entries(Billing.plans).map(([key, plan]) => [key, format.format(plan.price)]));
-		return { account, ctx, usage, entitlements, currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan, billingStatus: status, isTrialing: trial, trialText: trial ? Billing.trialText(account, now) : '', trialStartedAt: trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), needsPayment, trialAvailable: Billing.enabled() && plan === 'free' && entitlements.plan === 'free' && !needsPayment && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), whiteLabelEnabled: WhiteLabel.enabled(), plans: Billing.plans };
+		return { account, ctx, usage, entitlements, changeVersion: Billing.changeVersion(account), currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan, billingStatus: status, isTrialing: trial, trialText: trial ? Billing.trialText(account, now) : '', trialStartedAt: trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), needsPayment, trialAvailable: Billing.enabled() && plan === 'free' && entitlements.plan === 'free' && !needsPayment && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), whiteLabelEnabled: WhiteLabel.enabled(), plans: Billing.plans };
 	}
 
 	static async fragments(accountId, ctx) {

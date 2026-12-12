@@ -98,7 +98,7 @@ const membership = new mongoose.Schema({ account: objectid, user: objectid, role
 membership.index({ account: 1, user: 1 }, { unique: true });
 membership.index({ user: 1 });
 const Member = mongoose.model('Member', membership);
-const Group = mongoose.model('Group', new mongoose.Schema({ account: objectid, name: String, users: [objectid] }, { 'read': 'secondaryPreferred' }));
+const Group = mongoose.model('Group', new mongoose.Schema({ account: objectid, name: String, users: [objectid], revision: { type: Number, default: 0 } }, { 'read': 'secondaryPreferred' }));
 const ticketSchema = new mongoose.Schema({ hash: { type: String, unique: true }, kind: String, email: String, account: objectid, data: mixed, expires: Date }, { 'read': 'secondaryPreferred' });
 ticketSchema.index({ 'data.next_attempt_at': 1, _id: 1 }, { partialFilterExpression: { kind: 'deletion-complete' } });
 ticketSchema.index({ 'data.previous_links.hash': 1 }, { sparse: true });

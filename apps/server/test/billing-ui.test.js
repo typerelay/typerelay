@@ -48,6 +48,7 @@ test('both checkout and existing-plan changes send selected Pro/Team quantities'
 			assert.equal(calls[0][0], endpoint);
 			assert.equal(calls[0][2].plan, target);
 			assert.equal(calls[0][2].seats, seats);
+			assert.equal(calls[0][2].version, plan === 'free' ? undefined : Billing.changeVersion({ plan, billing: { status: 'active', seat_quantity: 2 } }));
 			assert.equal(submitter.disabled, false);
 		} finally { dom.window.close(); }
 	}
@@ -104,5 +105,40 @@ for (const [key, selector, endpoint, identity] of [
 		assert.equal(calls[0][0], endpoint);
 		assert.equal(calls[0][2].version, version);
 		assert.match(version, /^[a-f0-9]{64}$/);
+	} finally { dom.window.close(); }
+});
+
+test('billing returns to the selected account on the verified origin', async () => {
+	const { Server } = await import('../app.js');
+	const { Auth } = await import('../services/auth.js');
+	const ctx = { account: '0123456789abcdef01234567' };
+	assert.equal(Server.subscriptionUrl({ ctx }), Auth.origin + '/?account=' + ctx.account + '#settings-subscription');
+	assert.equal(Server.subscriptionUrl({ ctx, boundOrigin: 'https://team.example.test' }), 'https://team.example.test/?account=' + ctx.account + '#settings-subscription');
+});
+
+test('adding and removing a member preserves group drafts and only advances a matching revision', async () => {
+	const { dom, client, document } = await Fixture.open('team');
+	try {
+		const member = { _id: 'member', user: 'user', role: 'member', profile: { name: 'New teammate', email: 'member@example.test' } };
+		const ctx = { role: 'owner', entitlements: { capabilities: { team: true } } };
+		const team = { groups: ['current', 'stale'].map(_id => ({ _id, revision: 4, name: 'Staff', users: [] })), members: [] };
+		const render = (name, args = {}) => pug.renderFile('./views/ajax/' + name + '.pug', { ctx, team, member, ...args });
+		document.body.insertAdjacentHTML('beforeend', render('team-add') + render('team-groups') + '<div id="members"></div>');
+		const add = document.querySelector('#team-member-form');
+		const edit = document.querySelector('#group-form-current');
+		edit.elements.name.value = 'Unsaved name';
+		client.request = async () => ({ member, html: render('member'), option_html: render('group-member', { groupForm: null }) });
+		client.rotateTeamPassword = () => {};
+		await client.onSubmit({ target: add, submitter: add.querySelector('[type="submit"]'), preventDefault() {} });
+		assert.equal(document.querySelectorAll('[data-group-form] option[value="user"]').length, 3);
+		client.confirm = async () => true;
+		client.libraries = new Map();
+		client.request = async () => ({ removed: { user: member.user, groups: [{ id: 'current', revision: 5 }, { id: 'stale', revision: 6 }] } });
+		await client.onClick({ target: document.querySelector('[data-remove-member]') });
+		assert.equal(document.querySelector('[data-group="current"]').dataset.revision, '5');
+		assert.equal(document.querySelector('[data-group="stale"]').dataset.revision, '4');
+		assert.equal(document.querySelectorAll('[data-group-form] option[value="user"]').length, 0);
+		assert.equal(edit.elements.name.value, 'Unsaved name');
+		assert.equal(edit.isConnected, true);
 	} finally { dom.window.close(); }
 });

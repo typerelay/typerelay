@@ -91,15 +91,17 @@ export class Auth {
 		Support.assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Enter a valid email');
 		const token = Support.token();
 		const origin = options.origin || Auth.origin;
-		if (options.account) { await AccountAccess.acquire(options.account); AccountAccess.assert(await Account.findById(options.account).lean()); }
+		// An admin-created signup targets a workspace without binding the link to its custom domain.
+		const workspace = options.account || options.workspace;
+		if (workspace) { await AccountAccess.acquire(workspace); AccountAccess.assert(await Account.findById(workspace).lean()); }
 		let continuation = options.return_to ? Auth.continuation(options.return_to) : undefined;
 		const invitation = Auth.invitationToken(continuation);
-		if (invitation && (options.account || !await Ticket.exists(Auth.invitationFilter(email, invitation)))) continuation = undefined;
+		if (invitation && (workspace || !await Ticket.exists(Auth.invitationFilter(email, invitation)))) continuation = undefined;
 		const data = { ...(name ? { name: Support.text(name) } : {}), ...(options.account ? { account: String(options.account) } : {}), ...(continuation ? { return_to: continuation } : {}), ...(Auth.adsEnabled() ? { acquisition: Auth.attribution(options.acquisition) } : {}), origin };
 		await mongoose.connection.transaction(async session => {
-			if (options.account) await AccountAccess.fence(options.account, session);
+			if (workspace) await AccountAccess.fence(workspace, session);
 			await User.updateOne({ email }, { $inc: { activity_sequence: 1 } }, { session });
-			await Ticket.create([{ hash: Support.hash(token), kind: 'login', email, ...(options.account ? { account: options.account } : {}), data, expires: new Date(Date.now() + 900000) }], { session });
+			await Ticket.create([{ hash: Support.hash(token), kind: 'login', email, ...(workspace ? { account: workspace } : {}), data, expires: new Date(Date.now() + 900000) }], { session });
 		});
 		await AdminSettings.send(name ? 'signup' : 'login', email, { url: origin + '/auth/callback?token=' + token, name: data.name });
 	}
@@ -124,8 +126,9 @@ export class Auth {
 			if (context) Support.assert((!ticket.data?.origin || ticket.data.origin === context.origin) && (ticket.data?.account || null) === (context.account || null), 'Sign-in link belongs to a different site', 401);
 			returnTo = ticket.data?.return_to;
 			user = await User.findOne({ email: ticket.email }).session(session).read('primary').lean();
-			if (ticket.data?.account) AccountAccess.assert(await Account.findById(ticket.data.account).session(session).read('primary').lean());
-			if (ticket.data?.account) Support.assert(user && await Member.exists({ account: ticket.data.account, user: user._id }).session(session).read('primary'), 'Account access denied', 403);
+			const workspace = ticket.account || ticket.data?.account;
+			if (workspace) AccountAccess.assert(await Support.transactionRead(Account.findById(workspace).lean(), session));
+			if (workspace) Support.assert(user && await Support.transactionRead(Member.exists({ account: workspace, user: user._id }), session), 'Account access denied', 403);
 			if (!user) {
 				Support.assert(Security.signupEnabled(), 'Signup is disabled', 403);
 				({ user, account, notification: signupNotification } = await Auth.createSignup(ticket.email, ticket.data?.name, ticket.data?.acquisition, session, true));

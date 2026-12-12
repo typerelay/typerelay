@@ -269,7 +269,16 @@ test('removing a member revokes their integration grants and invite acceptance r
 	const [pat, oauth] = await Integration.create([{ account: Fixture.account, user: removed.user, kind: 'pat', hash: randomUUID() }, { account: Fixture.account, user: removed.user, kind: 'oauth', refresh: randomUUID() }]);
 	await IntegrationToken.create({ grant: oauth._id, hash: randomUUID() });
 	const member = await Member.findOne({ user: removed.user, account: Fixture.account }).lean();
-	await Libraries.mutate(Fixture.owner, randomUUID(), {}, (ctx, session) => Team.member(ctx, String(member._id), {}, session));
+	const legacy = await Group.create({ account: Fixture.account, name: 'Legacy group', users: [removed.user] });
+	await Group.updateOne({ _id: legacy._id }, { $unset: { revision: 1 } });
+	const reviewed = (await Team.list(Fixture.owner)).groups.find(group => String(group._id) === String(legacy._id));
+	assert.equal(reviewed.revision, 0);
+	const result = await Libraries.mutate(Fixture.owner, randomUUID(), {}, (ctx, session) => Team.member(ctx, String(member._id), {}, session));
+	assert.deepEqual(result.removed.groups.map(group => [String(group.id), group.revision]), [[String(legacy._id), 1]]);
+	await assert.rejects(Libraries.mutate(Fixture.owner, randomUUID(), {}, (ctx, session) => Team.group(ctx, String(legacy._id), { base_revision: reviewed.revision, deleted: true }, session)), { status: 409 });
+	const retained = await Group.findById(legacy._id).lean();
+	assert.equal(retained.revision, 1);
+	assert.deepEqual(retained.users, []);
 	assert.deepEqual((await Integration.find({ _id: { $in: [pat._id, oauth._id] } }).lean()).map(grant => grant.revoked), [true, true]);
 	assert.equal(await IntegrationToken.countDocuments({ grant: oauth._id }), 0);
 	await assert.rejects(mongoose.connection.transaction(session => Team.accept({ user: removed.user }, undefined, session)), error => error.status === 400);
