@@ -471,3 +471,66 @@ test('a late Trash response cannot restore removed rows or the old purge count',
 	assert.equal(document.querySelector('#empty-trash').disabled, true);
 	assert.equal(document.querySelector('#trash-empty').hidden, false);
 });
+
+test('library Trash submits the revision shown when settings opened', async t => {
+	const { client, document, library, window } = await SyncFixture.create(t);
+	const html = pug.renderFile('./views/ajax/form.pug', { kind: 'library', library, ctx: { entitlements: { capabilities: { sharing: false } } } });
+	document.querySelector('#editor').innerHTML = html;
+	window.bootstrap = { Modal: { getInstance: () => ({ hide() {} }) } };
+	client.selected = library._id;
+	client.libraries.set(library._id, { ...library, revision: 2 });
+	client.confirm = async () => true;
+	let sent;
+	client.request = async (path, method, body) => { sent = { path, method, ...body }; return {}; };
+	await client.onClick({ target: document.querySelector('[data-delete-library]') });
+	assert.deepEqual(sent, { path: 'libraries/one', method: 'PATCH', base_revision: 1, deleted: true });
+});
+
+test('late file reads and previews cannot replace another import', async t => {
+	const { client, document } = await SyncFixture.create(t);
+	document.querySelector('#editor').innerHTML = '<form id="record-form">' + pug.renderFile('./views/ajax/form.pug', { kind: 'import', importFormat: { name: 'Test' } }) + '<button type="submit"></button></form>';
+	const input = document.querySelector('#import-file'), target = document.querySelector('#preview-import');
+	Object.defineProperty(input, 'files', { writable: true, value: [] });
+	client.importFormat = 'raycast';
+	for (const step of ['read', 'response']) {
+		const deferred = Promise.withResolvers();
+		input.files = [{ name: 'A', text: () => step === 'read' ? deferred.promise : 'A' }];
+		client.request = () => { assert.equal(step, 'response'); return deferred.promise; };
+		const pending = client.onClick({ target });
+		await Promise.resolve();
+		input.files = [{ name: 'B' }];
+		deferred.resolve(step === 'read' ? 'A' : { html: '<div>Stale</div>' });
+		await pending;
+		assert.equal(document.querySelector('#import-preview').textContent, '');
+		assert.equal(document.querySelector('button[type=submit]').disabled, true);
+		assert.equal(client.importSource, undefined);
+	}
+});
+
+test('only a conflict created by the current personal save raises a warning', async t => {
+	const { client, document, library } = await SyncFixture.create(t);
+	client.selected = library._id;
+	client.formOperation = 'current';
+	const target = document.createElement('button');
+	target.dataset.personalSnippet = 'snippet';
+	client.form = (kind, params, submit) => submit(new Map([['conflict', 'resolved'], ['base_revision', '1']]));
+	const conflicts = [{ id: 'other' }];
+	client.request = async () => ({ personal_abbreviations: [{ snippet: 'snippet', conflicts, revision: 2 }] });
+	assert.equal(await client.onClick({ target }), undefined);
+	conflicts.push({ id: 'current' });
+	assert.match((await client.onClick({ target })).warning, /conflicts/);
+});
+
+test('a refresh failure after saving cannot reject the completed write', async t => {
+	const { client, library } = await SyncFixture.create(t);
+	const refresh = Promise.withResolvers();
+	client.request = async () => ({ conflicts: [] });
+	client.poll = () => refresh.promise;
+	const warning = Promise.withResolvers();
+	client.toast = (message, icon) => warning.resolve({ message, icon });
+	await client.snippet('edited', {}, library);
+	refresh.reject(new Error('Offline'));
+	const notice = await warning.promise;
+	assert.equal(notice.icon, 'warning');
+	assert.match(notice.message, /Saved/);
+});

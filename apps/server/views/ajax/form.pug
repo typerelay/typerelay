@@ -35,7 +35,7 @@ if kind === 'library'
 					option(value=group._id selected=library.groups.map(String).includes(String(group._id)))= group.name
 		else if library.shared
 			.alert.alert-warning Sharing is disabled. Saving this library removes its stored sharing grants.
-		button.btn.btn-outline-danger.btn-sm(type="button" data-delete-library=library._id) Move library to Trash
+		button.btn.btn-outline-danger.btn-sm(type="button" data-delete-library=library._id data-revision=library.revision) Move library to Trash
 	else
 		button.btn.btn-outline-secondary.btn-sm.mb-3(type="button" data-bs-toggle="collapse" data-bs-target="#library-import" aria-expanded="false" aria-controls="library-import") Import YAML (optional)
 		#library-import.collapse

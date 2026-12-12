@@ -233,3 +233,28 @@ test('v3 resolution requires the reviewed library even when a destination has th
 	assert.equal(validate({ ...body, base_library: id }), true);
 	assert.equal((await resolve(id)).resolved, id);
 });
+
+test('missing SnippetsLab folders share one fallback and the active limit is checked before creating libraries', async t => {
+	const contents = { snippets: ['missing1', 'missing2', ''].map(folder => ({ folder, fragments: [{ content: 'Text' }] })) };
+	const preview = await Libraries.snippetsLab({ contents });
+	assert.deepEqual(preview.entries.map(entry => entry.folder), ['', '', '']);
+	assert.equal(preview.warnings.length, 1);
+	const active = Array.from({ length: 255 }, () => ({ snippets: [] }));
+	t.mock.method(Libraries, 'list', async () => active);
+	t.mock.method(Library, 'find', () => Fixture.query([]));
+	const create = t.mock.method(Libraries, 'create', async (ctx, body) => body);
+	t.mock.method(Libraries, 'validateVisible', async () => {});
+	const body = { [Libraries.importPreview]: preview, selected: preview.entries.map(({ key }) => ({ key })) };
+	const result = await Libraries.commitImport(Fixture.ctx, 'snippetslab', body, {});
+	assert.equal(result.libraries.length, 1);
+	assert.equal(result.libraries[0].snippets.length, 3);
+	active.push({ snippets: [] });
+	await assert.rejects(Libraries.commitImport(Fixture.ctx, 'snippetslab', body, {}), /Active libraries exceed/);
+	assert.equal(create.mock.callCount(), 1);
+});
+
+test('SnippetsLab rejects malformed nested records as invalid input', async () => {
+	for (const contents of [{ folders: [null], snippets: [] }, { snippets: [null] }, { snippets: [{ fragments: [null] }] }]) {
+		await assert.rejects(Libraries.snippetsLab({ contents }), error => error.status === 400);
+	}
+});

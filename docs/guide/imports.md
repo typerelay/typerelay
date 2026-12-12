@@ -5,7 +5,9 @@ description: "Import and export TypeRelay libraries with YAML, bundles, Snippets
 
 # Import and export
 
-Choose **Import** below the web library list. Every import is previewed before it writes data. Select the entries to keep and correct or clear invalid abbreviations. The server reparses and validates the source when you save; a failed import does not leave partial libraries.
+Choose **Import** below the web library list. For a TypeRelay bundle, select the ZIP file and choose **Import bundle**. For other formats, choose **Preview import**, then select the entries to keep. If an abbreviation is invalid, TypeRelay opens the page that needs your attention. Correct or clear the abbreviation and try again. Changing the file clears the previous preview.
+
+SnippetsLab entries with missing folders go into one library named **SnippetsLab**.
 
 Imports always create private libraries and never replace a matching name. A numeric suffix is added when needed. Up to 1,000 entries, 256 libraries/folders, 20 folder levels and 8 MiB of serialized source may be imported in one operation.
 

@@ -582,6 +582,9 @@ test('web AJAX updates only affected snippets; preserves panel, filter and multi
 	await client.onClick({ target: dom.window.document.querySelector('[data-import-page="next"]') });
 	assert.equal(dom.window.document.querySelectorAll('[data-import-entry]:not([hidden])').length, 3);
 	assert.equal(dom.window.document.querySelector('[data-import-page-label]').textContent, 'Page 2 of 2');
+	assert.equal(dom.window.document.querySelector('#record-form').reportValidity(), false);
+	assert.equal(dom.window.document.querySelector('[data-import-page-label]').textContent, 'Page 1 of 2');
+	assert.equal(dom.window.document.activeElement.dataset.importTrigger, '0:0');
 	importFile.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
 	assert.equal(dom.window.document.querySelectorAll('[data-import-entry]').length, 0);
 	assert.equal(dom.window.document.querySelector('#record-form button[type="submit"]').disabled, true);

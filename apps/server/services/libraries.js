@@ -357,7 +357,7 @@ export class Libraries {
 		const queue = (source.contents.folders || []).map(folder => ({ folder, path: [], depth: 0 }));
 		while (queue.length) {
 			const { folder, path, depth } = queue.shift();
-			Support.assert(depth < 20 && folders.size < 256 && typeof folder.uuid === 'string' && !folders.has(folder.uuid), 'Invalid or excessive folder hierarchy');
+			Support.assert(depth < 20 && folders.size < 256 && typeof folder?.uuid === 'string' && folder.uuid && !folders.has(folder.uuid), 'Invalid or excessive folder hierarchy');
 			const next = [...path, typeof folder.title === 'string' && folder.title ? folder.title : 'Untitled'];
 			folders.set(folder.uuid, next.join(' › ').replaceAll('/', '∕').replaceAll('\\', '∖').slice(0, 100));
 			Support.assert(!folder.children || Array.isArray(folder.children), 'Invalid folder children');
@@ -369,15 +369,16 @@ export class Libraries {
 		if (source.contents.smartGroups?.length) warnings.add('Smart groups are not imported.');
 		if (source.contents.shortcuts?.length) warnings.add('Shortcuts are not imported.');
 		for (const [index, snippet] of source.contents.snippets.entries()) {
-			Support.assert(Array.isArray(snippet.fragments) && snippet.fragments.length, 'Snippet ' + (index + 1) + ' has no fragments');
+			Support.assert(Array.isArray(snippet?.fragments) && snippet.fragments.length, 'Snippet ' + (index + 1) + ' has no fragments');
 			if (snippet.pinned) warnings.add('Pinned status is not imported.');
 			if (snippet.tags?.length) warnings.add('Tags are not imported.');
 			for (const [fragmentIndex, fragment] of snippet.fragments.entries()) {
 				Support.assert(entries.length < 1000, 'Import at most 1000 fragments at a time');
+				Support.assert(fragment && typeof fragment === 'object', 'Invalid snippet fragment');
 				if (fragment.note || fragment.noteAttributes?.length) warnings.add('Fragment notes and note formatting are not imported.');
 				const title = [snippet.title || 'Untitled', snippet.fragments.length > 1 ? fragment.title || 'Fragment ' + (fragmentIndex + 1) : null].filter(Boolean).join(' — ');
 				if (snippet.folder && !folders.has(snippet.folder)) warnings.add('Missing folder references are placed in SnippetsLab.');
-				const entry = { key: index + ':' + fragmentIndex, folder: snippet.folder || '', name: folders.get(snippet.folder) || 'SnippetsLab', title, trigger: null, content: { version: 1, type: 'code', text: fragment.content, language: fragment.language || 'plain_text' } };
+				const entry = { key: index + ':' + fragmentIndex, folder: folders.has(snippet.folder) ? snippet.folder : '', name: folders.get(snippet.folder) || 'SnippetsLab', title, trigger: null, content: { version: 1, type: 'code', text: fragment.content, language: fragment.language || 'plain_text' } };
 				entries.push(entry);
 			}
 		}
@@ -389,7 +390,8 @@ export class Libraries {
 	static importSelection(preview, body) {
 		Support.assert(Array.isArray(body.selected) && body.selected.length > 0 && new Set(body.selected.map(item => item?.key)).size === body.selected.length, 'Select valid fragments first');
 		const selected = new Map(body.selected.map(item => [item?.key, item]));
-		Support.assert(body.selected.every(item => item && preview.entries.some(entry => entry.key === item.key && !entry.error)), 'Selected fragment is invalid');
+		const valid = new Set(preview.entries.filter(entry => !entry.error).map(entry => entry.key));
+		Support.assert(body.selected.every(item => item && valid.has(item.key)), 'Selected fragment is invalid');
 		for (const entry of preview.entries.filter(entry => selected.has(entry.key) && !entry.review)) { const trigger = Abbreviation.normalize(selected.get(entry.key).trigger === undefined ? entry.trigger : selected.get(entry.key).trigger); if (trigger) Support.assert(/^[a-z0-9-]{1,63}$/.test(trigger), 'Invalid abbreviation'); }
 		return selected;
 	}
@@ -397,7 +399,8 @@ export class Libraries {
 		const preview = body[Libraries.importPreview] || await Libraries.previewImport(format, body);
 		const selectedByKey = Libraries.importSelection(preview, body);
 		const groups = new Map();
-		const occupied = new Set((await Libraries.list(ctx, session)).flatMap(library => library.snippets.flatMap(snippet => [snippet.trigger, snippet.effective_trigger])).filter(Boolean));
+		const active = await Libraries.list(ctx, session);
+		const occupied = new Set(active.flatMap(library => library.snippets.flatMap(snippet => [snippet.trigger, snippet.effective_trigger])).filter(Boolean));
 		const reserved = new Set(preview.entries.filter(entry => selectedByKey.has(entry.key) && !entry.review).map(entry => Abbreviation.normalize(selectedByKey.get(entry.key).trigger === undefined ? entry.trigger : selectedByKey.get(entry.key).trigger)).filter(Boolean));
 		const renamed = [];
 		for (const entry of preview.entries.filter(entry => selectedByKey.has(entry.key))) {
@@ -411,6 +414,7 @@ export class Libraries {
 			groups.get(entry.folder).snippets.push({ ...Libraries.value(entry), trigger });
 		}
 		const libraries = [];
+		Support.assert(active.length + groups.size <= 256, 'Active libraries exceed the engine limit', 409);
 		const used = new Set((await Library.find({ account: ctx.account, creator: ctx.user }).session(session).read('primary').select('name').lean()).map(item => item.name));
 		for (const group of groups.values()) {
 			const base = group.name.slice(0, 85); let name = base; let suffix = 2;

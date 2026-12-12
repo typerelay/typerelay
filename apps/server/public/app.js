@@ -42,6 +42,12 @@ class TypeRelay {
 		document.addEventListener('input', event => { if ((['trigger', 'personal-trigger'].includes(event.target.id) || event.target.hasAttribute('data-import-trigger')) && !event.isComposing) Abbreviation.field(event.target); });
 		document.addEventListener('compositionend', event => { if (event.target.id === 'trigger') Abbreviation.field(event.target); });
 		document.addEventListener('submit', event => this.onSubmit(event));
+		document.addEventListener('invalid', event => {
+			const row = event.target.closest('[data-import-entry]');
+			if (!row?.hidden || event.target !== document.querySelector('#import-preview input:invalid')) return;
+			this.renderImportPage(Math.floor([...document.querySelectorAll('#import-preview [data-import-entry]')].indexOf(row) / 15));
+			event.target.focus();
+		}, true);
 		document.querySelector('#settings')?.addEventListener('hidden.bs.modal', () => { for (const secret of document.querySelectorAll('[data-secret-value]')) secret.value = ''; document.querySelector('#access-token-secret')?.replaceChildren(); document.querySelector('#oauth-client-secret')?.replaceChildren(); });
 		document.addEventListener('click', event => this.onClick(event).catch(error => this.toast(error.message, 'error')));
 		document.querySelector('#search')?.addEventListener('input', () => {
@@ -63,8 +69,17 @@ class TypeRelay {
 			if (['snippet-type', 'code-language', 'code-indent', 'code-width'].includes(event.target.id)) await this.codeEditor().catch(error => this.toast(error.message, 'error'));
 			if (event.target.id === 'shared') document.querySelectorAll('#members-select,#groups-select').forEach(field => { field.disabled = !event.target.checked; });
 			if (event.target.hasAttribute('data-import-key')) { const field = document.querySelector('[data-import-trigger="' + event.target.dataset.importKey + '"]'); if (field) field.disabled = !event.target.checked || field.dataset.review === 'true'; this.syncImportButtons(); }
-			if (event.target.id === 'import-file') { this.importSource = null; document.querySelector('#import-preview').replaceChildren(); this.syncImportButtons(); }
-			if (event.target.id === 'yaml-file' && event.target.files[0]) document.querySelector('#yaml').value = await event.target.files[0].text();
+			if (event.target.id === 'import-file') { this.importSource = null; document.querySelector('#preview-import').disabled = false; document.querySelector('#import-preview').replaceChildren(); this.syncImportButtons(); }
+			if (event.target.id === 'yaml-file') {
+				const input = event.target, file = input.files[0], yaml = document.querySelector('#yaml'), version = this.formVersion;
+				const current = () => input.isConnected && input.files[0] === file && version === this.formVersion;
+				yaml.value = '';
+				yaml.readOnly = !!file;
+				if (!file) return;
+				try { const source = await file.text(); if (current()) yaml.value = source; }
+				catch (error) { if (current()) this.toast(error.message, 'error'); }
+				finally { if (current()) yaml.readOnly = false; }
+			}
 			if (event.target.hasAttribute('data-white-label-file') && event.target.files[0]) await this.whiteLabelUpload(event.target).catch(error => this.toast(error.message, 'error'));
 		});
 		document.querySelector('#form-modal')?.addEventListener('hide.bs.modal', event => { if (this.submitting) event.preventDefault(); });
@@ -537,7 +552,7 @@ class TypeRelay {
 		if (form.id === 'profile-form' && this.profileSaving) return;
 		if (form.id === 'profile-form') this.profileSaving = true;
 		const record = form.id === 'record-form';
-		if (record && (this.submitting || !this.submit)) return;
+		if (record && (this.submitting || !this.submit || form.querySelector('#yaml')?.readOnly)) return;
 		const modal = record && document.querySelector('#form-modal');
 		const version = record && (this.formVersion = (this.formVersion || 0) + 1);
 		if (record) { this.submitting = true; modal.inert = true; }
@@ -590,9 +605,11 @@ class TypeRelay {
 				if (!id) { form.reset(); form.classList.add('d-none'); }
 				this.toast('Group saved');
 			}
-			if (record && await this.submit(data) !== false && version === this.formVersion) {
+			const outcome = record && await this.submit(data);
+			if (record && outcome !== false && version === this.formVersion) {
 				this.submitting = false; modal.inert = false;
-				bootstrap.Modal.getInstance(modal).hide(); this.toast('Saved');
+				bootstrap.Modal.getInstance(modal).hide();
+				if (outcome?.warning) this.toast(outcome.warning, 'warning'); else this.toast('Saved');
 			}
 		} catch (error) { const warning = form.querySelector('#import-error'); if (warning) { warning.textContent = error.message; warning.hidden = false; warning.scrollIntoView?.({ block: 'nearest' }); } this.toast(error.message, 'error'); }
 		finally { if (record) { this.submitting = false; modal.inert = false; } if (form.id === 'profile-form') this.profileSaving = false; if (button) button.disabled = false; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
@@ -609,7 +626,7 @@ class TypeRelay {
 			await this.reviewConflict(library._id, result.conflicts[0]);
 			return false;
 		}
-		await this.poll();
+		void this.poll().catch(() => this.toast('Saved. Could not refresh other changes. Sync will retry automatically.', 'warning'));
 	}
 	async reviewConflict(library, id) {
 		return this.form('conflict', { library, conflict: id }, async fields => {
@@ -753,9 +770,10 @@ class TypeRelay {
 		if (button.dataset.copySnippet) { const library = this.libraries.get(this.selected); const entry = library.snippets.find(item => item.id === button.dataset.copySnippet); if (['template', 'rich_text'].includes(entry.content.type)) return this.templateFill.open(entry.content, async () => { const current = await this.request('library-view/' + library._id); if (!current.library.snippets.some(item => item.id === entry.id && item.revision === entry.revision)) throw new Error('Snippet changed; reopen it before copying.'); }, (text, characters) => this.statistics.record(library, entry, text, characters)); await navigator.clipboard.writeText(entry.replace); this.statistics.record(library, entry, entry.replace); return this.toast('Copied'); }
 		if (button.dataset.importPage) { const controls = button.closest('[data-import-pagination]'); this.renderImportPage(Number(controls.dataset.page) + (button.dataset.importPage === 'next' ? 1 : -1)); return; }
 		if (button.dataset.importFormat) { this.importSource = null; this.importFormat = button.dataset.importFormat; return this.form('import', { format: this.importFormat }, async () => {
+			if (!this.importSource || document.querySelector('#import-file').files[0] !== this.importSource.file) throw new Error('Preview the selected file before importing.');
 			const selected = [...document.querySelectorAll('[data-import-key]:checked')].map(input => ({ key: input.dataset.importKey, trigger: Abbreviation.normalize(document.querySelector('[data-import-trigger="' + input.dataset.importKey + '"]').value) }));
 			document.querySelector('#import-error').hidden = true;
-			const result = await this.request('import/' + this.importFormat, 'POST', { source: this.importSource, filename: this.importFilename, selected });
+			const result = await this.request('import/' + this.importFormat, 'POST', { source: this.importSource.text, filename: this.importSource.file.name, selected });
 			await this.applyBatch(result, false);
 			document.querySelector('#import-summary').replaceChildren(this.fragment(result.import_summary_html));
 			document.querySelector('#import-preview').hidden = true;
@@ -767,17 +785,29 @@ class TypeRelay {
 			return false;
 		}); }
 		if (button.id === 'preview-import') {
-			const file = document.querySelector('#import-file').files[0];
+			const input = document.querySelector('#import-file'), file = input.files[0], version = this.formVersion;
+			const current = () => input.isConnected && input.files[0] === file && version === this.formVersion;
 			if (!file || file.size > (this.importFormat === 'typerelay' ? 16 : 8) * 1048576) throw new Error('Choose an export within the size limit');
 			button.disabled = true; document.querySelector('#record-form button[type=submit]').disabled = true;
 			try {
-				if (this.importFormat === 'typerelay') { await this.apply(await this.bundle(file)); bootstrap.Modal.getInstance(document.querySelector('#form-modal')).hide(); this.toast('Bundle imported'); return; }
-				this.importSource = await file.text(); this.importFilename = file.name;
-				const preview = await this.request('import/' + this.importFormat + '/preview', 'POST', { source: this.importSource, filename: this.importFilename });
+				if (this.importFormat === 'typerelay') {
+					const modal = document.querySelector('#form-modal');
+					this.submitting = true; modal.inert = true;
+					try { await this.apply(await this.bundle(file)); }
+					finally { this.submitting = false; modal.inert = false; }
+					if (current()) bootstrap.Modal.getInstance(modal).hide();
+					this.toast('Bundle imported'); return;
+				}
+				const source = await file.text();
+				if (!current()) return;
+				const preview = await this.request('import/' + this.importFormat + '/preview', 'POST', { source, filename: file.name });
+				if (!current()) return;
+				this.importSource = { file, text: source };
 				document.querySelector('#import-preview').replaceChildren(this.fragment(preview.html));
 				this.renderImportPage(0);
 				this.syncImportButtons();
-			} finally { button.disabled = false; }
+			} catch (error) { if (current()) throw error; }
+			finally { if (current()) button.disabled = false; }
 			return;
 		}
 		if (button.id === 'new-library') return this.form('library', {}, async fields => this.apply(await this.request('libraries', 'POST', { name: fields.get('name'), yaml: fields.get('yaml') })));
@@ -787,12 +817,13 @@ class TypeRelay {
 		if (data.personalSnippet) return this.form('personal', { library: library._id, snippet: data.personalSnippet }, async fields => {
 			const result = await this.request('snippets/' + data.personalSnippet + '/personal-abbreviation', 'POST', { trigger: fields.get('trigger') || null, base_revision: Number(fields.get('base_revision')), conflict: fields.get('conflict') || undefined });
 			await this.apply(result);
-			if (result.personal_abbreviations.find(row => row.snippet === data.personalSnippet)?.conflicts.length) { this.formOperation = crypto.randomUUID(); throw new Error('Personal abbreviation conflict. Close and reopen My abbreviation to resolve.'); }
+			const conflicts = result.personal_abbreviations.find(row => row.snippet === data.personalSnippet)?.conflicts;
+			if (conflicts?.some(conflict => conflict.id === this.formOperation)) return { warning: 'Your abbreviation conflicts with another edit. Reopen My abbreviation to review it.' };
 		});
 		if ('addSnippet' in data || data.editSnippet) return this.editSnippet(library, data.editSnippet);
 		if (data.deleteSnippet && await this.confirm('Move this snippet to Trash?')) return this.snippet(data.deleteSnippet, null, library);
 		if (data.deleteLibrary && await this.confirm('Move this library and its active snippets to Trash?')) {
-			await this.apply(await this.request('libraries/' + data.deleteLibrary, 'PATCH', { base_revision: library.revision, deleted: true }));
+			await this.apply(await this.request('libraries/' + data.deleteLibrary, 'PATCH', { base_revision: Number(data.revision), deleted: true }));
 			return bootstrap.Modal.getInstance(document.querySelector('#form-modal')).hide();
 		}
 		if (button.id === 'preview') {

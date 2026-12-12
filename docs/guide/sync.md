@@ -70,7 +70,9 @@ When a server rejects a stale or unauthorized operation, TypeRelay keeps recover
 
 If you edited a snippet and moved it in one step, recovery keeps the edited version, including its images.
 
-On mobile, tap **Review recovered edits** above the snippet list. Read the reason, then choose **Restore as new snippet** and save the copy before you dismiss the recovered edit.
+On mobile, tap **Review recovered edits** above the snippet list. Read the reason, then choose **Restore as new snippet**. TypeRelay selects the original library if you can still edit it. Otherwise, choose a destination. Check who can read that library before you save the copy. Dismiss the recovered edit after saving.
+
+If a library becomes read-only while you have an unfinished draft, tap **Resume draft** to read it. Choose **Save as new** to copy the draft to a library you can edit. The original snippet stays unchanged.
 
 Open **Desktop Settings → Sync → Recovered edits** to read the saved content and rejection reason. Choose **Copy** before dismissing an item. Dismiss removes that recovery record from this device. Dismissing the last recovered edit linked to a sync error clears that error, even from an older desktop tool sharing the local database. Sync errors from other operations stay visible.
 
