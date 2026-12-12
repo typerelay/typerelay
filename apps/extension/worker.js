@@ -28,7 +28,8 @@ const bridgeReplies = new Map();
 
 const base64 = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 
-function invalidateConnection() {
+function invalidateConnection(retire = false) {
+	if (retire && refreshJob) refreshJob.retired = true;
 	refreshJob = null; syncJob = null;
 	return ++connection.version;
 }
@@ -40,7 +41,7 @@ async function clearStorage() {
 }
 
 async function clear() {
-	const version = invalidateConnection();
+	const version = invalidateConnection(true);
 	await connection.write(version, clearStorage);
 	return version;
 }
@@ -53,19 +54,28 @@ const tokenValid = tokens => Date.now() < tokens.obtained_at + (tokens.expires_i
 
 async function token(force = false) {
 	const version = connection.version;
+	const server = origin;
 	const { tokens } = await chrome.storage.local.get('tokens');
 	connection.assert(version);
 	if (!tokens) throw new Error('Sign in to TypeRelay');
 	if (!force && tokenValid(tokens)) return tokens.access_token;
-	refreshJob ||= (async () => {
-		const response = await refreshTokens(origin, tokens);
-		connection.assert(version);
-		if (!response.ok) { if (response.status === 401) await clear(); throw new Error((await response.json().catch(() => ({}))).error || 'Sign-in expired'); }
-		const renewed = { ...await response.json(), obtained_at: Date.now() };
-		await connection.write(version, () => chrome.storage.local.set({ tokens: renewed }));
-		return renewed.access_token;
-	})().finally(() => { if (connection.version === version) refreshJob = null; });
-	return refreshJob;
+	if (!refreshJob) {
+		const job = { retired: false, promise: null };
+		refreshJob = job;
+		job.promise = (async () => {
+			const response = await refreshTokens(server, tokens);
+			if (!response.ok) {
+				connection.assert(version);
+				if (response.status === 401) await clear();
+				throw new Error((await response.json().catch(() => ({}))).error || 'Sign-in expired');
+			}
+			const renewed = { ...await response.json(), obtained_at: Date.now() };
+			try { await connection.write(version, () => chrome.storage.local.set({ tokens: renewed })); }
+			catch (error) { if (job.retired) await revoke(server, renewed).catch(() => undefined); throw error; }
+			return renewed.access_token;
+		})().finally(() => { if (refreshJob === job) refreshJob = null; });
+	}
+	return refreshJob.promise;
 }
 
 function authorizedRequest(server, path, options, access) {
@@ -92,14 +102,14 @@ async function revoke(server, tokens) {
 }
 
 async function disconnect() {
-	const version = invalidateConnection();
+	const version = invalidateConnection(true);
 	const server = origin;
 	completionJob = null;
 	const { tokens } = await connection.write(version, async () => {
 		const stored = await chrome.storage.local.get('tokens');
 		await chrome.storage.session.remove(['browserAuth', 'browserAuthError']);
 		await clearStorage();
-		if (version === connection.version) invalidateConnection();
+		if (version === connection.version) invalidateConnection(true);
 		return stored;
 	});
 	if (tokens) await revoke(server, tokens).catch(() => undefined);
@@ -115,7 +125,7 @@ async function connect(selectedOrigin) {
 		if ((await chrome.storage.local.get('tokens')).tokens || completionJob) throw new Error('Sign out before changing servers.');
 		if (!await chrome.permissions.contains({ origins: [`${selectedOrigin}/*`] })) throw new Error('Allow access to this server to sign in.');
 		connection.assert(version);
-		version = invalidateConnection();
+		version = invalidateConnection(true);
 		await connection.write(version, async () => {
 			await chrome.storage.session.remove(['browserAuth', 'browserAuthError']);
 			await clearStorage();
@@ -162,18 +172,24 @@ async function finishPending(tabId, url) {
 }
 
 async function finishConnect(tabId, callback, browserAuth, version) {
+	const server = callback.origin;
 	await connection.write(version, () => chrome.storage.session.remove('browserAuth'));
+	let issued;
 	try {
 		if (callback.searchParams.getAll('code').length !== 1) throw new Error('Invalid Type Relay sign-in response');
-		const response = await fetch(`${origin}/oauth/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'authorization_code', client_id: client, redirect_uri: browserAuth.redirect, code_verifier: browserAuth.verifier, code: callback.searchParams.get('code') }), redirect: 'error' });
+		const response = await fetch(`${server}/oauth/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'authorization_code', client_id: client, redirect_uri: browserAuth.redirect, code_verifier: browserAuth.verifier, code: callback.searchParams.get('code') }), redirect: 'error' });
 		if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Sign-in failed');
-		const tokens = { ...await response.json(), obtained_at: Date.now() };
+		issued = { ...await response.json(), obtained_at: Date.now() };
 		connection.assert(version);
 		version = await clear();
-		await connection.write(version, () => chrome.storage.local.set({ tokens, account: tokens.account }));
+		await connection.write(version, () => chrome.storage.local.set({ tokens: issued, account: issued.account }));
+		issued = null;
 		await chrome.tabs.remove(tabId).catch(() => undefined);
 		await sync();
-	} catch (error) { if (version === connection.version) await connection.write(version, () => chrome.storage.session.set({ browserAuthError: error.message || String(error) })); }
+	} catch (error) {
+		if (issued) await revoke(server, issued).catch(() => undefined);
+		if (version === connection.version) await connection.write(version, () => chrome.storage.session.set({ browserAuthError: error.message || String(error) }));
+	}
 }
 
 async function sync() {

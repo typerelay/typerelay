@@ -187,6 +187,7 @@ export class MobileApp {
   for (const button of MobileApp.$('library-filters').querySelectorAll<HTMLElement>('[data-library-filter]')) button.classList.toggle('is-active', button.dataset.libraryFilter === library);
  }
  static switchScreen(screen: 'snippets' | 'settings') {
+  ++MobileApp.detailRequest;
   MobileApp.screen = screen;
   MobileApp.$('snippets-screen').hidden = screen !== 'snippets';
   MobileApp.$('settings-screen').hidden = screen !== 'settings';
@@ -195,6 +196,7 @@ export class MobileApp {
  }
  static library(id: string) { const library = MobileApp.state.libraries.find(library => library._id === id); if (!library) throw new Error('Library is no longer available'); return library; }
  static async openEditor(library: Library, snippet?: Snippet, draft?: any, replacedOperation?: string) {
+  ++MobileApp.detailRequest;
   const version = Auth.version;
   await MobileApp.editorCloseJob; if (MobileApp.clearingDraft) await MobileApp.draftJob; Auth.assert(version);
   if (!MobileApp.library(library._id).permissions.edit) throw new Error('Library is read-only');

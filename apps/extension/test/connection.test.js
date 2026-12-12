@@ -15,7 +15,7 @@ class Fixture {
 		globalThis.fetch = async (url, options) => {
 			fixture.requests.push(url);
 			if (url.endsWith('/oauth/token')) return fixture.tokens ? fixture.tokens() : Response.json({ access_token: 'renewed', refresh_token: 'renewed-refresh', expires_in: 900 });
-			if (url.endsWith('/connection')) return fixture.revoke ? fixture.revoke(options) : Response.json({ disconnected: true });
+			if (url.endsWith('/connection')) return fixture.revoke ? fixture.revoke(options, url) : Response.json({ disconnected: true });
 			if (url.includes('/sync?')) return fixture.response ? fixture.response() : Response.json(fixture.snapshot);
 			if (url.includes('/assets/') && fixture.assetError) throw Error('Download failed');
 			if (url.includes('/assets/')) return new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'image/png' } });
@@ -120,15 +120,28 @@ test('a sync started during local disconnect cleanup cannot repopulate the cache
 for (const status of [200, 401]) test(`old token refresh (${status}) cannot restore or clear a later connection`, async () => {
 	const fixture = await Fixture.start(); const reached = Fixture.deferred(); const release = Fixture.deferred();
 	fixture.data.tokens.obtained_at = 0;
+	const revocations = [];
+	fixture.revoke = async (options, url) => { revocations.push([url, options.headers.Authorization]); return Response.json({}); };
 	let calls = 0;
-	fixture.tokens = async () => { if (++calls === 1) { reached.resolve(); await release.promise; return Response.json(status === 200 ? { access_token: 'old', refresh_token: 'old', expires_in: 900 } : { error: 'Expired' }, { status }); } return Response.json({ access_token: 'logout', refresh_token: 'logout', expires_in: 900 }); };
+	fixture.tokens = async () => {
+		if (++calls === 1) {
+			reached.resolve(); await release.promise;
+			return Response.json(status === 200 ? { access_token: 'old', refresh_token: 'rotated', expires_in: 900 } : { error: 'Expired' }, { status });
+		}
+		return status === 200 ? Response.json({ error: 'Refresh token already rotated' }, { status: 401 }) : Response.json({ access_token: 'logout', refresh_token: 'logout', expires_in: 900 });
+	};
 	const syncing = fixture.send('sync'); await reached.promise;
 	assert.equal((await fixture.send('disconnect')).ok, true);
+	chrome.permissions = { contains: async () => true };
+	chrome.tabs.create = async () => {};
+	assert.equal((await fixture.send('connect', { origin: 'https://other.example.test' })).ok, true);
 	fixture.data.tokens = { access_token: 'new-account', expires_in: 900, obtained_at: Date.now() };
 	fixture.data.items = [{ id: 'new-account-snippet' }];
 	release.resolve(); await syncing;
 	assert.equal(fixture.data.tokens.access_token, 'new-account');
 	assert.deepEqual(fixture.data.items, [{ id: 'new-account-snippet' }]);
+	const original = 'https://app.typerelay.com/api/v2/connection';
+	assert.deepEqual(revocations, [[original, status === 200 ? 'Bearer old' : 'Bearer logout']]);
 });
 
 test('disconnect cancels an OAuth exchange already in flight', async () => {
@@ -136,11 +149,19 @@ test('disconnect cancels an OAuth exchange already in flight', async () => {
 	delete fixture.data.tokens;
 	fixture.session.browserAuth = { startedAt: Date.now(), state: 'state', verifier: 'verifier', redirect: 'https://app.typerelay.com/oauth/browser-callback' };
 	fixture.tokens = async () => { reached.resolve(); await release.promise; return Response.json({ access_token: 'late-login', expires_in: 900 }); };
+	const revocations = [];
+	fixture.revoke = async (options, url) => { revocations.push([url, options.headers.Authorization]); return Response.json({}); };
 	fixture.update(1, { url: 'https://app.typerelay.com/oauth/browser-callback?state=state&code=code' });
 	await reached.promise;
 	assert.equal((await fixture.send('disconnect')).ok, true);
+	chrome.permissions = { contains: async () => true };
+	chrome.tabs.create = async () => {};
+	assert.equal((await fixture.send('connect', { origin: 'https://other.example.test' })).ok, true);
+	const pending = fixture.session.browserAuth;
 	release.resolve();
 	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(revocations, [['https://app.typerelay.com/api/v2/connection', 'Bearer late-login']]);
+	assert.equal(fixture.session.browserAuth, pending);
 	await fixture.signedOut();
 });
 
