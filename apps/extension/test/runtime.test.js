@@ -6,7 +6,7 @@ import { promptFields } from '../prompt.js';
 import { Runtime } from '../runtime.js';
 
 globalThis.chrome = { runtime: { getURL: name => name } };
-globalThis.fetch = async name => { assert.equal(name, 'template.wasm'); return new Response(await readFile(new URL('../../../target/wasm32-unknown-unknown/release/typerelay_template_wasm.wasm', import.meta.url)), { headers: { 'Content-Type': 'application/wasm' } }); };
+globalThis.fetch = async name => { assert.equal(name, 'template.wasm'); return new Response(await readFile(new URL('../dist/template.wasm', import.meta.url)), { headers: { 'Content-Type': 'application/wasm' } }); };
 
 test('shared Rust matcher confirms browser abbreviation and rejects partial text', async () => {
 	assert.deepEqual(await Runtime.match('hello;brb', ';', ['brb']), { trigger: 'brb', erase: 4 });
