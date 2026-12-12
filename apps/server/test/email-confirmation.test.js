@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import pug from 'pug';
 import { Auth } from '../services/auth.js';
+import { AdminSettings } from '../services/admin_settings.js';
+import { Support } from '../services/support.js';
 import { mongoose, User, Ticket } from '../model/index.js';
 import { EmailConfirmation } from '../public/email-confirmation.js';
 
@@ -76,4 +78,39 @@ test('expired signup cannot resend before cleanup and remains distinct from a co
 	await assert.rejects(Auth.sendConfirmation(user), { status: 410, code: 'confirmation_expired', message: /deadline.*magic link/ });
 	delete user.email_confirm_by;
 	await assert.rejects(Auth.sendConfirmation(user), { status: 409, message: /already confirmed/ });
+});
+
+test('failed confirmation releases the send lock, retries with a fresh token, and only then starts the cooldown', async t => {
+	const user = { _id: 'user', name: 'Name', email: 'user@example.test', email_confirm_by: new Date(Date.now() + Auth.confirmWindow) };
+	const tickets = [];
+	const tokens = [];
+	t.mock.method(mongoose.connection, 'transaction', async action => action({ inTransaction: () => false }));
+	t.mock.method(User, 'findOneAndUpdate', () => ({ lean: async () => user }));
+	t.mock.method(Ticket, 'create', async ([ticket]) => { tickets.push({ ...ticket, _id: tickets.length }); return [tickets.at(-1)]; });
+	t.mock.method(Ticket, 'updateOne', async ({ _id }, update) => {
+		for (const key in update.$unset) delete tickets[_id].data[key.slice(5)];
+		if (update.$set) tickets[_id].data.sent_at = update.$set['data.sent_at'];
+	});
+	t.mock.method(AdminSettings, 'send', async (key, email, { url }) => {
+		tokens.push(new URL(url).searchParams.get('token'));
+		if (tokens.length === 1) throw new Error('SMTP failed');
+	});
+	await assert.rejects(Auth.deliverConfirmation(await Auth.queueConfirmation(user, {})), /SMTP failed/);
+	assert.equal(tickets[0].data.sending, undefined);
+	assert.equal(tickets[0].data.sent_at, undefined);
+	assert.ok(tickets[0].data.next_attempt_at > new Date());
+	t.mock.method(Ticket, 'findOneAndUpdate', () => ({ lean: async () => tickets.length === 1 ? tickets[0] : null }));
+	await Auth.retryConfirmations();
+	assert.equal(tokens.length, 2);
+	assert.notEqual(tokens[0], tokens[1]);
+	for (const [index, ticket] of tickets.entries()) {
+		assert.equal(ticket.hash, Support.hash(tokens[index]));
+		assert.ok(!JSON.stringify(ticket).includes(tokens[index]));
+		assert.equal(ticket.expires, user.email_confirm_by);
+	}
+	assert.equal(tickets[1].data.attempts, 2);
+	assert.equal(tickets[1].data.next_attempt_at, undefined);
+	assert.ok(tickets[1].data.sent_at);
+	t.mock.method(Ticket, 'findOne', () => ({ select() { return this; }, lean: async () => ({ _id: 1 }) }));
+	await assert.rejects(Auth.sendConfirmation(user), { status: 429, message: /just sent/ });
 });

@@ -868,3 +868,52 @@ test('an authenticated user without any remaining workspace can confirm an invit
 	await browser.json(path, 'POST', fields, 403);
 	assert.equal(await Member.exists({ user: user._id }), null);
 });
+
+test('failed signup mail is retried once across workers with a fresh token and the original deadline', async t => {
+	const email = randomUUID() + '@example.test';
+	const messages = [];
+	t.mock.method(Auth.mail, 'sendMail', async message => { messages.push(message); if (messages.length === 1) throw new Error('SMTP unavailable'); });
+	const user = await Auth.signup(email, 'Retry');
+	const filter = { kind: 'email-confirm', email };
+	const token = Fixture.mailUrl(messages[0]).searchParams.get('token');
+	const queued = await Ticket.findOne(filter).lean();
+	assert.equal(queued.hash, Support.hash(token));
+	assert.ok(!JSON.stringify(queued).includes(token));
+	assert.ok(queued.data.next_attempt_at > new Date());
+	assert.equal(queued.data.sending, undefined);
+	assert.equal(queued.data.sent_at, undefined);
+	await Auth.retryConfirmations();
+	assert.equal(messages.length, 1);
+	await Ticket.updateOne(filter, { $set: { 'data.next_attempt_at': new Date(0) } });
+	await Promise.all([Auth.retryConfirmations(), Auth.retryConfirmations()]);
+	assert.equal(messages.length, 2);
+	const next = Fixture.mailUrl(messages[1]).searchParams.get('token');
+	assert.notEqual(next, token);
+	const sent = await Ticket.findOne({ ...filter, hash: Support.hash(next) }).lean();
+	assert.equal(+sent.expires, +user.email_confirm_by);
+	assert.equal(sent.data.attempts, 2);
+	assert.ok(sent.data.sent_at);
+	assert.equal(await Ticket.exists({ ...filter, 'data.next_attempt_at': { $exists: true } }), null);
+	await assert.rejects(Auth.sendConfirmation(user), { status: 429 });
+	await Auth.confirmSignup(next);
+	assert.equal(await Ticket.exists(filter), null);
+});
+
+test('manual resend supersedes a failed confirmation immediately and expired or confirmed users stop retries', async t => {
+	const messages = [];
+	let offline = true;
+	t.mock.method(Auth.mail, 'sendMail', async message => { messages.push(message); if (offline) throw new Error('SMTP unavailable'); });
+	const manual = await Auth.signup(randomUUID() + '@example.test', 'Manual');
+	const expired = await Auth.signup(randomUUID() + '@example.test', 'Expired');
+	const confirmed = await Auth.signup(randomUUID() + '@example.test', 'Confirmed');
+	offline = false;
+	await Auth.sendConfirmation(manual);
+	assert.equal(messages.length, 4);
+	assert.equal(await Ticket.exists({ email: manual.email, 'data.next_attempt_at': { $exists: true } }), null);
+	await User.updateOne({ _id: expired._id }, { $set: { email_confirm_by: new Date(0) } });
+	await Auth.confirmSignup(Fixture.mailUrl(messages[2]).searchParams.get('token'));
+	assert.equal(await Ticket.exists({ email: confirmed.email, kind: 'email-confirm' }), null);
+	await Ticket.updateMany({ email: { $in: [expired.email, confirmed.email] }, kind: 'email-confirm' }, { $set: { 'data.next_attempt_at': new Date(0) } });
+	await Auth.retryConfirmations();
+	assert.equal(messages.length, 4);
+});

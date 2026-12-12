@@ -142,7 +142,13 @@ export class AdminSettings {
 		if (query.action) filter.operation = String(query.action).slice(0, 100);
 		if (query.actor) filter.actor = String(query.actor).slice(0, 254);
 		if (query.result === 'success') filter.status = { $lt: 400 }; else if (query.result === 'failure') filter.status = { $gte: 400 };
-		for (const [key, op] of [['from', '$gte'], ['to', '$lte']]) if (query[key]) { const date = new Date(query[key]); Support.assert(Number.isFinite(+date), 'Invalid date'); filter.createdAt = { ...filter.createdAt, [op]: date }; }
+		for (const [key, op] of [['from', '$gte'], ['to', '$lte']]) {
+			if (!query[key]) continue;
+			const date = new Date(query[key]);
+			Support.assert(Number.isFinite(+date), 'Invalid date');
+			if (key === 'to' && /^\d{4}-\d{2}-\d{2}$/.test(query[key])) date.setUTCHours(23, 59, 59, 999);
+			filter.createdAt = { ...filter.createdAt, [op]: date };
+		}
 		const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
 		const rows = await AdminAudit.aggregate([{ $unionWith: { coll: ApiAudit.collection.name, pipeline: [{ $addFields: { actor: { $toString: '$user' } } }] } }, { $match: filter }, { $sort: { createdAt: -1, _id: -1 } }, { $skip: (page - 1) * 50 }, { $limit: 51 }]);
 		return { rows: rows.slice(0, 50), more: rows.length > 50, page, query };

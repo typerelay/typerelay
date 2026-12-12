@@ -176,25 +176,27 @@ export class AdminAccounts {
 			lastId = users.at(-1)._id;
 			for (const { _id } of users) {
 				summary.checked++;
-				try { await Models.mongoose.connection.transaction(async session => {
-					const user = await Models.User.findOneAndUpdate({ _id, email_confirm_by: { $lte: now }, email_confirmation_retained: { $ne: true }, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
-					if (!user) return;
-					const memberships = await Models.Member.find({ user: _id }).session(session).read('primary').lean();
-					const solo = memberships.length === 1 && memberships[0].role === 'owner' && await Models.Member.countDocuments({ account: memberships[0].account }).session(session).read('primary') === 1;
-					// Legacy checkouts may still be awaiting a payment webhook when confirmation expires.
-					const account = solo && await Support.transactionRead(Models.Account.findById(memberships[0].account).select('billing.status +billing.checkout.session_id +billing.stripe_subscription_id').lean(), session);
-					const billing = account?.billing;
-					const subscribed = billing?.stripe_subscription_id && !Billing.terminalSubscription(billing.status);
-					if (!solo || subscribed || billing?.checkout?.session_id) {
-						const pending = solo && (!subscribed || billing.status === 'incomplete');
-						const update = pending ? { email_confirm_by: new Date(now.getTime() + Auth.confirmWindow) } : { email_confirmation_retained: true };
-						await Models.User.updateOne({ _id }, { $set: update }, { session });
-						summary.kept++;
-						return;
-					}
-					await AdminAccounts.markUserDeletion(user, memberships, session, true);
-					summary.deleted++;
-				}); } catch (error) { summary.failed = (summary.failed || 0) + 1; console.error(`Unconfirmed signup cleanup will retry: ${error.message}`); }
+				try {
+					const outcome = await Models.mongoose.connection.transaction(async session => {
+						const user = await Models.User.findOneAndUpdate({ _id, email_confirm_by: { $lte: now }, email_confirmation_retained: { $ne: true }, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
+						if (!user) return;
+						const memberships = await Models.Member.find({ user: _id }).session(session).read('primary').lean();
+						const solo = memberships.length === 1 && memberships[0].role === 'owner' && await Models.Member.countDocuments({ account: memberships[0].account }).session(session).read('primary') === 1;
+						// Legacy checkouts may still be awaiting a payment webhook when confirmation expires.
+						const account = solo && await Support.transactionRead(Models.Account.findById(memberships[0].account).select('billing.status +billing.checkout.session_id +billing.stripe_subscription_id').lean(), session);
+						const billing = account?.billing;
+						const subscribed = billing?.stripe_subscription_id && !Billing.terminalSubscription(billing.status);
+						if (!solo || subscribed || billing?.checkout?.session_id) {
+							const pending = solo && (!subscribed || billing.status === 'incomplete');
+							const update = pending ? { email_confirm_by: new Date(now.getTime() + Auth.confirmWindow) } : { email_confirmation_retained: true };
+							await Models.User.updateOne({ _id }, { $set: update }, { session });
+							return 'kept';
+						}
+						await AdminAccounts.markUserDeletion(user, memberships, session, true);
+						return 'deleted';
+					});
+					if (outcome) summary[outcome]++;
+				} catch (error) { summary.failed = (summary.failed || 0) + 1; console.error(`Unconfirmed signup cleanup will retry: ${error.message}`); }
 			}
 		}
 		return summary;
