@@ -231,3 +231,30 @@ test('saving a mobile rich snippet caches the image and preserves the same URL i
   assert.deepEqual(calls, [prefix + '![Tree](typerelay-asset:asset)']);
  } finally { dom.window.close(); }
 });
+
+test('pending mobile conflict shows the queued choice without offering a conflicting retry', () => {
+ const renderReview = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
+ for (const pending_choice of [undefined, 'local', 'server']) {
+  const dom = new JSDOM(renderReview({ mode: 'conflicts', title: 'Conflicts', items: [{ _id: 'one', pending_choice }] }));
+  const card = dom.window.document.querySelector('article');
+  assert.equal(card.querySelectorAll('[data-resolve]:not([hidden])').length, pending_choice ? 0 : 2);
+  if (pending_choice) assert.match(card.querySelector('[data-pending-choice]:not([hidden])').textContent, pending_choice === 'local' ? /Waiting to sync your version/ : /Waiting to sync the server version/);
+  dom.window.close();
+ }
+});
+
+test('queueing a choice updates the open card and removes only that card after sync', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const update = source.slice(source.indexOf("  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')"), source.indexOf("  if (!Auth.tokens) MobileApp.$('email-confirmation')"));
+ const renderReview = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
+ const conflicts = [{ _id: 'one' }, { _id: 'two' }];
+ const dom = new JSDOM(renderReview({ mode: 'conflicts', title: 'Conflicts', items: conflicts }), { runScripts: 'outside-only' });
+ const [first, second] = dom.window.document.querySelectorAll('article');
+ dom.window.eval(stripTypeScriptTypes('window.update = state => {' + update + '}'));
+ conflicts[0].pending_choice = 'local'; dom.window.update({ conflicts });
+ assert.equal(first.querySelector('[data-pending-choice="local"]').hidden, false);
+ assert.equal(first.querySelectorAll('[data-resolve]:not([hidden])').length, 0);
+ dom.window.update({ conflicts: [conflicts[1]] });
+ assert.equal(first.isConnected, false); assert.equal(second.isConnected, true);
+ dom.window.close();
+});

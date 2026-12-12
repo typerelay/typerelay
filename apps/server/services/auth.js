@@ -250,7 +250,7 @@ export class Auth {
 			}
 			await Device.updateOne({ _id: device._id }, { $set: { access: Support.hash(access), access_expires: new Date(Date.now() + 900000), refresh: Support.hash(refresh), refresh_expires: new Date(Date.now() + 90 * 86400000) }, $max: { last_active: new Date() } }, { session });
 		});
-		return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 900, account: String(device.account), device: String(device._id) };
+		return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 900, account: String(device.account), device: String(device._id), ...(device.oauth_client === 'typerelay-mobile' ? { user: String(device.user) } : {}) };
 	}
 	static async bearer(token) {
 		const device = await Device.findOne({ access: Support.hash(token), access_expires: { $gt: new Date() }, revoked: false }).lean();

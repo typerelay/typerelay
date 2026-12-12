@@ -83,7 +83,7 @@ export class MobileApp {
  static async refreshEmailConfirmation() { MobileApp.$('email-confirmation').hidden = !Auth.tokens || (await Auth.request('email-confirmation', 'GET')).confirmed; }
  static subscribe = (listener: () => void) => { MobileApp.listeners.add(listener); return () => MobileApp.listeners.delete(listener); };
  static snapshot = () => MobileApp.state;
- static async load() { const state = await Native.call('state'); if (Auth.tokens && state.mobile_bridge_version !== 2) throw new Error('The mobile native bridge is out of date. Rebuild or update the mobile app.'); MobileApp.state = state; for (const listener of MobileApp.listeners) listener(); }
+ static async load() { const state = Auth.tokens ? await Native.call('state') : { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] }; if (Auth.tokens && state.mobile_bridge_version !== 2) throw new Error('The mobile native bridge is out of date. Rebuild or update the mobile app.'); MobileApp.state = state; for (const listener of MobileApp.listeners) listener(); }
  static async sync() {
   if (!Auth.tokens || !MobileApp.active) return;
   if (!MobileApp.syncJob) MobileApp.syncJob = (async () => {
@@ -102,6 +102,12 @@ export class MobileApp {
   MobileApp.$('sync-status').textContent = `${state.pending} pending · ${state.conflicts.length} conflicts`;
   MobileApp.$('restore-draft').hidden = !state.draft;
   MobileApp.$('conflicts').hidden = !state.conflicts.length;
+  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')) {
+   const conflict = state.conflicts.find(item => item._id === card.dataset.reviewConflict);
+   if (!conflict) { card.remove(); continue; }
+   for (const status of card.querySelectorAll<HTMLElement>('[data-pending-choice]')) status.hidden = status.dataset.pendingChoice !== conflict.pending_choice;
+   for (const control of card.querySelectorAll<HTMLElement>('[data-resolve]')) control.hidden = !!conflict.pending_choice;
+  }
   if (!Auth.tokens) MobileApp.$('email-confirmation').hidden = true;
   MobileApp.$('settings-pending').textContent = String(state.pending);
   MobileApp.$('settings-conflicts').textContent = String(state.conflicts.length);
@@ -247,7 +253,7 @@ export class MobileApp {
   }); };
   for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-resolve]')) button.onclick = () => { void MobileApp.busy(button, async () => {
    await Native.call('resolve', { id: button.dataset.resolve, choice: button.dataset.choice, operation_id: button.dataset.operation ||= crypto.randomUUID() });
-   button.closest('article')?.remove(); await MobileApp.load(); await MobileApp.sync();
+   await MobileApp.load(); await MobileApp.sync();
   }); };
   Modal.getOrCreateInstance(MobileApp.$('detail-modal')).show();
  }

@@ -700,9 +700,11 @@ test('mobile OAuth binds callback, client, device metadata and rotated refresh t
   const tokens = await Auth.exchange(exchange);
   await assert.rejects(Auth.exchange(exchange), /Invalid authorization code/);
   const device = await Device.findById(tokens.device).lean();
+  assert.equal(tokens.user, String(device.user));
   assert.equal(device.os, os); assert.equal(device.client_type, 'mobile'); assert.equal(device.oauth_client, 'typerelay-mobile');
   await assert.rejects(Auth.exchange({ grant_type: 'refresh_token', client_id: 'typerelay-desktop', refresh_token: tokens.refresh_token }), /Invalid refresh client/);
   const rotated = await Auth.exchange({ grant_type: 'refresh_token', client_id: 'typerelay-mobile', refresh_token: tokens.refresh_token });
+  assert.equal(rotated.user, tokens.user);
   await assert.rejects(Auth.exchange({ grant_type: 'refresh_token', client_id: 'typerelay-mobile', refresh_token: tokens.refresh_token }), /Invalid refresh/);
   assert.equal((await Auth.bearer(rotated.access_token)).device, tokens.device);
   await Device.updateOne({ _id: tokens.device }, { $set: { revoked: true } });

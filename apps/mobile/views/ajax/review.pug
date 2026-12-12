@@ -13,15 +13,17 @@ div
 				h2 Nothing to review
 				p TypeRelay has no recovered or conflicting edits waiting for you.
 		each item, index in items
-			article.settings-section.review-card
+			article.settings-section.review-card(data-review-conflict=mode === 'conflicts' ? item._id : undefined)
 				if mode==='conflicts'
 					each label, key in {local: 'My version', server: 'Server version'}
 						- var version = item[key]
 						span.eyebrow= label
 						h3= version && (version.title || version.trigger) || 'Deleted snippet'
 						pre.review-content= version && version.content && (version.content.text || version.content.markdown) || ''
-					button.secondary-button(type="button" data-resolve=item._id data-choice="server") Keep server
-					button.primary-button(type="button" data-resolve=item._id data-choice="local") Keep my version
+					p(data-pending-choice="local" hidden=item.pending_choice !== 'local') Waiting to sync your version.
+					p(data-pending-choice="server" hidden=item.pending_choice !== 'server') Waiting to sync the server version.
+					button.secondary-button(type="button" data-resolve=item._id data-choice="server" hidden=!!item.pending_choice) Keep server
+					button.primary-button(type="button" data-resolve=item._id data-choice="local" hidden=!!item.pending_choice) Keep my version
 				else
 					- var version = item.data && (item.data.value || item.data.record || item.data)
 					span.eyebrow Recovered edit
