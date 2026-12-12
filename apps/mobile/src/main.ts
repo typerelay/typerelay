@@ -40,7 +40,7 @@ export class MobileApp {
  static draftTimer: ReturnType<typeof setTimeout>;
  static draftJob: Promise<unknown> = Promise.resolve();
  static clearingDraft = false;
- static editing: { library: string; id?: string; revision: number; record_revision?: number; operation_id: string; source_library?: string } | null = null;
+ static editing: { library: string; destination_audience: string; id?: string; revision: number; record_revision?: number; operation_id: string; source_library?: string } | null = null;
  static richView: any;
  static template: any;
  static codeReadonly = false;
@@ -189,11 +189,19 @@ export class MobileApp {
   }
   if (!replacedOperation && MobileApp.state.draft && (!draft?.editing?.operation_id || draft.editing.operation_id !== MobileApp.state.draft.editing?.operation_id)) { const answer = await Swal.fire({ title: 'Replace the saved draft?', text: 'Resume the existing draft from the snippet list to keep editing it.', showCancelButton: true, confirmButtonText: 'Replace draft' }); if (!answer.isConfirmed) return; Auth.assert(version); if (!MobileApp.library(library._id).permissions.edit) throw new Error('Library is read-only'); }
   if (draft?.editing?.source_library && !MobileApp.library(draft.editing.source_library).permissions.read) throw new Error('The draft library is no longer readable.');
+  const destination = MobileApp.library(library._id);
+  if (library.audience !== destination.audience || (draft && draft.editing.destination_audience !== destination.audience)) {
+   const answer = await Swal.fire({ title: 'Review library sharing', text: destination.name + (destination.shared ? ' is shared. People with access can read your snippet.' : ' is personal.'), showCancelButton: true, focusCancel: true, confirmButtonText: 'Continue editing' });
+   if (!answer.isConfirmed) return;
+   Auth.assert(version);
+   const current = MobileApp.library(library._id);
+   if (!current.permissions.edit || current.audience !== destination.audience) throw new Error('Library access changed. Review the destination again.');
+  }
   MobileApp.richView?.destroy(); MobileApp.richView = null;
   MobileApp.$('editor-content').replaceChildren(MobileApp.fragment(edit({ libraries: MobileApp.state.libraries, library, snippet, draft })));
-  MobileApp.editing = draft?.editing || { library: library._id, id: snippet?.id, revision: library.editor_revision, record_revision: snippet?.revision, operation_id: crypto.randomUUID() };
+  MobileApp.editing = { ...(draft?.editing || { library: library._id, id: snippet?.id, revision: library.editor_revision, record_revision: snippet?.revision, operation_id: crypto.randomUUID() }), destination_audience: destination.audience };
   MobileApp.editorDirty = Boolean(draft);
-  if (draft) { for (const id of ['title', 'trigger', 'replace', 'edit-library']) if (id in draft.fields) MobileApp.input(id).value = draft.fields[id]; MobileApp.$('template-options').dataset.variables = JSON.stringify(draft.variables || {}); }
+  if (draft) { for (const id of ['title', 'trigger', 'replace']) if (id in draft.fields) MobileApp.input(id).value = draft.fields[id]; MobileApp.$('template-options').dataset.variables = JSON.stringify(draft.variables || {}); }
   MobileApp.template = new TemplateEditor(MobileApp);
   MobileApp.configureEditor();
   const typeLabels: Record<string, string> = { plain_text: 'Text', code: 'Code', rich_text: 'Rich text' };
@@ -205,7 +213,12 @@ export class MobileApp {
    typeMenu.hidden = true; typeButton.setAttribute('aria-expanded', 'false'); MobileApp.$('language-field').hidden = option.dataset.snippetType !== 'code';
    MobileApp.configureEditor(); MobileApp.scheduleDraft();
   };
-  MobileApp.input('edit-library').onchange = () => { const selected = MobileApp.library(MobileApp.input('edit-library').value); MobileApp.editing = { library: selected._id, revision: selected.editor_revision, operation_id: crypto.randomUUID(), source_library: MobileApp.editing?.source_library }; MobileApp.scheduleDraft(); };
+  const selector = MobileApp.$('edit-library') as HTMLSelectElement;
+  selector.onchange = () => {
+   const option = selector.selectedOptions[0];
+   MobileApp.editing = { library: option.value, destination_audience: option.dataset.audience!, revision: Number(option.dataset.revision), operation_id: crypto.randomUUID(), source_library: MobileApp.editing?.source_library };
+   MobileApp.scheduleDraft();
+  };
   MobileApp.$('editor-form').addEventListener('input', MobileApp.scheduleDraft);
   MobileApp.$('editor-form').addEventListener('click', event => { const target = event.target as HTMLElement; if (!target.closest('#type-picker')) { typeMenu.hidden = true; typeButton.setAttribute('aria-expanded', 'false'); } if (!target.closest('.mobile-select')) for (const menu of MobileApp.$('editor-form').querySelectorAll<HTMLElement>('.mobile-select-menu')) menu.hidden = true; });
   MobileApp.$('cancel-edit').onclick = () => { Modal.getInstance(MobileApp.$('form-modal'))?.hide(); };
@@ -259,7 +272,7 @@ export class MobileApp {
  }
  static saveAsNew = async () => {
   const save = MobileApp.$('save') as HTMLButtonElement; if (save.disabled || !MobileApp.editing?.id) return;
-  MobileApp.editing = { library: MobileApp.editing.library, revision: MobileApp.editing.revision, operation_id: crypto.randomUUID() };
+  MobileApp.editing = { library: MobileApp.editing.library, destination_audience: MobileApp.editing.destination_audience, revision: MobileApp.editing.revision, operation_id: crypto.randomUUID() };
   MobileApp.input('trigger').value = ''; MobileApp.editorDirty = true;
   MobileApp.$('save-as-new').hidden = true; MobileApp.$('delete-editor-item').hidden = true;
   save.disabled = true;
@@ -318,7 +331,10 @@ export class MobileApp {
   if (!select) throw new Error('No editable libraries are available.');
   if (!select.value) { select.focus(); return; }
   const library = MobileApp.state.libraries.find(library => library._id === select.value && library.permissions.edit);
-  if (!library) { select.parentElement?.remove(); MobileApp.reviewDestination(button)?.focus(); throw new Error('The selected library is no longer editable.'); }
+  if (!library || library.audience !== select.selectedOptions[0].dataset.audience) {
+   select.parentElement?.remove(); MobileApp.reviewDestination(button)?.focus();
+   throw new Error(library ? 'Library sharing changed. Choose a destination again.' : 'The selected library is no longer editable.');
+  }
   return library;
  }
  static async resumeDraft() {
@@ -338,7 +354,7 @@ export class MobileApp {
    save.onclick = () => { void MobileApp.busy(save, async () => {
     const destination = MobileApp.selectedReviewLibrary(save);
     if (!destination) return;
-    const editing = { library: destination._id, revision: destination.editor_revision, operation_id: crypto.randomUUID(), source_library: source._id };
+    const editing = { library: destination._id, destination_audience: destination.audience, revision: destination.editor_revision, operation_id: crypto.randomUUID(), source_library: source._id };
     await MobileApp.closeReview(detail); Auth.assert(session);
     await MobileApp.openEditor(destination, undefined, { ...draft, editing, fields: { ...draft.fields, trigger: '', 'edit-library': destination._id } }, draft.editing.operation_id);
    }); };
@@ -359,13 +375,16 @@ export class MobileApp {
   for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-restore]')) {
    const item = items[Number(button.dataset.restore)]; const version = item.version;
    const originalLibrary = () => MobileApp.state.libraries.find(library => library._id === item.library && library.permissions.edit);
-   if (!originalLibrary()) MobileApp.reviewDestination(button);
+   const original = originalLibrary();
+   const audience = original?.audience;
+   if (!original) MobileApp.reviewDestination(button);
    button.onclick = () => { void MobileApp.busy(button, async () => {
     Auth.assert(session);
     const chosen = button.parentElement!.querySelector('[data-review-destination]');
-    const library = (!chosen && originalLibrary()) || MobileApp.selectedReviewLibrary(button);
+    const current = originalLibrary();
+    const library = !chosen && current && current.audience === audience ? current : MobileApp.selectedReviewLibrary(button);
     if (!library) return;
-    const draft = { editing: { library: library._id, revision: library.editor_revision, operation_id: crypto.randomUUID() }, fields: { title: version.title || '', trigger: '', 'snippet-type': version.content.type === 'template' ? 'plain_text' : version.content.type, language: version.content.language || 'plain_text', replace: version.content.markdown || version.content.text, 'edit-library': library._id }, variables: version.content.variables || {} };
+    const draft = { editing: { library: library._id, destination_audience: library.audience, revision: library.editor_revision, operation_id: crypto.randomUUID() }, fields: { title: version.title || '', trigger: '', 'snippet-type': version.content.type === 'template' ? 'plain_text' : version.content.type, language: version.content.language || 'plain_text', replace: version.content.markdown || version.content.text, 'edit-library': library._id }, variables: version.content.variables || {} };
     await MobileApp.closeReview(MobileApp.$('detail-modal')); Auth.assert(session);
     await MobileApp.openEditor(library, undefined, draft);
    }); };

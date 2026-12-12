@@ -7,12 +7,12 @@ let items = [];
 let matches = [];
 let selectedIndex = -1;
 let openingOptions = false;
-let copying = false;
+let copying = null;
+let session = 0;
+let updates = 0;
 let aiOrigin='';
 const ai=new AiClient({request:(path,method='GET',body)=>send({type:'ai-request',path,method,body}),identity:()=>aiOrigin+':'+ai.status?.identity?.account+':'+ai.status?.identity?.user,notify:(message,icon)=>Swal.fire({toast:true,position:"top-end",title:message,icon:icon||"success",timer:4000,showConfirmButton:false}),manage:()=>chrome.tabs.create({url:aiOrigin+'/?account='+encodeURIComponent(ai.status?.identity?.account||'')+'#settings-ai'})});
 ai.bindSearch(document.querySelector('[data-ai-search]'),async()=>({libraries:[...new Set(items.map(item=>item.library_id))]}),async result=>{let current=await send({type:'snapshot'});if(current.items?.some(item=>!Number.isSafeInteger(item.revision))){await send({type:'sync'});current=await send({type:'snapshot'});}const item=current.items?.find(item=>item.id===result.id&&item.library_id===result.library);if(!item||item.revision!==result.revision)throw Error('This snippet changed. Sync and search again.');await copy(item);});
-void send({type:'status'}).then(async value=>{aiOrigin=value.origin;if(value.connected)await ai.refresh();document.querySelector('#ai-create').href=aiOrigin+'/?account='+encodeURIComponent(ai.status?.identity?.account||'')+'#ai-create';}).catch(()=>ai.update());
-
 function status(message) { $('#status').textContent = message; $('#status').hidden = !message; }
 
 async function openSettings() {
@@ -31,7 +31,8 @@ function requireCopyable(rendered) {
 
 async function copy(item) {
 	if (copying) return;
-	copying = true;
+	copying = item;
+	const version = session;
 	status('');
 	const row = document.getElementById('result-' + item.id);
 	row?.setAttribute('aria-busy', 'true');
@@ -43,6 +44,7 @@ async function copy(item) {
 		}
 		const prepare = async (values, preview) => {
 			const result = await send({ type: 'prepare', id: item.id, values, preview });
+			if (version !== session || copying !== item) throw Error('This snippet is no longer available.');
 			if (result.item.library_id !== item.library_id || result.item.revision !== item.revision) { await refresh(); throw Error('This snippet changed. Search again.'); }
 			return result;
 		};
@@ -56,7 +58,10 @@ async function copy(item) {
 			$('#signed-in').hidden = true;
 			panel.hidden = false;
 			try { values = await promptFields(panel, fields, preview.rendered.variables, 'Copy'); }
-			finally { panel.hidden = true; panel.replaceChildren(); $('#signed-in').hidden = false; $('#search').focus(); }
+			finally {
+				panel.hidden = true; panel.replaceChildren();
+				if (version === session) { $('#signed-in').hidden = false; $('#search').focus(); }
+			}
 			if (values === null) return;
 		}
 		const result = await prepare(values, false);
@@ -67,7 +72,7 @@ async function copy(item) {
 		await send({ type: 'usage', event: { event_id: crypto.randomUUID(), identity: result.statisticsIdentity, library: result.item.library_id, snippet: result.item.id, shared: result.item.shared, action: 'copy', client: 'extension', occurred_at: new Date().toISOString(), characters: Math.max(0, (result.rendered.characters ?? [...result.rendered.text].length)) } }).catch(() => undefined);
 		if (result.rendered.cursor) status('Copied text. Cursor positioning was omitted.'); else window.close();
 	} catch (error) { status(error.message); }
-	finally { copying = false; row?.removeAttribute('aria-busy'); }
+	finally { if (copying === item) copying = null; row?.removeAttribute('aria-busy'); }
 }
 
 function select(index, scroll = false) {
@@ -78,15 +83,25 @@ function select(index, scroll = false) {
 	else $('#search').removeAttribute('aria-activedescendant');
 }
 
-function results() {
+function results(preserve = false) {
+	const selectedId = preserve && matches[selectedIndex]?.id;
 	const query = $('#search').value.trim().toLowerCase();
 	const list = $('#results');
 	if (!query) { matches = []; list.replaceChildren(); list.hidden = true; $('#search').setAttribute('aria-expanded', 'false'); $('#search-message').hidden = true; $('#search-message').textContent = ''; select(-1); return; }
 	matches = items.filter(item => [item.trigger, item.title, item.library].some(value => value?.toLowerCase().includes(query))).slice(0, 20);
-	const fragment = document.createDocumentFragment();
-	for (const item of matches) {
+	const existing = new Map([...list.children].map(row => [row.id, row]));
+	for (const [index, item] of matches.entries()) {
+		const id = 'result-' + item.id;
+		const signature = JSON.stringify([item.library_id, item.revision, item.title, item.trigger, item.library, item.abbreviation_collision]);
+		const previous = existing.get(id);
+		if (preserve && Number.isSafeInteger(item.revision) && previous?.dataset.signature === signature) {
+			if (previous !== list.children[index]) list.insertBefore(previous, list.children[index] || null);
+			existing.delete(id);
+			continue;
+		}
 		const row = $('#result-template').content.firstElementChild.cloneNode(true);
-		row.id = 'result-' + item.id;
+		row.id = id;
+		row.dataset.signature = signature;
 		row.querySelector('strong').textContent = item.title || item.trigger || 'Untitled snippet';
 		row.querySelector('small').textContent = item.library + ' · ' + (item.trigger || 'Search only') + (item.abbreviation_collision ? ' · Abbreviation paused: duplicate' : '');
 		row.querySelector('.result-summary').addEventListener('click', () => void copy(item));
@@ -128,31 +143,39 @@ function results() {
 				message.hidden = !keys;
 			} catch (error) { if (row.isConnected && serial === previewSerial) message.textContent = error.message; }
 		});
-		fragment.append(row);
+		list.insertBefore(row, list.children[index] || null);
 	}
-	list.replaceChildren(fragment);
+	for (const row of existing.values()) row.remove();
 	list.hidden = !matches.length;
 	$('#search').setAttribute('aria-expanded', String(!!matches.length));
 	$('#search-message').hidden = !!matches.length;
 	$('#search-message').textContent = matches.length ? '' : 'No snippets found.';
-	select(0);
+	select(Math.max(0, matches.findIndex(item => item.id === selectedId)));
 }
 
 async function refresh() {
+	const version = session;
 	const state = await send({ type: 'status' });
+	if (version !== session) return;
+	aiOrigin = state.origin;
 	$('#open-app').href = `${state.origin}/`;
 	$('#open-app').hidden = !state.origin;
 	if (!state.connected) { $('#signed-out').hidden = false; $('#signed-in').hidden = true; status(state.authError || 'Sign in from options.'); await openSettings(); return; }
 	$('#signed-out').hidden = true;
 	$('#signed-in').hidden = false;
 	status(state.authError || '');
-	items = (await send({ type: 'snapshot' })).items;
-	results();
+	void ai.refresh().then(() => {
+		if (version === session) $('#ai-create').href = aiOrigin + '/?account=' + encodeURIComponent(ai.status?.identity?.account || '') + '#ai-create';
+	}).catch(() => ai.update());
+	const before = updates;
+	const snapshot = await send({ type: 'snapshot' });
+	if (version !== session) return;
+	if (updates === before) { items = snapshot.items; results(true); }
 	$('#search').focus();
 }
 
 $('#settings').addEventListener('click', () => void openSettings());
-$('#search').addEventListener('input', results);
+$('#search').addEventListener('input', () => results());
 $('#search').addEventListener('keydown', event => {
 	if (event.key === 'ArrowDown' && matches.length) { event.preventDefault(); select(selectedIndex + 1, true); }
 	if (event.key === 'ArrowUp' && matches.length) { event.preventDefault(); select(selectedIndex - 1, true); }
@@ -160,4 +183,32 @@ $('#search').addEventListener('keydown', event => {
 });
 void refresh().catch(error => status(error.message));
 
-chrome.storage.onChanged.addListener((changes,area)=>{const old=changes.tokens?.oldValue;const next=changes.tokens?.newValue;if(area==="local"&&(changes.server||changes.origin||(changes.tokens&&(!old||!next||old.account!==next.account||old.device!==next.device)))){ai.reset();void send({type:"status"}).then(async value=>{aiOrigin=value.origin;if(value.connected)await ai.refresh();}).catch(()=>ai.update());}});
+chrome.storage.onChanged.addListener((changes, area) => {
+	if (area !== 'local') return;
+	const old = changes.tokens?.oldValue;
+	const next = changes.tokens?.newValue;
+	const changed = changes.server || changes.origin || (changes.tokens && (!old || !next || old.account !== next.account || old.device !== next.device || old.user !== next.user));
+	if (!changed && !changes.items) return;
+	updates++;
+	items = changed ? [] : changes.items.newValue || [];
+	if (changed) {
+		session++;
+		ai.reset();
+		$('#signed-in').hidden = true;
+		$('#search').value = '';
+		$('[data-ai-query]').value = '';
+	} else {
+		ai.cancel();
+		for (const row of document.querySelectorAll('[data-ai-result]')) {
+			if (!items.some(item => item.id === row.dataset.snippet && item.library_id === row.dataset.library && item.revision === Number(row.dataset.revision))) row.remove();
+		}
+	}
+	$('[data-ai-search-status]').textContent = '';
+	if (copying && !items.some(item => item.id === copying.id && item.library_id === copying.library_id && item.revision === copying.revision)) {
+		copying = null;
+		$('#copy-prompt [data-cancel]')?.click();
+	}
+	results(true);
+	if (changes.tokens && !next) { $('#signed-out').hidden = false; status('Sign in from options.'); }
+	else if (changed) void refresh().catch(error => status(error.message));
+});

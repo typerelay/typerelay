@@ -32,6 +32,8 @@ final class KeyboardViewController: UIInputViewController {
     private var values: [String: String] = [:]
     private var field: String?
     private var fieldLabel = ""
+    private var fieldMultiline = false
+    private var returnKey: UIButton?
     private var matches: [SnippetMatch] = []
     private var fragment = ""
     private var anchorContext: String?
@@ -40,7 +42,10 @@ final class KeyboardViewController: UIInputViewController {
     private var anchorFragment = ""
     private var anchorValid = false
     private var changingHost = false
-    private var mode = KeyboardMode.typing
+    private var mode = KeyboardMode.typing {
+        didSet { returnKey?.setTitle(returnTitle, for: .normal) }
+    }
+    private var returnTitle: String { mode == .fieldEditing && !fieldMultiline ? "Done" : "Return" }
     private var browseAll = false
     private var previewReturnMode = KeyboardMode.typing
     private var shifted = false
@@ -121,12 +126,14 @@ final class KeyboardViewController: UIInputViewController {
         removeArrangedSubviews(controls)
         let mode = key(numbers ? "ABC" : "?123", special: true) { [weak self] in guard let self else { return }; self.numbers.toggle(); self.shifted = false; self.keys() }
         let space = key("Space") { [weak self] in self?.type(" ") }
-        let returnKey = key("Return", special: true) { [weak self] in self?.type("\n") }
+        let returnKey = key(returnTitle, special: true) { [weak self] in self?.type("\n") }
+        self.returnKey = returnKey
         controls.addArrangedSubview(mode)
         if numbers { let delete = key("Delete", special: true) { [weak self] in self?.erase() }; controls.addArrangedSubview(space); controls.addArrangedSubview(delete); controls.addArrangedSubview(returnKey); NSLayoutConstraint.activate([mode.widthAnchor.constraint(equalTo: controls.widthAnchor, multiplier: 0.17), delete.widthAnchor.constraint(equalTo: mode.widthAnchor), returnKey.widthAnchor.constraint(equalTo: mode.widthAnchor)]) }
         else { let comma = key(",") { [weak self] in self?.type(",") }; let period = key(".") { [weak self] in self?.type(".") }; controls.addArrangedSubview(comma); controls.addArrangedSubview(space); controls.addArrangedSubview(period); controls.addArrangedSubview(returnKey); NSLayoutConstraint.activate([mode.widthAnchor.constraint(equalTo: controls.widthAnchor, multiplier: 0.17), comma.widthAnchor.constraint(equalTo: controls.widthAnchor, multiplier: 0.11), period.widthAnchor.constraint(equalTo: comma.widthAnchor), returnKey.widthAnchor.constraint(equalTo: mode.widthAnchor)]) }
     }
     private func type(_ text: String) {
+        if mode == .fieldEditing && text == "\n" && !fieldMultiline { showPreview(); return }
         if mode == .fieldEditing, let field { values[field, default: ""] += text; updateFieldHeader(); return }
         if mode == .search { if text != "\n" { query += text; updateSearch() }; return }
         changingHost = true; textDocumentProxy.insertText(text); changingHost = false
@@ -250,13 +257,17 @@ final class KeyboardViewController: UIInputViewController {
         do { let rendered = try render(preview: true); if !(rendered["fields"] as? [String] ?? []).isEmpty || rendered["html"] != nil || !(rendered["assets"] as? [String] ?? []).isEmpty || !keyActions(rendered).isEmpty { showPreview() } else { insert() } }
         catch { if !clearStaleSelection(error) { status.text = error.localizedDescription; status.isHidden = false } }
     }
-    private func render(preview: Bool) throws -> [String: Any] { try TypeRelayCore.execute(["action": "keyboard_render", "generation": snapshot["generation"] ?? "", "library": selectionLibrary, "id": selection?["id"] ?? "", "values": values, "preview": preview], keyboard: true)["data"] as? [String: Any] ?? [:] }
+    private func render(preview: Bool, defaults: Bool = false) throws -> [String: Any] { try TypeRelayCore.execute(["action": "keyboard_render", "generation": snapshot["generation"] ?? "", "library": selectionLibrary, "id": selection?["id"] ?? "", "values": defaults ? [:] : values, "preview": preview], keyboard: true)["data"] as? [String: Any] ?? [:] }
     private func keyActions(_ rendered: [String: Any]) -> String { [("enter_actions", "Enter"), ("tab_actions", "Tab")].compactMap { (rendered[$0.0] as? Int ?? 0) > 0 ? $0.1 : nil }.joined(separator: " and ") }
     private func previewText(_ rendered: [String: Any]) -> String {
         let text = rendered["text"] as? String ?? ""
         if let cursor = rendered["cursor"] as? [String: Any], let offset = cursor["utf16"] as? Int { let source = text as NSString; return source.substring(to: offset) + "▏ [Cursor position]" + source.substring(from: offset) }
         guard let steps = rendered["steps"] as? [[String: Any]] else { return text }
         return steps.map { step in switch step["kind"] as? String { case "enter": return "⏎ [Enter key]"; case "tab": return "⇥ [Tab key]"; default: return step["text"] as? String ?? "" } }.joined()
+    }
+    private func showFields(_ rendered: [String: Any]) {
+        let definitions = rendered["variables"] as? [String: [String: Any]] ?? (rendered["template"] as? [String: Any])?["variables"] as? [String: [String: Any]] ?? [:]
+        for name in rendered["fields"] as? [String] ?? [] { let definition = definitions[name] ?? [:]; if values[name] == nil { values[name] = definition["default"] as? String ?? "" }; let label = definition["label"] as? String ?? name; let item = choiceButton((label.isEmpty ? name : label) + ": " + (values[name] ?? "")) { [weak self] in self?.showFieldEditing(name: name, label: label.isEmpty ? name : label, multiline: definition["multiline"] as? Bool ?? false) }; item.heightAnchor.constraint(equalToConstant: 48).isActive = true; overlayBody.addArrangedSubview(item) }
     }
     private func showPreview(message: String? = nil) {
         guard let selection else { return showTyping() }
@@ -266,8 +277,7 @@ final class KeyboardViewController: UIInputViewController {
         previewScroll = UIScrollView(); attach(previewScroll)
         do {
             let rendered = try render(preview: true)
-            let definitions = rendered["variables"] as? [String: [String: Any]] ?? (rendered["template"] as? [String: Any])?["variables"] as? [String: [String: Any]] ?? [:]
-            for name in rendered["fields"] as? [String] ?? [] { let definition = definitions[name] ?? [:]; if values[name] == nil { values[name] = definition["default"] as? String ?? "" }; let label = definition["label"] as? String ?? name; let item = choiceButton((label.isEmpty ? name : label) + ": " + (values[name] ?? "")) { [weak self] in self?.showFieldEditing(name: name, label: label.isEmpty ? name : label) }; item.heightAnchor.constraint(equalToConstant: 48).isActive = true; overlayBody.addArrangedSubview(item) }
+            showFields(rendered)
             if let message { let warning = UILabel(); warning.text = message; warning.textColor = .systemRed; warning.numberOfLines = 2; warning.font = .preferredFont(forTextStyle: .caption1); overlayBody.addArrangedSubview(warning) }
             let preview = UILabel(); preview.numberOfLines = 0; preview.font = .preferredFont(forTextStyle: .body); preview.text = previewText(rendered); overlayBody.addArrangedSubview(preview)
             let keys = keyActions(rendered); let supported = keys.isEmpty
@@ -276,13 +286,14 @@ final class KeyboardViewController: UIInputViewController {
             let insert = button("Insert text") { [weak self] in self?.insert() }; insert.isEnabled = supported; overlayFooter.addArrangedSubview(insert)
         } catch {
             if clearStaleSelection(error) { return }
+            if let original = try? render(preview: true, defaults: true) { showFields(original) }
             let failure = UILabel(); failure.text = error.localizedDescription; failure.numberOfLines = 0; failure.textColor = .systemRed; overlayBody.addArrangedSubview(failure)
             overlayFooter.addArrangedSubview(button("Cancel") { [weak self] in self?.values.removeAll(); self?.showTyping() })
         }
         overlayFooter.heightAnchor.constraint(equalToConstant: 44).isActive = true; overlayStack.addArrangedSubview(overlayFooter); updateLayout()
     }
-    private func showFieldEditing(name: String, label: String) {
-        mode = .fieldEditing; field = name; fieldLabel = label; typingStack.isHidden = false; overlayStack.isHidden = true; searchPanel.isHidden = true; candidateScroll.isHidden = false; strip.isHidden = false; status.isHidden = true; removeArrangedSubviews(candidateRow)
+    private func showFieldEditing(name: String, label: String, multiline: Bool) {
+        fieldMultiline = multiline; mode = .fieldEditing; field = name; fieldLabel = label; typingStack.isHidden = false; overlayStack.isHidden = true; searchPanel.isHidden = true; candidateScroll.isHidden = false; strip.isHidden = false; status.isHidden = true; removeArrangedSubviews(candidateRow)
         fieldButton = choiceButton("") {}; fieldButton.widthAnchor.constraint(equalToConstant: 260).isActive = true; candidateRow.addArrangedSubview(fieldButton); updateFieldHeader()
         setAllAction("Done") { [weak self] in self?.showPreview() }; updateLayout()
     }
