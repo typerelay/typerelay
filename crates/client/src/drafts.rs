@@ -28,7 +28,9 @@ impl Draft {
         file.entries = index.map(|i| vec![file.entries[i].clone()]).unwrap_or_default();
         file.ids = index.map(|i| vec![file.ids[i].clone()]).unwrap_or_default();
         file.revisions = index.map(|i| vec![file.revisions[i]]).unwrap_or_default();
-        Self { id: uuid::Uuid::new_v4().to_string(), origin_library:file.id.clone(), origin_snippet:file.ids.first().cloned(), file, entry, destination, destination_audience: None, conflict: None, conflict_revision: None, recovery_id: None, updated_at: chrono::Utc::now().to_rfc3339() }
+        // The reviewed audience travels with the draft, including saves to the original library.
+        let destination_audience = if destination.is_none() { file.audience.clone() } else { None };
+        Self { id: uuid::Uuid::new_v4().to_string(), origin_library:file.id.clone(), origin_snippet:file.ids.first().cloned(), file, entry, destination, destination_audience, conflict: None, conflict_revision: None, recovery_id: None, updated_at: chrono::Utc::now().to_rfc3339() }
     }
     pub fn available(directory: &Path, drafts: Vec<Self>) -> Result<Vec<Self>> {
         let mut available=Vec::new();
@@ -95,11 +97,10 @@ impl Database {
         let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
         let stored: Option<String> = self.connection.query_row("SELECT data FROM tui_drafts WHERE id=?1 AND identity=?2",params![draft.id,identity.to_string()],|row|row.get(0)).optional()?;
         ensure!(stored.as_deref()==Some(serde_json::to_string(draft)?.as_str()), "Draft changed or was already saved; reload Drafts");
-        if let Some(id) = &draft.destination {
-            self.check_audience(id, draft.destination_audience.as_deref().unwrap_or("personal"))?;
-        }
+        let destination = draft.destination.as_deref().unwrap_or(&draft.file.id);
+        self.check_audience(destination, draft.destination_audience.as_deref().unwrap_or("personal"))?;
         let file = if as_new {
-            let file = self.editor_id(draft.destination.as_deref().unwrap_or(&draft.file.id))?;
+            let file = self.editor_id(destination)?;
             self.edit(&file,None,Some(draft.entry.clone()))?
         } else if let Some(destination)=&draft.destination {
             if draft.file.ids.is_empty() { self.edit(&self.editor_id(destination)?,None,Some(draft.entry.clone()))? } else { self.edit_move(&draft.file,0,draft.entry.clone(),destination)? }

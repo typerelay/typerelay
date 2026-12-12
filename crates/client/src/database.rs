@@ -55,7 +55,8 @@ impl Database {
 			CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,mime_type TEXT NOT NULL,size INTEGER NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,animated INTEGER NOT NULL DEFAULT 0,source_urls TEXT NOT NULL DEFAULT '[]',data BLOB NOT NULL,uploaded INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS library_asset_sources(library TEXT NOT NULL REFERENCES libraries(id) ON UPDATE CASCADE ON DELETE CASCADE,asset TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,urls TEXT NOT NULL,PRIMARY KEY(library,asset));
             CREATE TABLE IF NOT EXISTS snippet_assets(snippet TEXT NOT NULL,asset TEXT NOT NULL,PRIMARY KEY(snippet,asset));
-            CREATE INDEX IF NOT EXISTS snippet_asset_asset ON snippet_assets(asset);")?;
+            CREATE INDEX IF NOT EXISTS snippet_asset_asset ON snippet_assets(asset);
+            CREATE TRIGGER IF NOT EXISTS remove_snippet_assets AFTER DELETE ON snippets BEGIN DELETE FROM snippet_assets WHERE snippet=OLD.id; END;")?;
         if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('recovery') WHERE name='reason')",[],|row|row.get::<_,bool>(0))? { connection.execute("ALTER TABLE recovery ADD COLUMN reason TEXT NOT NULL DEFAULT ''",[])?; }
         connection.execute("DELETE FROM meta WHERE key='staged'",[])?;
         let db = Self { connection, directory: directory.to_owned(), #[cfg(test)] record_scans: Default::default() };
@@ -374,16 +375,9 @@ impl Database {
         let mut changes = std::collections::BTreeMap::<_,Vec<Value>>::new();
         let mut snippet_trash = std::collections::BTreeMap::new();
         let mut held_triggers = std::collections::BTreeMap::<_,std::collections::BTreeMap<String,String>>::new();
-        let ids = bases.keys().chain(locals.keys()).cloned().collect::<std::collections::BTreeSet<_>>();
-        for id in ids {
+        for (id,(source,mut base)) in bases {
             if purged.contains(id.as_str()) { continue; }
             let local = locals.remove(&id);
-            let Some((source,mut base)) = bases.remove(&id) else {
-                if let Some((library,local)) = local && let Some(value) = Self::sync_value(&local) {
-                    changes.entry(library).or_default().push(json!({"id":id,"base_revision":null,"base":null,"value":value}));
-                }
-                continue;
-            };
             let Some((destination,mut local)) = local else {
                 let destination: Option<(String,bool)> = self.connection.query_row("SELECT snippets.library,libraries.synced FROM snippets JOIN libraries ON libraries.id=snippets.library WHERE snippets.id=?1", [&id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
                 if let Some((destination,synced)) = destination && !matched.contains(&destination) && (!synced || enrolling.contains(id.as_str())) {
@@ -432,6 +426,14 @@ impl Database {
                 *advances.entry(destination.clone()).or_default() += 1;
             }
         }
+        // Existing rows keep their positions. The server appends new rows in submission order.
+        let mut additions = locals.into_iter().collect::<Vec<_>>();
+        additions.sort_by_key(|(_,(_,record))| record["position"].as_i64());
+        for (id,(library,local)) in additions {
+            if !purged.contains(id.as_str()) && let Some(value) = Self::sync_value(&local) {
+                changes.entry(library).or_default().push(json!({"id":id,"base_revision":null,"base":null,"value":value}));
+            }
+        }
         let mut queue_changes = |id: &String, changes: Vec<Value>| {
             let base = &library_bases[id];
             *advances.entry(id.clone()).or_default() += 1;
@@ -442,8 +444,12 @@ impl Database {
         let mut deferred = Vec::new();
         for (id,changes) in changes {
             let Some(held) = held_triggers.get(id) else { queue_changes(id,changes)?; continue; };
+            let mut defer_additions = false;
             let (later,now): (Vec<_>,Vec<_>) = changes.into_iter().partition(|change| {
-                change["value"]["trigger"].as_str().and_then(|trigger| held.get(trigger)).is_some_and(|owner| change["id"] != *owner)
+                let blocked = change["value"]["trigger"].as_str().and_then(|trigger| held.get(trigger)).is_some_and(|owner| change["id"] != *owner);
+                // Later additions must not jump ahead of one waiting for a trigger to be released.
+                if change["base_revision"].is_null() { defer_additions |= blocked; }
+                blocked || defer_additions
             });
             if !now.is_empty() { queue_changes(id,now)?; }
             let mut replacements = Vec::new();
@@ -608,19 +614,20 @@ impl Database {
         Ok(statement.query_map([], |row| row.get(0))?.collect::<std::result::Result<_, _>>()?)
     }
     pub fn editor_id(&self, id: &str) -> Result<OpenFile> {
-        let (id, name, revision): (String, String, i64) = self.connection.query_row("SELECT id,name,version FROM libraries WHERE id=?1 AND json_extract(data,'$.state')='active'", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        self.open_file(id, name, revision)
+        let (id, name, revision, data): (String, String, i64, String) = self.connection.query_row("SELECT id,name,version,data FROM libraries WHERE id=?1 AND json_extract(data,'$.state')='active'", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+        self.open_file(id, name, revision, &data)
     }
     pub fn editor(&self, name: &str) -> Result<OpenFile> {
-        let (id, revision): (String, i64) = self.connection.query_row("SELECT id,version FROM libraries WHERE name=?1 AND json_extract(data,'$.state')='active'", [name], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        self.open_file(id, name.into(), revision)
+        let (id, revision, data): (String, i64, String) = self.connection.query_row("SELECT id,version,data FROM libraries WHERE name=?1 AND json_extract(data,'$.state')='active'", [name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        self.open_file(id, name.into(), revision, &data)
     }
-    fn open_file(&self, id: String, name: String, revision: i64) -> Result<OpenFile> {
+    fn open_file(&self, id: String, name: String, revision: i64, data: &str) -> Result<OpenFile> {
+        let audience = Some(Self::audience(&serde_json::from_str(data)?).to_owned());
         let records = self.records(&id)?;
         let entries = Self::entries(&records)?;
         let ids = records.iter().filter(|entry| entry["state"] == "active").map(|entry| entry["id"].as_str().unwrap().to_owned()).collect();
         let revisions = records.iter().filter(|entry| entry["state"] == "active").map(|entry| entry["revision"].as_i64().unwrap_or(0)).collect();
-        Ok(OpenFile { name, entries, id, revision, ids, revisions })
+        Ok(OpenFile { name, entries, id, revision, ids, revisions, audience })
     }
     fn name(value: &str) -> Result<String> { let name = value.trim(); ensure!(!name.is_empty() && name.len() <= 100 && !name.contains(['/', '\\', '\n', '\r']), "Use a library name without directories"); Ok(name.into()) }
     pub fn create(&self, name: &str) -> Result<OpenFile> {
@@ -874,7 +881,15 @@ impl Database {
         }
         self.connection.execute("DELETE FROM recovery WHERE (?2 IS NULL AND (library=?1 OR snippet IN (SELECT id FROM snippets WHERE library=?1))) OR snippet=?2", params![library, snippet])?;
         let mut conflicts = self.meta("conflicts")?.unwrap_or(json!([]));
-        if let Some(rows) = conflicts.as_array_mut() { rows.retain(|row| if let Some(id)=snippet {row["snippet"]!=id}else{row["library"]!=library&&!row["snippet"].as_str().is_some_and(|id|purged_ids.contains(id))}); }
+        if let Some(rows) = conflicts.as_array_mut() {
+            let removed = rows.extract_if(.., |row| if let Some(id) = snippet { row["snippet"] == id } else { row["library"] == library || row["snippet"].as_str().is_some_and(|id| purged_ids.contains(id)) });
+            // Older merge drafts for trashed snippets recorded only the conflict ID.
+            for conflict in removed {
+                if let Some(id) = conflict["_id"].as_str() {
+                    self.connection.execute("DELETE FROM tui_drafts WHERE json_extract(data,'$.origin_snippet') IS NULL AND json_extract(data,'$.conflict')=?1", [id])?;
+                }
+            }
+        }
         self.set_meta("conflicts", &conflicts)?;
         Ok(())
     }
@@ -952,6 +967,8 @@ impl Database {
                 for record in self.records(&id)? { if record["state"] == "trashed" && Self::expired(&record) { self.scrub(&id, record["id"].as_str())?; } }
             }
         }
+        // Older projections could leave references behind after a server-side deletion.
+        self.connection.execute("DELETE FROM snippet_assets WHERE NOT EXISTS(SELECT 1 FROM snippets WHERE id=snippet_assets.snippet)", [])?;
 		let cutoff=(Utc::now()-Duration::days(30)).timestamp();self.connection.execute("DELETE FROM assets WHERE created_at<=?1 AND NOT EXISTS(SELECT 1 FROM snippet_assets WHERE asset=assets.id) AND NOT EXISTS(SELECT 1 FROM base_snippets WHERE data LIKE '%'||assets.id||'%') AND NOT EXISTS(SELECT 1 FROM outbox WHERE operation LIKE '%'||assets.id||'%') AND NOT EXISTS(SELECT 1 FROM recovery WHERE data LIKE '%'||assets.id||'%') AND NOT EXISTS(SELECT 1 FROM tui_drafts WHERE data LIKE '%'||assets.id||'%') AND NOT EXISTS(SELECT 1 FROM meta WHERE key='mobile_draft' AND value LIKE '%'||assets.id||'%')",[cutoff])?;
         Ok(())
     }
@@ -1646,7 +1663,6 @@ impl Database {
                     // The server moved this record before purging its former library. Drop the
                     // old projection so the destination can install its record on a later pull.
                     self.connection.execute("DELETE FROM snippets WHERE id=?1", [snippet])?;
-                    self.connection.execute("DELETE FROM snippet_assets WHERE snippet=?1", [snippet])?;
                 } else {
                     tombstoned.insert(snippet.to_owned());
                 }
@@ -1695,7 +1711,6 @@ impl Database {
                 for (snippet, library) in moved {
                     if destinations.get(snippet.as_str()).is_some_and(|destination| *destination == library && accessible.contains(destination)) { continue; }
                     self.connection.execute("DELETE FROM snippets WHERE id=?1", [&snippet])?;
-                    self.connection.execute("DELETE FROM snippet_assets WHERE snippet=?1", [&snippet])?;
                 }
                 self.connection.execute("DELETE FROM snippet_assets WHERE snippet IN (SELECT id FROM snippets WHERE library=?1)", [&id])?;
                 self.connection.execute("DELETE FROM snippets WHERE library=?1 AND json_extract(data,'$.state')<>'purged'", [&id])?;
@@ -2676,6 +2691,53 @@ mod tests {
             db.apply_pull(&response, &identity).unwrap();
             assert_eq!(db.recovery().unwrap(), rows);
         }
+    }
+
+    #[test]
+    fn reconnect_appends_additions_in_position_order_even_after_trigger_reuse() {
+        for reuse in [false, true] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let (identity, response) = disconnected(&db);
+            if reuse {
+                let file = db.edit(&db.editor("Source").unwrap(), Some(0), Some(Fixture::entry("one", "Edited"))).unwrap();
+                db.edit(&file, Some(0), None).unwrap();
+            }
+            let first = if reuse { "one" } else { "new" };
+            for (position, id, trigger) in [(2,"aaa","two"), (1,"zzz",first)] {
+                db.put_record("source", &json!({"id":id,"position":position,"revision":1,"state":"active","trigger":trigger,"content":{"version":1,"type":"plain_text","text":trigger}})).unwrap();
+            }
+            let expected = db.editor("Source").unwrap().ids;
+            db.apply_pull(&response, &identity).unwrap();
+            let pending = db.pending().unwrap();
+            if reuse { assert_eq!(pending[1].1["body"]["action"], "trash"); }
+            let changes = pending.last().unwrap().1["body"]["changes"].as_array().unwrap();
+            assert_eq!(changes.iter().map(|change| change["id"].as_str().unwrap()).collect::<Vec<_>>(), ["zzz","aaa"]);
+            assert_eq!(db.editor("Source").unwrap().ids, expected);
+        }
+    }
+
+    #[test]
+    fn projection_removal_and_cleanup_release_only_unreferenced_assets() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let removed = "a".repeat(64);
+        let kept = "b".repeat(64);
+        for id in [&removed, &kept] {
+            db.put_asset(&json!({"id":id,"mime_type":"image/png","source_urls":[]}), b"image", true).unwrap();
+        }
+        db.connection.execute("UPDATE assets SET created_at=0", []).unwrap();
+        let row = |id: &str, asset: &str| json!({"id":id,"state":"active","revision":1,"content":{"type":"rich_text","version":2,"markdown":format!("![](typerelay-asset:{asset})"),"assets":[asset]}});
+        let mut remote = json!({"_id":"source","name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true},"records":[row("removed",&removed),row("kept",&kept)]});
+        db.apply(&json!({"library":remote}), None).unwrap();
+        remote["revision"] = json!(2);
+        remote["records"].as_array_mut().unwrap().remove(0);
+        db.apply(&json!({"library":remote}), None).unwrap();
+        let bindings = || db.connection.query_row("SELECT count(*) FROM snippet_assets", [], |row| row.get::<_,i64>(0)).unwrap();
+        assert_eq!(bindings(), 1);
+        db.connection.execute("INSERT INTO snippet_assets VALUES('old-orphan',?1)", [&removed]).unwrap();
+        db.cleanup().unwrap();
+        assert_eq!(bindings(), 1);
+        assert!(db.asset(&removed).unwrap().is_none());
+        assert!(db.asset(&kept).unwrap().is_some());
     }
 
     #[test]

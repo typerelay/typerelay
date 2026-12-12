@@ -291,8 +291,8 @@ impl App {
         self.ensure_idle()?;
         self.settings.reload()?;
         self.move_destination = None;
-        self.move_audience = None;
         let file = self.file.as_ref().context("Choose a file first")?;
+        self.move_audience = file.audience.clone();
         typerelay_client::sync::Sync::editable(self.settings.config_dir(), &self.store.directory, &file.name)?;
         self.editing = if new { None } else { Some(self.selected().context("Select a snippet")?) };
         let entry = self.editing.map(|index| file.entries[index].clone()).unwrap_or(Match { variables: Default::default(), trigger: String::new(), replace: String::new(), ..Match::default() });
@@ -400,7 +400,7 @@ impl App {
 		let source=if self.move_from==Screen::Files{self.move_items.first().and_then(|item|item["source"].as_str()).context("Missing merge source")?.to_owned()}else{self.file.as_ref().context("Choose a source")?.id.clone()};
         if self.move_from == Screen::Edit {
             self.move_destination = (destination != source).then_some(destination);
-            self.move_audience = self.move_destination.as_ref().map(|_| Database::audience(choice).to_owned());
+            self.move_audience = Some(Database::audience(choice).to_owned());
             self.screen = Screen::Edit;
 		}else if self.move_from==Screen::Files{let count=self.move_items.first().and_then(|item|item["count"].as_u64()).unwrap_or(0)as usize;self.pending_merge=Some((source,destination,count,self.move_items[0]["version"].as_str().context("Missing source version")?.to_owned(),choice["merge_version"].as_str().context("Missing destination version")?.to_owned()));self.confirm_from=Screen::Move;self.screen=Screen::Confirm;
 		}else {
@@ -983,12 +983,9 @@ impl App {
 				frame.render_widget(&self.trigger, trigger_row[2]);if self.rich&&self.rich_preview{if let Some(image)=&self.rich_image{let preview=Layout::horizontal([Constraint::Percentage(65),Constraint::Percentage(35)]).split(parts[2]);frame.render_widget(Paragraph::new(tui_markdown::from_str(&Self::value(&self.expansion))).wrap(Wrap{trim:false}).block(Self::border("Rich preview",false)),preview[0]);frame.render_widget(ratatui_image::Image::new(image),preview[1]);}else{frame.render_widget(Paragraph::new(tui_markdown::from_str(&Self::value(&self.expansion))).wrap(Wrap{trim:false}).block(Self::border("Rich preview",false)),parts[2]);}}else{frame.render_widget(&self.expansion, parts[2]);}
                 self.field_areas.extend([trigger_row[2], parts[2], title_area]);
                 frame.render_widget(Paragraph::new(self.status.as_str()).wrap(Wrap{trim:false}).style(Style::default().fg(if self.error{Color::Red}else{Color::Gray})),parts[3]);
-                let destination = self.move_destination.as_ref().map(|id| {
-                    let name = self.move_choices.iter().find(|library|library["_id"] == *id).and_then(|library|library["name"].as_str()).unwrap_or(id);
-                    let sharing = if self.move_audience.as_deref().unwrap_or("personal") == "personal" { "Personal" } else { "Shared" };
-                    format!("{sharing} · {name}")
-                }).unwrap_or_else(|| "Current library".into());
-                frame.render_widget(Paragraph::new(format!("Library: {destination}")),parts[4]);
+                let destination = self.move_destination.as_ref().map(|id| self.move_choices.iter().find(|library|library["_id"] == *id).and_then(|library|library["name"].as_str()).unwrap_or(id)).unwrap_or("Current library");
+                let sharing = match self.move_audience.as_deref() { Some("personal") => "Personal", Some(_) => "Shared", None => "Review sharing" };
+                frame.render_widget(Paragraph::new(format!("Library: {sharing} · {destination}")),parts[4]);
                 self.editor_buttons=Self::button_layout(parts[5],&editor_labels);for(index,label)in editor_labels.iter().enumerate(){Self::button(frame,self.editor_buttons[index],label,match index{2=>!self.code,3|4=>self.rich,_=>true});if self.editor_focus==index+5{frame.render_widget(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan)),self.editor_buttons[index]);}}
                 self.form_buttons(frame,parts[6]);
             }
