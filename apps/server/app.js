@@ -14,7 +14,7 @@ import { RateLimitSupport } from './rate_limit_support.js';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import formidable from 'formidable';
-import { mongoose, User, Account, Member, Device, Conflict, Ticket, Operation } from './model/index.js';
+import { mongoose, User, Account, Member, Device, Conflict, Ticket, Operation, Snippet, PersonalAbbreviation } from './model/index.js';
 import { Auth } from './services/auth.js';
 import { Support, Yaml } from './services/support.js';
 import { Libraries } from './services/libraries.js';
@@ -369,17 +369,7 @@ export class Server {
 			res.json({ ...result, avatar: Support.render('./views/ajax/avatar.pug', { profile: result }), member: { id: String(member._id), html: Support.render('./views/ajax/member.pug', { member: { ...member, profile: result }, ctx: req.ctx, viewerAvatarStyle: result.avatar_style }) }, avatars: team.members.map(item => ({ id: String(item._id), html: Support.render('./views/ajax/avatar-image.pug', { person: item.profile, avatarStyle: result.avatar_style, avatarKey: String(item._id) }) })), preview: Support.render('./views/ajax/avatar-image.pug', { person: result, avatarStyle: result.avatar_style, avatarKey: 'preview' }) });
 		});
 		app.patch('/api/v2/account', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Account.updateOne({ _id: req.ctx.account }, { $set: { name: Support.text(req.body.name) } }); res.json({ name: req.body.name }); });
-		app.get('/api/v2/forms/:kind', async (req, res) => {
-			const kind = req.params.kind;
-			if (kind === 'import') Support.assert(Object.hasOwn(Libraries.importFormats, req.query.format || ''), 'Unknown import format');
-			Support.assert(['library', 'snippet', 'personal', 'conflict', 'move', 'snippetslab', 'import'].includes(kind), 'Unknown form');
-			const library = req.query.library ? Libraries.view(req.ctx, await Libraries.get(req.ctx, req.query.library, null, true)) : null;
-			if (kind === 'personal') { Support.assert(library?.shared && library.permissions.edit, 'Shared-library editing permission required', 403); Support.assert(library.snippets.some(snippet => snippet.id === req.query.snippet), 'Snippet not found', 404); }
-			const conflict = req.query.conflict ? await Conflict.findOne({ _id: Support.id(req.query.conflict), account: req.ctx.account, library: library?._id, resolved: false }).lean() : null;
-			if (kind === 'conflict') Support.assert(conflict && library.permissions.edit, 'Conflict not found', 404);
-			const current = library?.records.find(snippet => snippet.id === conflict?.snippet) || null;
-			res.render('ajax/form', { kind, importFormat: Libraries.importFormats[kind === 'snippetslab' ? 'snippetslab' : req.query.format], destinations: library ? (await Libraries.list(req.ctx)).filter(item => item.permissions.edit && item._id !== library._id) : [], library, conflict, current, snippet: kind === 'conflict' ? (conflict.local ? Libraries.entry(conflict.local) : current) : library?.snippets.find(snippet => snippet.id === req.query.snippet), team: await Team.list(req.ctx), ctx: req.ctx });
-		});
+		app.get('/api/v2/forms/:kind', Server.form);
 		app.get('/api/v2/editor/:id', async (req, res) => {
 			const library = Libraries.view(req.ctx, await Libraries.get(req.ctx, req.params.id));
 			if (req.query.format === 'json') return res.json({ library, html: Support.render('./views/ajax/editor.pug', { library }), card: Support.render('./views/ajax/library.pug', { library }) });
@@ -458,6 +448,27 @@ export class Server {
 			result = { personal_sequence: account.sequence, personal_fragments: libraries.flatMap(library => library.snippets.map(snippet => ({ library: library._id, snippet, html: Support.render('./views/ajax/snippet.pug', { snippet, library }) }))) };
 		}, { readConcern: { level: 'snapshot' } });
 		return result;
+	}
+	static async form(req, res) {
+		const { ctx, query, params: { kind } } = req;
+		if (kind === 'import') Support.assert(Object.hasOwn(Libraries.importFormats, query.format || ''), 'Unknown import format');
+		Support.assert(['library', 'snippet', 'personal', 'conflict', 'move', 'snippetslab', 'import'].includes(kind), 'Unknown form');
+		const library = query.library ? Libraries.view(ctx, await Libraries.raw(ctx, query.library)) : null;
+		const conflict = kind === 'conflict' && library ? await Conflict.findOne({ _id: Support.id(query.conflict), account: ctx.account, library: library._id, resolved: false }).lean() : null;
+		if (kind === 'conflict') Support.assert(conflict && library.permissions.edit, 'Conflict not found', 404);
+		if (kind === 'personal') Support.assert(library?.shared && library.permissions.edit, 'Shared-library editing permission required', 403);
+		const id = conflict?.snippet || (['snippet', 'personal'].includes(kind) && query.snippet);
+		let current = null;
+		if (library && id) {
+			Support.assert(typeof id === 'string', 'Invalid snippet ID');
+			const record = await Snippet.findOne({ account: ctx.account, library: library._id, id, state: conflict ? { $ne: 'purged' } : 'active' }).lean();
+			if (record) current = Libraries.entry(record);
+		}
+		if (kind === 'personal' || (kind === 'snippet' && id)) Support.assert(current, 'Snippet not found', 404);
+		if (kind === 'personal') current.personal = await PersonalAbbreviation.findOne({ account: ctx.account, user: ctx.user, snippet: id }).select('trigger revision conflicts').lean() || { revision: 0, conflicts: [] };
+		const destinations = library?.permissions.edit && (kind === 'move' || (kind === 'snippet' && current)) ? (await Libraries.editable(ctx)).filter(item => String(item._id) !== library._id) : [];
+		const team = kind === 'library' && library && ctx.entitlements.capabilities.sharing ? await Team.list(ctx) : null;
+		res.render('ajax/form', { kind, importFormat: Libraries.importFormats[kind === 'snippetslab' ? 'snippetslab' : query.format], destinations, library, conflict, current, snippet: conflict?.local ? Libraries.entry(conflict.local) : current, team, ctx });
 	}
 	static presentation(library) {
 		return { library, html: Support.render('./views/ajax/library.pug', { library }), fragments: library.snippets.map(snippet => ({ id: snippet.id, revision: snippet.revision, html: Support.render('./views/ajax/snippet.pug', { snippet, library }) })) };

@@ -13,6 +13,10 @@ Start with library discovery and snippet search when an assistant needs approved
 
 For edits, use the current library and snippet revisions required by the operation. Save an operation ID with the exact intended mutation before sending it. A timeout does not prove that the edit failed; an identical retry must reuse the original ID. Read [API workflows](../api/workflows) for the sequence and conflict handling.
 
+Use `resolve_conflict` with the `base_library` ID and `base_revision` shown during review. If the library changes, fetch the current snippet and ask the user to review it again.
+
+When `preview_import` returns `trigger_error`, correct the abbreviation or clear it before sending that entry to `commit_import`.
+
 ## Understand scope and permission checks
 
 Each entry below identifies its required scope. Read access does not grant edit access, and content editing does not grant permanent-purge permission. The connected user's library permissions remain in force even when the credential has a broad set of scopes. Consult [MCP setup](./setup) to choose OAuth or a personal token and review [agent configuration](./agents) before enabling changes.

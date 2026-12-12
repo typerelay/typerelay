@@ -21,7 +21,7 @@ Follow each returned cursor until `next_cursor` is null. A short first page is n
 
 Read the selected library and snippet immediately before preparing an edit. Save the intended request and its operation ID together. Submit the revisions required by the endpoint, then use the server response as the result of the change. If the connection drops, repeat the identical request rather than constructing a second edit from memory.
 
-When another client has changed the record, review the latest state or returned conflicts. This matters for [shared libraries](../guide/libraries), where several authorized people may be maintaining the same replies.
+If the response includes conflict IDs, the affected edits still need review. Compare your draft with the current snippet in its library. When you [resolve a conflict](/api/operations/resolve_conflict), send the library ID you reviewed as `base_library` and its revision as `base_revision`. Both fields are required. If the snippet moves or the library changes, review the latest version before deciding again.
 
 ## Example: transfer a library
 

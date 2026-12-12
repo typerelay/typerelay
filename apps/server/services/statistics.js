@@ -26,7 +26,7 @@ export class Statistics {
 		Support.assert(value && typeof value.event_id === 'string' && /^[a-zA-Z0-9-]{16,80}$/.test(value.event_id), 'Invalid usage event ID');
 		Support.assert(['copy', 'insert'].includes(value.action), 'Invalid usage action');
 		Support.assert(['web', 'desktop', 'terminal', 'extension', 'ios', 'android', 'mobile'].includes(value.client), 'Invalid usage client');
-		Support.assert(typeof value.snippet === 'string' && value.snippet.length <= 100 && value.snippet.length > 0, 'Invalid snippet ID');
+		Support.assert(typeof value.snippet === 'string' && value.snippet.length <= 128 && value.snippet.length > 0, 'Invalid snippet ID');
 		Support.assert(typeof value.occurred_at === 'string' || typeof value.occurred_at === 'number', 'Invalid usage date');
 		const occurred_at = new Date(value.occurred_at);
 		Support.assert(Number.isFinite(occurred_at.getTime()) && occurred_at.getTime() >= 0 && occurred_at.getTime() <= Date.now() + 300000, 'Invalid usage date');

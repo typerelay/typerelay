@@ -128,6 +128,10 @@ export class Libraries {
 		Support.assert(includeTrash || library.state === 'active', 'Library not found', 404);
 		return (await Libraries.personalize(ctx, [await Libraries.hydrate(library, session)], session))[0];
 	}
+	static async editable(ctx) {
+		const libraries = await Library.find({ account: ctx.account, state: 'active' }).select('name shared account creator state editable members groups').lean();
+		return libraries.filter(item => Support.access(ctx, item).edit);
+	}
 	static async list(ctx, session) {
 		const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: 'active' }).session(session || null).lean(), session);
 		const visible = libraries.filter(library => Support.access(ctx, library).read);

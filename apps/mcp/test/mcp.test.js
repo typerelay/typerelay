@@ -117,3 +117,14 @@ test('recovery, import and rich-text result contracts preserve only task fields'
 	assert.deepEqual(TypeRelayMcp.response('get_operation', { found: false, account: 'secret' }), { found: false });
 	assert.deepEqual(TypeRelayMcp.response('export_library', { yaml: 'matches: []', internal: 'secret' }), { yaml: 'matches: []' });
 });
+
+test('import previews retain abbreviation errors and conflict tools send the reviewed library', async () => {
+	const entry = { key: '0:0', trigger: 'UPPER', trigger_error: 'Correct or clear this abbreviation before importing.' };
+	assert.deepEqual(TypeRelayMcp.response('preview_import', { entries: [entry] }).entries, [entry]);
+	const schema = TypeRelayMcp.tool(operations.find(item => item.id === 'resolve_conflict')).inputSchema;
+	assert.ok(schema.required.includes('base_library'));
+	const body = { operation_id: 'aaaaaaaaaaaaaaaa', base_library: '0123456789abcdef01234567', base_revision: 5, choice: 'local' };
+	assert.match(body.base_library, new RegExp(schema.properties.base_library.pattern));
+	const result = await TypeRelayMcp.call({ request: async (path, method, sent) => { assert.deepEqual(sent, body); return { resolved: 'choice' }; } }, 'resolve_conflict', { path: { id: 'choice' }, ...body });
+	assert.equal(result.resolved, 'choice');
+});

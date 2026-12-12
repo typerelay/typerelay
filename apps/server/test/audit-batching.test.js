@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mongoose, Account, Library, Snippet, SnippetAsset, Conflict, Change, Operation, UsageEvent, Device, Member, PersonalAbbreviation } from '../model/index.js';
 import { Libraries } from '../services/libraries.js';
+import Ajv from 'ajv';
+import { ApiSchema } from '../api/openapi.js';
+import { PublicApi } from '../api/public.js';
 import { Statistics } from '../services/statistics.js';
 import { Assets } from '../services/assets.js';
 import { RichText } from '../services/rich_text.js';
@@ -171,4 +174,62 @@ test('HTML and RTF commands stay literal until reviewed, ordinary rich text keep
 	assert.equal(entries[3].trigger, 'safe');
 	assert.equal(entries[3].content.type, 'rich_text');
 	assert.equal(entries[3].content.text, 'Hello world');
+});
+
+test('usage keeps valid long snippet IDs through the creation limit', () => {
+	const event = { event_id: randomUUID(), library: Fixture.library._id, occurred_at: Date.now(), action: 'copy', client: 'web', characters: 1 };
+	for (const length of [100, 101, 128]) assert.equal(Statistics.event({ ...event, snippet: 'x'.repeat(length) }).snippet.length, length);
+	assert.throws(() => Statistics.event({ ...event, snippet: 'x'.repeat(129) }), /Invalid snippet ID/);
+});
+
+test('forms fetch one record and only the metadata used by that form', async t => {
+	const previous = process.env.NODE_ENV;
+	process.env.NODE_ENV = 'test';
+	t.after(() => { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; });
+	const { Server } = await import('../app.js');
+	const { Team } = await import('../services/team.js');
+	const library = { ...Fixture.library, name: 'Here', shared: true };
+	const ctx = { ...Fixture.ctx, entitlements: { capabilities: { sharing: true } } };
+	const snippet = { id: 'test-snippet-001', content: { version: 1, type: 'plain_text', text: 'Hello' } };
+	t.mock.method(Library, 'findOne', () => Fixture.query(library));
+	t.mock.method(Library, 'find', () => Fixture.query([library, { ...library, _id: 'other', name: 'Other' }, { ...library, _id: 'private', creator: 'another', shared: false }]));
+	t.mock.method(Snippet, 'find', () => assert.fail('read the full snippet list'));
+	t.mock.method(Snippet, 'findOne', filter => { assert.equal(filter.library, library._id); assert.equal(filter.id, snippet.id); return Fixture.query(snippet); });
+	t.mock.method(PersonalAbbreviation, 'findOne', () => Fixture.query(null));
+	t.mock.method(Team, 'list', async () => ({ members: [], groups: [] }));
+	const render = async (kind, id) => {
+		let html;
+		await Server.form({ params: { kind }, ctx, query: { library: library._id, snippet: id } }, { render(view, data) { html = Support.render('./views/' + view + '.pug', data); } });
+		return html;
+	};
+	await render('snippet');
+	assert.equal(Snippet.findOne.mock.callCount(), 0);
+	assert.match(await render('personal', snippet.id), /personal-trigger/);
+	assert.equal(Library.find.mock.callCount(), 0);
+	const html = await render('snippet', snippet.id);
+	assert.match(html, /Hello/);
+	assert.match(html, /Other/);
+	assert.doesNotMatch(html, /value="private"/);
+	assert.match(await render('move'), /Other/);
+	assert.equal(Team.list.mock.callCount(), 0);
+	await render('library');
+	assert.equal(Team.list.mock.callCount(), 1);
+	assert.equal(Library.find.mock.callCount(), 2);
+	assert.equal(Snippet.findOne.mock.callCount(), 2);
+});
+
+test('v3 resolution requires the reviewed library even when a destination has the same revision', async t => {
+	const validate = new Ajv({ strict: false }).compile(ApiSchema.body({ id: 'resolve_conflict', mutation: true }));
+	const body = { operation_id: randomUUID(), base_revision: 1, choice: 'server' };
+	assert.equal(validate(body), false);
+	assert.equal(validate.errors[0].params.missingProperty, 'base_library');
+	const { _id: id } = Fixture.library;
+	t.mock.method(Conflict, 'findOne', () => Fixture.query({ _id: id, library: id }));
+	t.mock.method(Libraries, 'get', async () => Fixture.library);
+	t.mock.method(Conflict, 'deleteOne', async () => {});
+	const resolve = base_library => PublicApi.run('resolve_conflict', Fixture.ctx, { id }, { ...body, base_library }, {}, {});
+	await assert.rejects(resolve(Fixture.ctx.account), /Library changed/);
+	assert.equal(Conflict.deleteOne.mock.callCount(), 0);
+	assert.equal(validate({ ...body, base_library: id }), true);
+	assert.equal((await resolve(id)).resolved, id);
 });

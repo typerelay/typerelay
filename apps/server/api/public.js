@@ -197,7 +197,7 @@ export class PublicApi {
 			case 'purge_item': return Libraries.trashAction(ctx, body.target, 'purge', session);
 			case 'empty_trash': return Libraries.empty(ctx, body.targets, session);
 			case 'list_conflicts': {
-				const libraries = (await Libraries.list(ctx)).filter(library => library.permissions.edit);
+				const libraries = await Libraries.editable(ctx);
 				return PublicApi.page(await Conflict.find({ account: ctx.account, library: { $in: libraries.map(library => library._id) }, resolved: false }).lean(), query);
 			}
 			case 'resolve_conflict': return Libraries.resolve(ctx, id, body, session);

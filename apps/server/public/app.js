@@ -208,7 +208,7 @@ class TypeRelay {
 				const fragment = fragments.get(snippet.id);
 				if (!fragment) continue;
 				const node = document.querySelector('[data-snippet="' + fragment.id + '"]');
-				if (!node || Number(node.dataset.revision) < fragment.revision || prior?.permissions.edit !== library.permissions.edit) this.update('[data-snippet="' + fragment.id + '"]', '#snippets', fragment.html, before);
+				if (!node || Number(node.dataset.revision) < fragment.revision || prior?.permissions.edit !== library.permissions.edit || prior?.shared !== library.shared) this.update('[data-snippet="' + fragment.id + '"]', '#snippets', fragment.html, before);
 				before = document.querySelector('[data-snippet="' + fragment.id + '"]');
 			}
 		}
@@ -420,7 +420,7 @@ class TypeRelay {
 			if (id && destination && destination !== library._id) {
 				const item = library.snippets.find(entry => entry.id === id);
 				await this.applyBatch(await this.request('snippets/batch', 'POST', { action: 'move', source_library: library._id, destination_library: destination, items: [{ id, base_revision: item.revision, value }] }), false);
-			} else await this.snippet(snippetId, value, library);
+			} else return this.snippet(snippetId, value, library);
 		});
 		if (opened === false) return;
 		if (library.permissions.edit) this.ai.bindAuthor(document.querySelector('[data-ai-author]'), async () => { this.richView?.content(); return { library: library._id, entry: await this.snippetValue(new FormData(document.querySelector('#record-form'))) }; }, async proposal => { this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null; document.querySelector('#replace').value = proposal.content.markdown ?? proposal.content.text; document.querySelector('#snippet-title').value = proposal.title; this.templateEditor.variables = proposal.content.variables || {}; document.querySelector('#template-options').dataset.variables = JSON.stringify(this.templateEditor.variables); await this.codeEditor(); document.querySelector('#replace').dispatchEvent(new Event('input', { bubbles: true })); });
@@ -562,7 +562,20 @@ class TypeRelay {
 		const previous = library.snippets.find(snippet => snippet.id === id);
 		const result = await this.request('libraries/' + library._id + '/snippets', 'POST', { base_revision: library.revision, changes: [{ id: id || crypto.randomUUID(), base_revision: previous?.revision ?? null, base: previous || null, value }] });
 		await this.apply(result);
+		if (result.conflicts?.length) {
+			this.submitting = false;
+			this.toast('Your change conflicts with another edit. Review both versions.', 'warning');
+			await this.reviewConflict(library._id, result.conflicts[0]);
+			return false;
+		}
 		await this.poll();
+	}
+	async reviewConflict(library, id) {
+		return this.form('conflict', { library, conflict: id }, async fields => {
+			const result = await this.request('conflicts/' + id, 'POST', { base_library: library, base_revision: Number(fields.get('base_revision')), choice: fields.get('choice'), value: await this.snippetValue(fields) });
+			await this.apply(result);
+			document.querySelector('[data-conflict="' + id + '"]')?.remove();
+		});
 	}
 	selectionItems() {
 		const library = this.libraries.get(this.selected);
@@ -762,11 +775,7 @@ class TypeRelay {
 		}
 		if (data.revokeInvitation && await this.confirm('Revoke this invitation?')) { await this.request('team/invitations/' + data.revokeInvitation, 'DELETE'); document.querySelector('[data-invitation="' + data.revokeInvitation + '"]').remove(); await this.refreshBilling(); }
 		if (data.revokeDevice && await this.confirm('Revoke this device?')) { button.disabled = true; ++this.devicesVersion; try { await this.request('devices/' + data.revokeDevice, 'DELETE'); ++this.devicesVersion; document.querySelector('[data-device="' + data.revokeDevice + '"]')?.remove(); } finally { button.disabled = false; } }
-		if (data.resolve) return this.form('conflict', { library: data.library, conflict: data.resolve }, async fields => {
-			const result = await this.request('conflicts/' + data.resolve, 'POST', { base_library: data.library, base_revision: Number(fields.get('base_revision')), choice: fields.get('choice'), value: await this.snippetValue(fields) });
-			await this.apply(result);
-			document.querySelector('[data-conflict="' + data.resolve + '"]')?.remove();
-		});
+		if (data.resolve) return this.reviewConflict(data.library, data.resolve);
 		if (button.id === 'logout') { await this.request('/auth/logout', 'POST', {}); location.href = '/'; }
 	}
 	async poll() {
@@ -796,7 +805,9 @@ class TypeRelay {
 		} finally { this.polling = false; }
 	}
 	async loadTrash() {
+		const version = this.trashVersion = (this.trashVersion || 0) + 1;
 		const result = await this.request('trash');
+		if (version !== this.trashVersion) return;
 		const template = this.fragment(result.html);
 		const ids = new Set(result.items.map(item => item.type + '-' + item.id));
 		document.querySelectorAll('[data-trash-id]').forEach(node => { if (!ids.has(node.dataset.trashId)) node.remove(); });

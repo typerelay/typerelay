@@ -354,3 +354,58 @@ test('sync refreshes changed permissions and moved conflicts once without replac
 	assert.ok(document.querySelector('[data-library-settings]').hidden);
 	assert.equal(document.querySelector('[data-resolve]').dataset.library, 'two');
 });
+
+test('a conflicting web edit opens review instead of closing the editor as saved', async t => {
+	const { client, library, window } = await SyncFixture.create(t);
+	const messages = [];
+	client.toast = (title, icon) => messages.push({ title, icon });
+	client.request = async () => ({ conflicts: ['new-conflict'] });
+	let save;
+	client.form = async (kind, params, submit) => {
+		if (kind === 'snippet') { save = submit; return false; }
+		assert.equal(client.submitting, false);
+		assert.equal(kind, 'conflict');
+		assert.equal(params.library, library._id);
+		assert.equal(params.conflict, 'new-conflict');
+	};
+	await client.editSnippet(library, 'edited');
+	client.submitting = true;
+	assert.equal(await save(new window.FormData()), false);
+	assert.equal(messages.length, 1);
+	assert.equal(messages[0].icon, 'warning');
+	assert.match(messages[0].title, /Review/);
+});
+
+test('sharing changes refresh only the affected snippet controls at unchanged snippet revision', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	const snippet = { id: 'same', trigger: 'test', revision: 1, replace: 'Test' };
+	library.snippets = [snippet]; library.shared = false;
+	client.selected = library._id;
+	document.querySelector('#editor').innerHTML = pug.renderFile('./views/ajax/editor.pug', { library });
+	const editor = document.querySelector('[data-editor]');
+	client.selectedSnippets.add(snippet.id);
+	for (const [index, shared] of [true, false].entries()) {
+		const next = { ...library, revision: index + 2, shared };
+		const fragment = { id: snippet.id, revision: 1, html: pug.renderFile('./views/ajax/snippet.pug', { library: next, snippet }) };
+		await client.apply({ library: next, html: pug.renderFile('./views/ajax/library.pug', { library: next }), fragments: [fragment] });
+		assert.equal(!!document.querySelector('[data-personal-snippet]'), shared);
+		assert.ok(document.querySelector('[data-select-snippet]').checked);
+		assert.equal(document.querySelector('[data-editor]'), editor);
+	}
+});
+
+test('a late Trash response cannot restore removed rows or the old purge count', async t => {
+	const { client, document } = await SyncFixture.create(t);
+	document.body.innerHTML = '<div id="trash-items"></div><button id="empty-trash"></button><div id="trash-empty"></div>';
+	const old = Promise.withResolvers();
+	client.request = () => old.promise;
+	const loading = client.loadTrash();
+	client.request = async () => ({ items: [], html: '<div></div>' });
+	await client.loadTrash();
+	old.resolve({ items: [{ type: 'snippet', id: 'old', can_purge: true }], html: '<div><div data-trash-id="snippet-old"></div></div>' });
+	await loading;
+	assert.equal(client.trashItems.length, 0);
+	assert.equal(document.querySelector('[data-trash-id]'), null);
+	assert.equal(document.querySelector('#empty-trash').disabled, true);
+	assert.equal(document.querySelector('#trash-empty').hidden, false);
+});
