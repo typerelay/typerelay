@@ -7,11 +7,20 @@ div
 			h2.modal-title= title
 		span
 	.modal-body
-		.empty-state(hidden=!!items.length)
-			span.material-symbols-outlined task_alt
-			h2 Nothing to review
-			p TypeRelay has no recovered or conflicting edits waiting for you.
-		each item, index in items
+		if mode === 'draft'
+			article.settings-section.review-card(data-draft-preview=library._id data-draft-source=draft.editing.source_library || library._id)
+				span.eyebrow= library.name
+				h3= draft.fields.title || draft.fields.trigger || 'Untitled snippet'
+				p This draft’s library is read-only.
+				pre.review-content= draft.fields.replace
+				if editable
+					button.primary-button.wide(type="button" data-copy-draft) Save as new
+		if mode !== 'draft'
+			.empty-state(hidden=!!items.length)
+				span.material-symbols-outlined task_alt
+				h2 Nothing to review
+				p TypeRelay has no recovered or conflicting edits waiting for you.
+		each item, index in (items || [])
 			article.settings-section.review-card(data-review-conflict=mode === 'conflicts' ? item._id : undefined data-library=item.library data-revision=item.base_revision)
 				if mode==='conflicts'
 					if item.library_name

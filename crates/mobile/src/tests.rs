@@ -402,7 +402,13 @@ fn mobile_sync_retries_a_lost_server_response_without_persisting_credentials() {
     let request = json!({"action":"sync","server":server,"access_token":"test-access"});
     assert!(fixture.call(request.clone()).is_err());
     assert_eq!(Database::open(fixture.private.path()).unwrap().pending().unwrap().len(), 1);
-    fixture.call(request).unwrap(); worker.join().unwrap();
+    fixture.call(json!({"action":"suspend"})).unwrap();
+    assert_eq!(fixture.call(json!({"action":"keyboard"})).unwrap()["generation"], "suspended");
+    let result = fixture.call(request).unwrap(); worker.join().unwrap();
+    let keyboard = fixture.call(json!({"action":"keyboard"})).unwrap();
+    assert_eq!(keyboard["generation"], result["generation"]);
+    assert_ne!(keyboard["generation"], "suspended");
+    assert_eq!(keyboard["libraries"][0]["records"], result["libraries"][0]["records"]);
     assert!(Database::open(fixture.private.path()).unwrap().pending().unwrap().is_empty());
     assert!(!fixture.private.path().join("sync/credentials.json").exists());
 }
@@ -462,4 +468,29 @@ fn dismissal_only_removes_the_selected_recovery_and_its_linked_failure() {
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["last_failure"], "First failure");
     fixture.call(json!({"action":"dismiss_recovery","id":first})).unwrap();
     assert!(fixture.call(json!({"action":"state"})).unwrap()["last_failure"].is_null());
+}
+
+#[test]
+fn a_downgraded_draft_can_save_a_fresh_copy_while_its_source_is_readable() {
+    let fixture = Fixture::new();
+    let db = Database::open(fixture.private.path()).unwrap();
+    let destination = "abcdef0123456789abcdef01";
+    let mut source = db.library(&fixture.library).unwrap();
+    source["permissions"]["edit"] = json!(false);
+    source["records"] = json!(db.records(&fixture.library).unwrap());
+    let personal = json!({"_id":destination,"name":"Personal","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]});
+    db.apply(&json!({"libraries":[source,personal],"accessible":[fixture.library,destination],"protocol":6,"cursor":2}), None).unwrap();
+    let draft = json!({"editing":{"id":"snippet-one","library":fixture.library},"fields":{"replace":"Local draft"}});
+    fixture.call(json!({"action":"draft","draft":draft})).unwrap();
+    assert!(fixture.edit(1, "Local draft").is_err());
+    let mut request = json!({"action":"save","operation_id":"draft-copy-operation","library":destination,"source_library":fixture.library,"entry":Match{replace:"Local draft".into(),..Default::default()}});
+    let copy = fixture.call(request.clone()).unwrap();
+    assert_ne!(copy["id"], "snippet-one");
+    assert_eq!(copy["library"], destination);
+    assert_eq!(db.records(&fixture.library).unwrap()[0]["content"]["text"], "Hello");
+    assert_eq!(fixture.call(request.clone()).unwrap(), copy);
+    request["operation_id"] = json!("second-copy-operation");
+    db.apply(&json!({"libraries":[],"accessible":[destination],"protocol":6,"cursor":3}), None).unwrap();
+    assert!(fixture.call(request).unwrap_err().to_string().contains("no longer readable"));
+    assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["draft"], draft);
 }

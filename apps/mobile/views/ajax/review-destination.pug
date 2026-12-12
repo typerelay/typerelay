@@ -1,0 +1,6 @@
+label.mobile-field.mb-3
+	span Destination library
+	select(data-review-destination required)
+		option(value="" selected disabled)
+		each library in libraries
+			option(value=library._id)= library.name + (library.shared ? ' · Shared' : ' · Personal')

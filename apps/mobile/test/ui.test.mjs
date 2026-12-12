@@ -245,7 +245,7 @@ test('pending mobile conflict shows the queued choice without offering a conflic
 
 test('queueing a choice updates the open card and removes only that card after sync', async () => {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
- const update = source.slice(source.indexOf("  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')"), source.indexOf("  if (!Auth.tokens) MobileApp.$('email-confirmation')"));
+ const update = source.slice(source.indexOf("  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')"), source.indexOf("  const draftPreview = "));
  const renderReview = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
  const conflicts = [{ _id: 'one', library: 'A', base_revision: 1 }, { _id: 'two', library: 'B', base_revision: 1 }];
  const dom = new JSDOM(renderReview({ mode: 'conflicts', title: 'Conflicts', items: conflicts }), { runScripts: 'outside-only' });
@@ -273,24 +273,26 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
  const method = (start, end) => source.slice(source.indexOf(' static ' + start), source.indexOf(' static ' + end));
  const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div><div id="form-modal"><div id="editor-content"></div></div>', { runScripts: 'outside-only' });
  try {
-  const methods = method('$(', 'toggleAnchoredMenu') + method('async openEditor', 'configureEditor') + method('async persistDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrashCount') + method('async finishEditorClose', 'restoreLoginServer') + method('async showReview', 'showSettings');
-  const library = { _id: 'library', name: 'Team', permissions: { edit: true } };
+  const methods = method('$(', 'toggleAnchoredMenu') + method('library(', 'configureEditor') + method('async persistDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrashCount') + method('async finishEditorClose', 'restoreLoginServer') + method('reviewDestination', 'showSettings');
+  const library = { _id: 'library', name: 'Team', editor_revision: 3, permissions: { read: true, edit: true } };
+  const other = { ...library, _id: 'other', name: 'Other team', shared: true, permissions: { ...library.permissions } };
+  dom.window.Auth = { version: 1, assert: version => assert.equal(version, 1) };
   const snippet = { id: 'snippet', revision: 2, content: { type: 'plain_text', text: 'Current' } };
   let saved = { editing: { operation_id: 'existing', library: 'library', id: 'snippet', record_revision: 1 }, fields: { replace: 'Draft A' } };
   const prompts = []; let confirm = false; let job; const requests = [];
   dom.window.Swal = { fire: async options => { prompts.push(options.title); return { isConfirmed: confirm }; } };
   dom.window.Native = { call: async (action, data) => {
-   if (action === 'recovery') return [{ id: 'recovered', reason: 'Access <denied>', data: { item: { value: { content: { type: 'code', language: 'Elixir', text: 'Draft B' } } }, record: snippet } }];
+   if (action === 'recovery') return [{ id: 'recovered', library: 'library', reason: 'Access <denied>', data: { item: { value: { content: { type: 'code', language: 'Elixir', text: 'Draft B' } } }, record: snippet } }];
    if (action === 'draft') { saved = data.draft; return; }
    requests.push({ action, ...data });
   } };
   dom.window.Modal = { getInstance: () => null, getOrCreateInstance: () => ({ show() {} }) };
   dom.window.TemplateEditor = class {};
-  for (const name of ['edit', 'review']) dom.window[name] = pug.compileFile(fileURLToPath(new URL('../views/ajax/' + name + '.pug', import.meta.url)));
+  for (const [name, file] of Object.entries({ edit: 'edit', review: 'review', reviewDestination: 'review-destination' })) dom.window[name] = pug.compileFile(fileURLToPath(new URL('../views/ajax/' + file + '.pug', import.meta.url)));
   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static configureEditor() {} static enhanceEditorSelects() {} static async load() {} static async sync() {} ' + methods + '}'));
   const app = dom.window.MobileApp;
   app.busy = (button, callback) => { job = callback(); };
-  app.state = { libraries: [library], draft: saved };
+  app.state = { libraries: [other, library], draft: saved };
   await app.openEditor(library, snippet, saved);
   assert.equal(prompts.length, 0);
   await assert.rejects(app.deleteSnippet(library, snippet, true), /snippet changed/);
@@ -310,6 +312,18 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
   assert.equal(saved.fields.replace, 'Draft B');
   assert.notEqual(saved.editing.operation_id, 'existing');
   assert.equal(saved.fields.language, 'Elixir');
+  assert.equal(saved.editing.library, 'library');
+  library.permissions.edit = false;
+  app.$('detail-content').querySelector('[data-restore]').click(); await job;
+  assert.equal(saved.editing.library, 'library');
+  const destination = app.$('detail-content').querySelector('[data-review-destination]');
+  assert.equal(destination.value, '');
+  assert.deepEqual([...destination.options].map(option => option.textContent), ['', 'Other team · Shared']);
+  destination.value = 'other';
+  confirm = true;
+  app.$('detail-content').querySelector('[data-restore]').click(); await job;
+  await app.finishEditorClose();
+  assert.equal(saved.editing.library, 'other');
   const dismiss = app.$('detail-content').querySelector('[data-dismiss-recovery]');
   confirm = false; dismiss.click(); await job;
   assert.equal(requests.length, 0);
@@ -328,6 +342,7 @@ test('conflict choices carry the library and revision from the displayed server 
  try {
   const requests = []; let job;
   dom.window.Modal = { getOrCreateInstance: () => ({ show() {} }) };
+  dom.window.Auth = { version: 1, assert: version => assert.equal(version, 1) };
   dom.window.Native = { call: async (action, data) => requests.push({ action, ...data }) };
   dom.window.review = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static async load() {} static async sync() {} ' + methods + '}'));
@@ -382,5 +397,87 @@ test('a native failure links to recovered edits and clears on the next resolved 
   dom.window.update({ last_failure: null });
   assert.equal(button.hidden, true);
   assert.equal(button.querySelector('small').textContent, '');
+ } finally { dom.window.close(); }
+});
+
+test('a reader can view a saved draft and explicitly open a fresh copy in an editable library', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const methods = source.slice(source.indexOf(' static $('), source.indexOf(' static toggleAnchoredMenu')) + source.slice(source.indexOf(' static library('), source.indexOf(' static async openEditor(')) + source.slice(source.indexOf(' static reviewDestination('), source.indexOf(' static async showReview('));
+ const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div>', { runScripts: 'outside-only' });
+ try {
+  const state = { libraries: [
+   { _id: 'source', name: 'Source', permissions: { read: true, edit: false } },
+   { _id: 'shared', name: 'Shared editable', shared: true, permissions: { read: true, edit: true } },
+   { _id: 'mine', name: 'Personal', editor_revision: 7, permissions: { read: true, edit: true } },
+  ], draft: { editing: { id: 'original', library: 'source', revision: 1, record_revision: 5, operation_id: 'original-operation' }, fields: { title: 'Draft', trigger: 'short', replace: 'Unsaved <text>', 'edit-library': 'source' }, variables: { name: { required: true } } } };
+  const [original] = state.libraries; const attempts = [];
+  let job;
+  dom.window.Auth = { version: 1, assert: version => assert.equal(version, 1) };
+  dom.window.Modal = { getInstance: () => null, getOrCreateInstance: () => ({ show() {} }) };
+  dom.window.review = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
+  dom.window.reviewDestination = pug.compileFile(fileURLToPath(new URL('../views/ajax/review-destination.pug', import.meta.url)));
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp {' + methods + '}'));
+  const app = dom.window.MobileApp; app.state = state; app.busy = (_button, run) => { job = run(); };
+  app.openEditor = (...args) => attempts.push(args);
+  await app.resumeDraft();
+  assert.equal(app.$('detail-content').querySelector('pre').textContent, state.draft.fields.replace);
+  const save = app.$('detail-content').querySelector('[data-copy-draft]');
+  const select = app.$('detail-content').querySelector('[data-review-destination]');
+  assert.equal(select.value, '');
+  assert.deepEqual([...select.options].map(option => option.textContent), ['', 'Shared editable · Shared', 'Personal · Personal']);
+  save.click(); await job; assert.equal(attempts.length, 0);
+  assert.equal(dom.window.document.activeElement, select);
+  select.value = 'mine';
+  save.click(); await job;
+  const [destination, snippet, copy, operation] = attempts[0];
+  assert.equal(destination._id, 'mine'); assert.equal(snippet, undefined);
+  assert.equal(copy.editing.source_library, 'source'); assert.equal(copy.editing.revision, 7); assert.equal(copy.editing.id, undefined); assert.equal(copy.editing.record_revision, undefined);
+  assert.notEqual(copy.editing.operation_id, operation); assert.equal(operation, state.draft.editing.operation_id);
+  assert.equal(copy.fields.trigger, ''); assert.equal(copy.fields['edit-library'], 'mine'); assert.equal(copy.fields.replace, state.draft.fields.replace); assert.equal(copy.variables, state.draft.variables);
+  original.permissions.read = false;
+  await assert.rejects(app.resumeDraft(), /no longer readable/);
+  assert.equal(attempts.length, 1);
+ } finally { dom.window.close(); }
+});
+
+test('mobile sync uses its returned snapshot, reloads on failure and ignores stale sessions and state', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const methods = source.slice(source.indexOf(' static applyState('), source.indexOf(' static reconcile('));
+ const dom = new JSDOM('<div id="sync-status"></div>', { runScripts: 'outside-only' });
+ try {
+  const auth = { version: 1, tokens: {}, server: 'https://example.test', access: async force => force ? 'renewed' : 'token', assert: version => assert.equal(version, auth.version) };
+  dom.window.Auth = auth;
+  const calls = []; const pending = [];
+  dom.window.Native = { call(action, body) { calls.push({ action, body }); return new Promise((resolve, reject) => pending.push({ resolve, reject })); } };
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static active = true; static stateRequest = 0; static appliedStateRequest = 0; static listeners = new Set(); static $(id) { return document.getElementById(id); } ' + methods + '}'));
+  const app = dom.window.MobileApp;
+  const applied = []; app.listeners.add(() => applied.push(app.state.pending));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const state = pending => ({ mobile_bridge_version: 2, pending });
+  const first = app.sync(); const concurrent = app.sync(); await tick();
+  assert.equal(calls.length, 1); assert.deepEqual(calls.map(call => call.action), ['sync']);
+  pending.shift().resolve(state(1)); await Promise.all([first, concurrent]); assert.deepEqual(applied, [1]);
+  assert.equal(calls.length, 1);
+
+  const obsolete = app.sync(); await tick();
+  const previous = pending.shift(); auth.version++;
+  const fresh = app.sync(); await tick();
+  previous.resolve(state(2)); await obsolete;
+  assert.ok(app.syncJob); assert.deepEqual(applied, [1]);
+  pending.shift().resolve(state(3)); await fresh; assert.deepEqual(applied, [1, 3]);
+
+  const old = app.sync(); await tick();
+  const older = pending.shift(); const updated = app.load();
+  pending.shift().resolve(state(5)); await updated;
+  older.resolve(state(4)); await old; assert.deepEqual(applied, [1, 3, 5]);
+
+  const failure = app.sync(); await tick();
+  pending.shift().reject(Object.assign(new Error('Unauthorized'), { code: 401 })); await tick();
+  assert.equal(calls.at(-1).body.access_token, 'renewed');
+  pending.shift().reject(new Error('Offline')); await tick();
+  assert.equal(calls.at(-1).action, 'state');
+  pending.shift().resolve(state(6)); await assert.rejects(failure, /Offline/);
+  assert.equal(app.$('sync-status').textContent, '6 pending · Sync unavailable');
+  assert.deepEqual(applied, [1, 3, 5, 6]);
  } finally { dom.window.close(); }
 });
