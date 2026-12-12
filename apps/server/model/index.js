@@ -29,6 +29,7 @@ const accountSchema = new mongoose.Schema({
 		stripe_customer_id: { type: String, select: false },
 		stripe_subscription_id: { type: String, select: false },
 		stripe_free_subscription_id: { type: String, select: false },
+		external_schedule_id: { type: String, select: false },
 		free_restore_from: { type: String, select: false },
 		free_restore_at: Date,
 		price_id: { type: String, default: '' },
