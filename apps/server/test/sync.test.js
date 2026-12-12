@@ -32,9 +32,11 @@ class Fixture {
 	}
 	static change(snippet, replace) { return { id: snippet.id, base_revision: snippet.revision, base: snippet, value: replace === null ? null : { trigger: snippet.trigger, replace } }; }
 }
+// Concurrent runs must never drop another run’s sync fixtures.
+const database = 'typerelay_sync_' + randomUUID().replaceAll('-', '') + '_test';
 before(async () => {
-	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_sync_test'));
-	await TestDatabase.drop(mongoose.connection, 'typerelay_sync_test');
+	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, database));
+	await TestDatabase.drop(mongoose.connection, database);
 	await Promise.all(Object.values(mongoose.models).map(model => model.init()));
 	const account = await Account.create({ name: 'One' });
 	Fixture.account = account._id;
@@ -43,7 +45,7 @@ before(async () => {
 	Fixture.member = await Fixture.user('member', account._id);
 	Fixture.outsider = await Fixture.user('owner', (await Account.create({ name: 'Two' }))._id);
 });
-after(async () => { await TestDatabase.drop(mongoose.connection, 'typerelay_sync_test'); await mongoose.disconnect(); });
+after(async () => { await TestDatabase.drop(mongoose.connection, database); await mongoose.disconnect(); });
 
 test('v2 receipts bind the request to its route and target, including body-only legacy retries', async () => {
 	const ctx = Fixture.owner;
