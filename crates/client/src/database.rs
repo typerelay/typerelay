@@ -373,6 +373,7 @@ impl Database {
         }
         let mut changes = std::collections::BTreeMap::<_,Vec<Value>>::new();
         let mut snippet_trash = Vec::new();
+        let mut held_triggers = std::collections::BTreeMap::<_,std::collections::BTreeMap<String,String>>::new();
         let ids = bases.keys().chain(locals.keys()).cloned().collect::<std::collections::BTreeSet<_>>();
         for id in ids {
             if purged.contains(id.as_str()) { continue; }
@@ -421,16 +422,30 @@ impl Database {
             }
             // Sending null alone would put the old server content in Trash.
             if deleted && (edited || source != destination) {
+                if let Some(trigger) = local["trigger"].as_str().filter(|trigger| !trigger.is_empty()) {
+                    held_triggers.entry(destination).or_default().insert(trigger.to_owned(),id.clone());
+                }
                 snippet_trash.push(Self::snippet_trash_operation(destination,&id,revision+1,"trash"));
                 *advances.entry(destination.clone()).or_default() += 1;
             }
         }
-        for (id,changes) in changes {
+        let mut queue_changes = |id: &String, changes: Vec<Value>| {
             let base = &library_bases[id];
             *advances.entry(id.clone()).or_default() += 1;
-            self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":base["revision"],"destination_audience":Self::audience(base),"changes":changes}}))?;
+            self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":base["revision"],"destination_audience":Self::audience(base),"changes":changes}}))
+        };
+        // An edit saved just before Trash still owns its trigger until Trash succeeds.
+        let mut deferred = Vec::new();
+        for (id,changes) in changes {
+            let Some(held) = held_triggers.get(id) else { queue_changes(id,changes)?; continue; };
+            let (later,now): (Vec<_>,Vec<_>) = changes.into_iter().partition(|change| {
+                change["value"]["trigger"].as_str().and_then(|trigger| held.get(trigger)).is_some_and(|owner| change["id"] != *owner)
+            });
+            if !now.is_empty() { queue_changes(id,now)?; }
+            if !later.is_empty() { deferred.push((id,later)); }
         }
         for op in snippet_trash { self.queue(&op)?; }
+        for (id,changes) in deferred { queue_changes(id,changes)?; }
         for mut op in trash {
             let count = advances.get(op["library"].as_str().unwrap()).copied().unwrap_or(0);
             let revision = op["body"]["target"]["revision"].as_i64().context("Missing Trash revision")?;
@@ -2641,6 +2656,63 @@ mod tests {
             assert_eq!(db.editor("Source").unwrap().entries[0].replace, "One");
             db.apply_pull(&response, &identity).unwrap();
             assert_eq!(db.recovery().unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn reconnect_reuses_a_trigger_only_after_the_saved_snippet_is_in_trash() {
+        for conflict in [false,true] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let (identity,mut response) = disconnected(&db);
+            let file = db.edit(&db.editor("Source").unwrap(),Some(0),Some(Fixture::entry("one","Saved before Trash"))).unwrap();
+            let empty = db.edit(&file,Some(0),None).unwrap();
+            let replacement = db.edit(&empty,None,Some(Fixture::entry("one","Replacement"))).unwrap();
+            if conflict {
+                response["libraries"][0]["revision"] = json!(4);
+                response["libraries"][0]["records"][0]["revision"] = json!(2);
+                response["libraries"][0]["records"][0]["content"]["text"] = json!("Peer");
+            }
+            db.apply_pull(&response,&identity).unwrap();
+            let pending = db.pending().unwrap();
+            assert_eq!(pending.len(),3);
+            assert_eq!(pending[0].1["body"]["changes"].as_array().unwrap().len(),1);
+            let saved = &pending[0].1["body"]["changes"][0];
+            assert_eq!(saved["id"],file.ids[0]);
+            assert_eq!(saved["value"]["content"]["text"],"Saved before Trash");
+            assert_eq!(pending[1].1["body"]["action"],"trash");
+            assert_eq!(pending[1].1["body"]["target"]["revision"],2);
+            assert_eq!(pending[2].1["body"]["changes"][0]["id"],replacement.ids[0]);
+            let remote = &mut response["libraries"][0];
+            if conflict {
+                db.apply(&json!({"library":remote,"conflicts":["conflict"],"conflict_snippets":file.ids}),Some((pending[0].0,&pending[0].1))).unwrap();
+                assert_eq!(db.pending_count().unwrap(),1);
+                let (seq,op) = db.next_pending().unwrap().unwrap();
+                assert_eq!(op["body"]["changes"][0]["id"],replacement.ids[0]);
+                db.reject_pending(seq,&op,"Duplicate trigger").unwrap();
+                let recovery = db.recovery().unwrap();
+                assert!(recovery.iter().any(|row| row["snippet"] == file.ids[0] && row["data"]["content"]["text"] == "Saved before Trash"));
+                assert!(recovery.iter().any(|row| row["snippet"] == replacement.ids[0] && row["data"]["value"]["content"]["text"] == "Replacement"));
+                assert_eq!(db.editor("Source").unwrap().entries[0].replace,"Peer");
+            } else {
+                remote["revision"] = json!(4);
+                remote["records"][0]["revision"] = json!(2);
+                remote["records"][0]["content"] = saved["value"]["content"].clone();
+                db.apply(&json!({"library":remote,"conflicts":[]}),Some((pending[0].0,&pending[0].1))).unwrap();
+                remote["revision"] = json!(5);
+                remote["records"][0]["revision"] = json!(3);
+                remote["records"][0]["state"] = json!("trashed");
+                db.apply(&json!({"library":remote}),Some((pending[1].0,&pending[1].1))).unwrap();
+                let mut new = pending[2].1["body"]["changes"][0]["value"].clone();
+                new["id"] = json!(replacement.ids[0]); new["revision"] = json!(1); new["state"] = json!("active");
+                remote["revision"] = json!(6);
+                remote["records"].as_array_mut().unwrap().push(new);
+                db.apply(&json!({"library":remote,"conflicts":[]}),Some((pending[2].0,&pending[2].1))).unwrap();
+                assert_eq!(db.record("source",&file.ids[0]).unwrap().unwrap()["content"]["text"],"Saved before Trash");
+                assert_eq!(db.trash().unwrap()[0]["id"],file.ids[0]);
+                assert_eq!(db.editor("Source").unwrap().entries[0].replace,"Replacement");
+                assert!(db.recovery().unwrap().is_empty());
+            }
+            assert!(!db.has_pending().unwrap());
         }
     }
 
