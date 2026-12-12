@@ -7,6 +7,8 @@ description: "Understand TypeRelay Cloud plans, USD and EUR pricing, trials, sea
 
 Hosted TypeRelay accounts start on Free. Account owners and admins can open **Settings → Subscription** to start the one-time seven-day Pro trial, buy Pro or Team, change purchased seat capacity, update payment details, view invoices, or cancel at the end of the billing period.
 
+If a subscription has an unpaid invoice or a payment is incomplete, choose **Review payment in Stripe**. Resolve the existing payment before starting another checkout.
+
 If a billing action reports that billing changed, refresh Subscription and retry. An older confirmation cannot overwrite a newer subscription update or cancellation.
 
 Free includes one person, 250 active snippets, one active library, and one connected machine. API and MCP access require Pro or Team. Pro costs $4 USD or €4 EUR per user per month for 1–5 users, including the owner. Team costs $8 USD or €8 EUR per user per month with no plan user cap. The US app bills in USD and the EU app bills in EUR. Both paid plans include sharing, team management, team statistics and private web AI; local AI is available on all plans. Team accounts in the US can add brand assets and custom domains. Trashed content does not count until restored; existing data is retained after a downgrade.
