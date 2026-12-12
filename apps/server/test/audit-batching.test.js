@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mongoose, Account, Library, Snippet, SnippetAsset, Conflict, Change, Operation, UsageEvent, Device, Member, PersonalAbbreviation } from '../model/index.js';
+import { mongoose, User, Account, Library, Snippet, SnippetAsset, Conflict, Change, Operation, UsageEvent, Device, Member, PersonalAbbreviation } from '../model/index.js';
 import { Libraries } from '../services/libraries.js';
 import Ajv from 'ajv';
 import { ApiSchema } from '../api/openapi.js';
@@ -257,4 +257,23 @@ test('SnippetsLab rejects malformed nested records as invalid input', async () =
 	for (const contents of [{ folders: [null], snippets: [] }, { snippets: [null] }, { snippets: [{ fragments: [null] }] }]) {
 		await assert.rejects(Libraries.snippetsLab({ contents }), error => error.status === 400);
 	}
+});
+
+test('unconfirmed account cleanup advances past failures and retries them only on another run', async t => {
+	const users = Array.from({ length: 50 }, (_, index) => ({ _id: index + 1 }));
+	const seen = [];
+	t.mock.method(User, 'find', filter => ({
+		select() { return this; },
+		sort(order) { assert.deepEqual(order, { _id: 1 }); return this; },
+		limit(count) { return { lean: async () => users.filter(user => user._id > (filter._id?.$gt || 0)).slice(0, count) }; },
+	}));
+	t.mock.method(mongoose.connection, 'transaction', async action => action({}));
+	t.mock.method(User, 'findOneAndUpdate', ({ _id }) => {
+		seen.push(_id);
+		if (_id <= 25) throw new Error('Retry this account');
+		return { lean: async () => null };
+	});
+	t.mock.method(console, 'error', () => {});
+	assert.deepEqual(await AdminAccounts.expireUnconfirmed(), { checked: 50, deleted: 0, kept: 0, failed: 25 });
+	assert.deepEqual(seen, users.map(user => user._id));
 });

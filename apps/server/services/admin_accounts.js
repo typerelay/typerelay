@@ -168,10 +168,12 @@ export class AdminAccounts {
 	// Deletes signups that never confirmed their email; users who joined another team keep their account.
 	static async expireUnconfirmed(now = new Date()) {
 		const summary = { checked: 0, deleted: 0, kept: 0 };
+		let lastId;
 		// Bounded batches keep one run short while still keeping up with bursts of signups.
 		for (let batch = 0; batch < 20; batch++) {
-			const users = await Models.User.find({ email_confirm_by: { $lte: now }, email_confirmation_retained: { $ne: true }, 'deletion.requested_at': null }).select('_id').limit(25).lean();
+			const users = await Models.User.find({ ...(lastId ? { _id: { $gt: lastId } } : {}), email_confirm_by: { $lte: now }, email_confirmation_retained: { $ne: true }, 'deletion.requested_at': null }).select('_id').sort({ _id: 1 }).limit(25).lean();
 			if (!users.length) break;
+			lastId = users.at(-1)._id;
 			for (const { _id } of users) {
 				summary.checked++;
 				try { await Models.mongoose.connection.transaction(async session => {

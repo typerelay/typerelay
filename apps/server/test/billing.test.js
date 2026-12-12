@@ -2,7 +2,7 @@ import { TestDatabase } from './database.js';
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { Account, Device, Library, Member, Snippet, Ticket, User, mongoose } from '../model/index.js';
 import { Billing } from '../services/billing.js';
 import { WhiteLabel } from '../services/white_label.js';
@@ -347,7 +347,7 @@ test('white-label validation and Cloudflare readiness follow the Team contract',
 
 test('Team custom hostname verifies DNS, Cloudflare status and request binding', async t => {
 	const account = await Account.create({ name: 'Branded Team', plan: 'team', billing: { status: 'active', seat_quantity: 5 } });
-	await WhiteLabel.configure(account._id, 'portal.customer.test');
+	await WhiteLabel.configure(account._id, 'portal.customer.test', { version: WhiteLabel.domainVersion(account) });
 	const fetch = async (url, input) => ({ ok: true, status: 200, json: async () => ({ success: true, result: { custom_metadata: JSON.parse(input.body).custom_metadata, id: 'cf-host', hostname: 'portal.customer.test', status: 'active', ssl: { status: 'active' } } }) });
 	const settings = await WhiteLabel.verify(account._id, { resolveCname: async () => ['custom.typerelay.com.'], resolveTxt: async name => (await Account.find({ 'white_label.hostname': name.replace(/^_typerelay\./, '') }).lean()).map(account => [`typerelay-domain-verification=${account._id}`]), fetch });
 	assert.equal(settings.state, 'active');
@@ -383,8 +383,8 @@ test('only a DNS-verified custom hostname blocks other accounts', async () => {
 	await StorageMigration.hostnames();
 	const owner = await Account.create({ name: 'Verified owner', plan: 'team', billing: { status: 'active', seat_quantity: 5 } });
 	const other = await Account.create({ name: 'Late claimant', plan: 'team', billing: { status: 'active', seat_quantity: 5 } });
-	await WhiteLabel.configure(owner._id, 'claimed.customer.test');
-	await WhiteLabel.configure(other._id, 'claimed.customer.test');
+	await WhiteLabel.configure(owner._id, 'claimed.customer.test', { version: WhiteLabel.domainVersion(owner) });
+	await WhiteLabel.configure(other._id, 'claimed.customer.test', { version: WhiteLabel.domainVersion(other) });
 	assert.equal(await WhiteLabel.claimed(other._id, 'claimed.customer.test'), null);
 	const fetch = async (url, input) => ({ ok: true, status: 200, json: async () => ({ success: true, result: { custom_metadata: JSON.parse(input.body).custom_metadata, id: 'cf-claimed', hostname: 'claimed.customer.test', status: 'active', ssl: { status: 'active' } } }) });
 	await WhiteLabel.verify(owner._id, { resolveCname: async () => ['custom.typerelay.com.'], resolveTxt: async name => (await Account.find({ 'white_label.hostname': name.replace(/^_typerelay\./, '') }).lean()).map(account => [`typerelay-domain-verification=${account._id}`]), fetch });
@@ -396,7 +396,7 @@ test('only a DNS-verified custom hostname blocks other accounts', async () => {
 
 test('concurrent hostname verification reserves one owner before Cloudflare creation', async t => {
 	const accounts = await Account.create([{ name: 'Concurrent owner', plan: 'team', billing: { status: 'active' } }, { name: 'Concurrent claimant', plan: 'team', billing: { status: 'active' } }]);
-	for (const account of accounts) await WhiteLabel.configure(account._id, 'concurrent.customer.test');
+	for (const account of accounts) await WhiteLabel.configure(account._id, 'concurrent.customer.test', { version: WhiteLabel.domainVersion(account) });
 	t.mock.method(WhiteLabel, 'claimed', async () => null);
 	let calls = 0;
 	const options = { resolveCname: async () => ['custom.typerelay.com.'], resolveTxt: async name => (await Account.find({ 'white_label.hostname': name.replace(/^_typerelay\./, '') }).lean()).map(account => [`typerelay-domain-verification=${account._id}`]), fetch: async (url, input) => { calls++; return { ok: true, status: 200, json: async () => ({ success: true, result: { ...JSON.parse(input.body), id: 'cf-concurrent', status: 'active', ssl: { status: 'active' } } }) }; } };
@@ -410,7 +410,7 @@ test('concurrent hostname verification reserves one owner before Cloudflare crea
 
 test('a failed DNS recheck retains ownership while external deletion is pending', async () => {
 	const accounts = await Account.create([{ name: 'Removing domain owner', plan: 'team', billing: { status: 'active' } }, { name: 'Next domain owner', plan: 'team', billing: { status: 'active' } }]);
-	for (const account of accounts) await WhiteLabel.configure(account._id, 'deleting.customer.test');
+	for (const account of accounts) await WhiteLabel.configure(account._id, 'deleting.customer.test', { version: WhiteLabel.domainVersion(account) });
 	let record;
 	const options = { resolveCname: async () => ['custom.typerelay.com.'], resolveTxt: async name => (await Account.find({ 'white_label.hostname': name.replace(/^_typerelay\./, '') }).lean()).map(account => [`typerelay-domain-verification=${account._id}`]), fetch: async (url, input) => { if (input.method === 'POST') record = { ...JSON.parse(input.body), id: 'cf-deleting', status: 'active', ssl: { status: 'active' } }; return { ok: true, status: 200, json: async () => ({ success: true, result: record }) }; } };
 	const settings = await WhiteLabel.verify(accounts[0]._id, options);
@@ -440,7 +440,7 @@ test('Team branding validates and normalizes image assets', async () => {
 	} finally { await rm(directory, { recursive: true, force: true }); delete process.env.WHITE_LABEL_ASSETS_DIR; }
 });
 
-for (const interleave of ['upload-before', 'upload-after', 'delete-before']) test(`branding ${interleave} cannot remove the final referenced image`, async t => {
+for (const interleave of ['upload-before', 'upload-after', 'delete-before']) test(`branding ${interleave} preserves the first committed change`, async t => {
 	const directory = await mkdtemp('/tmp/typerelay-brand-race-'); const previousDirectory = process.env.WHITE_LABEL_ASSETS_DIR; process.env.WHITE_LABEL_ASSETS_DIR = directory;
 	t.after(async () => { await rm(directory, { recursive: true, force: true }); if (previousDirectory === undefined) delete process.env.WHITE_LABEL_ASSETS_DIR; else process.env.WHITE_LABEL_ASSETS_DIR = previousDirectory; });
 	const account = await Account.create({ name: 'Brand race', plan: 'team', billing: { status: 'active' } }); const source = `${directory}/source.png`;
@@ -452,11 +452,20 @@ for (const interleave of ['upload-before', 'upload-after', 'delete-before']) tes
 		const query = update(...args); if (!first || args[1].$set?.['white_label.logo'] === undefined) return query; first = false;
 		return { select() { return this; }, async lean() { const old = interleave === 'upload-after' ? await query.select('+white_label.logo.storage_key').lean() : null; entered(); await gate; return old || query.select('+white_label.logo.storage_key').lean(); } };
 	});
-	const pending = WhiteLabel.upload(account._id, 'logo', file); await ready;
-	try { if (interleave === 'delete-before') await WhiteLabel.deleteAsset(account._id, 'logo', original.logo_url); else await WhiteLabel.upload(account._id, 'logo', file); } finally { release(); }
-	await pending;
+	const pending = WhiteLabel.upload(account._id, 'logo', file, original.logo_url); await ready;
+	const expected = interleave === 'upload-after' ? pending : assert.rejects(pending, error => error.code === 'asset_changed');
+	let winner;
+	try {
+		if (interleave === 'delete-before') await WhiteLabel.deleteAsset(account._id, 'logo', original.logo_url);
+		else if (interleave === 'upload-before') winner = await WhiteLabel.upload(account._id, 'logo', file, original.logo_url);
+		else await assert.rejects(WhiteLabel.upload(account._id, 'logo', file, original.logo_url), error => error.code === 'asset_changed');
+	} finally { release(); }
+	const pendingResult = await expected;
 	await assert.rejects(WhiteLabel.deleteAsset(account._id, 'logo', original.logo_url), error => error.code === 'asset_changed');
-	const final = await WhiteLabel.settings(account._id); assert.ok(final.logo_url); assert.equal((await stat(`${directory}/${final.logo_url.replace('/white-label-assets/', '')}`)).isFile(), true);
+	const final = await WhiteLabel.settings(account._id);
+	if (interleave === 'delete-before') assert.equal(final.logo, null);
+	else assert.equal(final.logo_url, (winner || pendingResult).logo_url);
+	assert.deepEqual(await readdir(`${directory}/${account._id}/logo`), final.logo ? [final.logo_url.split('/').at(-1)] : []);
 });
 
 for (const outcome of ['upload-before', 'upload-after', 'delete-before', 'delete-after']) test(`branding ${outcome} metadata error retains every possibly referenced file`, async t => {
@@ -466,7 +475,7 @@ for (const outcome of ['upload-before', 'upload-after', 'delete-before', 'delete
 	await writeFile(source, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')); const file = { filepath: source, size: (await stat(source)).size };
 	const original = await WhiteLabel.upload(account._id, 'logo', file); const update = Account.findOneAndUpdate.bind(Account);
 	t.mock.method(Account, 'findOneAndUpdate', (...args) => ({ select() { return this; }, async lean() { if (outcome.endsWith('after')) await update(...args).lean(); throw new Error('metadata response failed'); } }));
-	await assert.rejects(outcome.startsWith('upload') ? WhiteLabel.upload(account._id, 'logo', file) : WhiteLabel.deleteAsset(account._id, 'logo', original.logo_url), /metadata response failed/);
+	await assert.rejects(outcome.startsWith('upload') ? WhiteLabel.upload(account._id, 'logo', file, original.logo_url) : WhiteLabel.deleteAsset(account._id, 'logo', original.logo_url), /metadata response failed/);
 	assert.equal((await stat(`${directory}/${original.logo_url.replace('/white-label-assets/', '')}`)).isFile(), true);
 	const final = await WhiteLabel.settings(account._id); if (final.logo_url) assert.equal((await stat(`${directory}/${final.logo_url.replace('/white-label-assets/', '')}`)).isFile(), true);
 });

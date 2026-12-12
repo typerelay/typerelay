@@ -121,3 +121,37 @@ test('new account form keeps generated password readonly, copies it and normaliz
 		assert.equal(requestBody.password, password); assert.equal(requestBody.plan, 'free'); assert.equal(requestBody.send_signup_email, false); assert.equal(input.value, password); assert.equal(form.elements.owner_email.value, 'new@example.test'); assert.equal(errorShown, true);
 	} finally { dom.window.close(); }
 });
+
+test('late form loads and saves leave a newer admin draft open', async () => {
+	const dom = await Fixture.browser(); const { document, AdminUI } = dom.window;
+	try {
+		AdminUI.update(Fixture.result('one', 1));
+		const details = document.querySelector('#account-one [data-admin-form]');
+		const create = document.querySelector('[data-admin-form*="/new/"]');
+		const html = pug.renderFile('./views/ajax/admin-account-form.pug', { account: null, password: 'password' });
+		const slow = Promise.withResolvers();
+		AdminUI.request = path => path === details.dataset.adminForm ? slow.promise : html;
+		const opening = AdminUI.click({ target: details });
+		await AdminUI.click({ target: create });
+		const form = document.querySelector('[data-admin-account]');
+		form.elements.name.value = 'Unsaved';
+		slow.resolve('Outdated form');
+		await opening;
+		assert.equal(document.querySelector('[data-admin-account]'), form);
+		assert.equal(form.elements.name.value, 'Unsaved');
+		const save = Promise.withResolvers();
+		AdminUI.request = (_, method) => method === 'POST' ? save.promise : html;
+		let hides = 0;
+		AdminUI.modal = () => ({ hide() { hides++; }, show() {} });
+		const saving = AdminUI.submit({ target: form, submitter: form.querySelector('[type="submit"]'), preventDefault() {} });
+		document.getElementById('admin-modal').dispatchEvent(new dom.window.Event('hide.bs.modal'));
+		await AdminUI.click({ target: create });
+		const newer = document.querySelector('[data-admin-account]');
+		newer.elements.name.value = 'Keep';
+		save.resolve(Fixture.result('two', 1, 'Unsaved'));
+		await saving;
+		assert.ok(document.getElementById('account-two'));
+		assert.equal(hides, 0);
+		assert.equal(newer.elements.name.value, 'Keep');
+	} finally { dom.window.close(); }
+});

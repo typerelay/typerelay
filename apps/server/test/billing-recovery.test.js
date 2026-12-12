@@ -4,7 +4,7 @@ import { Account } from '../model/index.js';
 import { AccountAccess } from '../services/account_access.js';
 import { Billing } from '../services/billing.js';
 
-for (const path of ['retry', 'cancel', 'external', 'seats', 'price', 'deadline', 'edited', 'edited-cancel']) test('interrupted schedule creation: ' + path, async t => {
+for (const path of ['retry', 'cancel', 'external', 'external-cancel', 'seats', 'price', 'deadline', 'edited', 'edited-cancel']) test('interrupted schedule creation: ' + path, async t => {
 	let now = 150000;
 	t.mock.method(Date, 'now', () => now);
 	t.mock.method(Billing, 'enabled', () => true);
@@ -55,7 +55,7 @@ for (const path of ['retry', 'cancel', 'external', 'seats', 'price', 'deadline',
 		},
 	}, events: { list: async function* () {
 		if (failEvents) throw new Error('event unavailable');
-		yield { request: { idempotency_key: path === 'external' ? 'another-operation' : key }, data: { object: schedule } };
+		yield { request: { idempotency_key: path.startsWith('external') ? 'another-operation' : key }, data: { object: schedule } };
 	} } };
 	const change = () => Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 2 }, { stripe });
 	const cancel = () => Billing.cancelChange(account._id, { stripe, version: Billing.cancellationVersion(account.billing.scheduled_change) });
@@ -76,8 +76,12 @@ for (const path of ['retry', 'cancel', 'external', 'seats', 'price', 'deadline',
 		assert.equal(updates, 0);
 	} else if (path.startsWith('edited')) {
 		schedule.phases.push({ items: [{ price: 'manual', quantity: 9 }] });
-		if (path === 'edited-cancel') assert.equal((await cancel()).canceled, true);
-		else await assert.rejects(change(), /changed in Stripe/);
+		if (path === 'edited-cancel') {
+			const result = await cancel();
+			assert.equal(result.canceled, false);
+			assert.match(result.warning, /Stripe/);
+			assert.equal(schedule.phases.at(-1).items[0].quantity, 9);
+		} else await assert.rejects(change(), /changed in Stripe/);
 		assert.equal(releases + updates, 0);
 	} else if (['seats', 'price', 'deadline'].includes(path)) {
 		if (path === 'seats') subscription.items.data[0].quantity++;
@@ -87,7 +91,8 @@ for (const path of ['retry', 'cancel', 'external', 'seats', 'price', 'deadline',
 		assert.equal(releases, 1);
 		assert.equal(updates, 0);
 	} else {
-		await assert.rejects(change(), /Another Stripe schedule/);
+		if (path === 'external-cancel') assert.equal((await cancel()).canceled, false);
+		else await assert.rejects(change(), /Another Stripe schedule/);
 		assert.equal(updates + releases, 0);
 	}
 	if (path !== 'retry') assert.equal(account.billing.scheduled_change?.plan, undefined);

@@ -163,9 +163,14 @@ export class WhiteLabel {
 
 	static domainState(hostname = '') { return { hostname, claim_token: randomUUID(), provider_action: '', pending_hostname: null, state: hostname ? 'pending_dns' : 'unconfigured', cloudflare_hostname_id: '', cloudflare_hostname_status: '', cloudflare_ssl_status: '', dns_verified_at: null, cloudflare_checked_at: null, next_check_at: hostname ? new Date() : null, disabled_at: null, last_error: '' }; }
 
+	static assertDomainVersion(account, version) {
+		if (version !== WhiteLabel.domainVersion(account)) throw WhiteLabel.error(409, 'Custom domain changed. Refresh and review it again.', 'domain_changed');
+	}
+
 	static async configure(accountId, hostname, options = {}) {
 		hostname = WhiteLabel.normalizeHostname(hostname, false);
 		return WhiteLabel.mutation(accountId, async account => {
+			WhiteLabel.assertDomainVersion(account, options.version);
 			if (hostname === account.white_label?.hostname) { if (account.white_label.provider_action) throw WhiteLabel.busy(); return WhiteLabel.domainSettings(account); }
 			if (await WhiteLabel.claimed(account._id, hostname)) throw WhiteLabel.error(409, 'This hostname is already connected', 'hostname_conflict');
 			account = await WhiteLabel.releaseHostname(account, options, hostname);
@@ -247,7 +252,7 @@ export class WhiteLabel {
 
 	static remove(accountId, options = {}) {
 		return WhiteLabel.mutation(accountId, async account => {
-			if (options.version !== WhiteLabel.domainVersion(account)) throw WhiteLabel.error(409, 'Custom domain changed. Refresh and review it again.', 'domain_changed');
+			WhiteLabel.assertDomainVersion(account, options.version);
 			account = await WhiteLabel.releaseHostname(account, options, '');
 			return WhiteLabel.domainSettings(await WhiteLabel.saveState(account, WhiteLabel.domainState()));
 		});
@@ -267,10 +272,11 @@ export class WhiteLabel {
 		return account;
 	}
 
-	static async upload(accountId, kind, file) {
+	static async upload(accountId, kind, file, reviewedUrl = '') {
 		const config = Object.hasOwn(WhiteLabel.assets, kind) && WhiteLabel.assets[kind];
 		if (!config) throw WhiteLabel.error(404, 'Unknown branding asset', 'asset_unknown');
 		const account = await WhiteLabel.assertUpload(accountId);
+		if (reviewedUrl !== (account.white_label?.[kind]?.url || '')) throw WhiteLabel.error(409, 'Brand asset changed. Refresh and review it again.', 'asset_changed');
 		if (!file?.filepath || !file.size || file.size > WhiteLabel.maximumFileSize) throw WhiteLabel.error(400, 'Choose an image up to 5 MB', 'asset_invalid');
 		const detected = await fileTypeFromFile(file.filepath).catch(() => null);
 		if (!detected || !WhiteLabel.imageTypes.has(detected.mime)) throw WhiteLabel.error(400, 'Upload a PNG, JPG, WebP, AVIF, GIF, or ICO image', 'asset_invalid');
@@ -284,21 +290,17 @@ export class WhiteLabel {
 		await mkdir(directory, { recursive: true });
 		await rename(temporary, join(directory, filename));
 		const asset = { url: `/white-label-assets/${accountId}/${kind}/${filename}`, storage_key: `${accountId}/${kind}/${filename}`, mime_type: 'image/png', size: info.size, width: metadata.width || 0, height: metadata.height || 0, updated_at: new Date() };
-		return WhiteLabel.saveAsset(accountId, kind, asset);
+		return WhiteLabel.saveAsset(accountId, kind, asset, reviewedUrl);
 	}
 
 	static async saveAsset(accountId, kind, asset, reviewedUrl) {
 		// shortcut: ambiguous writes can leave unused files; add age-based cleanup if this becomes material.
-		const filter = { _id: accountId, ...AccountAccess.available };
-		if (!asset) {
-			if (typeof reviewedUrl !== 'string' || !reviewedUrl) throw WhiteLabel.error(409, 'Review the current brand asset before removing it.', 'asset_changed');
-			filter[`white_label.${kind}.url`] = reviewedUrl;
-		}
+		if (typeof reviewedUrl !== 'string' || (!asset && !reviewedUrl)) throw WhiteLabel.error(409, 'Review the current brand asset before changing it.', 'asset_changed');
+		const filter = { _id: accountId, ...AccountAccess.available, [`white_label.${kind}.url`]: reviewedUrl || null };
 		const previous = await Account.findOneAndUpdate(filter, { $set: { [`white_label.${kind}`]: asset } }, { returnDocument: 'before' }).select(`+white_label.${kind}.storage_key`).lean();
-		if (!previous && !asset) throw WhiteLabel.error(409, 'Brand asset changed. Refresh and review it again.', 'asset_changed');
-		AccountAccess.assert(previous);
-		const key = previous.white_label?.[kind]?.storage_key;
+		const key = previous ? previous.white_label?.[kind]?.storage_key : asset?.storage_key;
 		if (key) await rm(join(WhiteLabel.assetsRoot(), key), { force: true }).catch(error => console.error(`Branding file cleanup failed: ${error.message}`));
+		if (!previous) throw WhiteLabel.error(409, 'Brand asset changed. Refresh and review it again.', 'asset_changed');
 		return WhiteLabel.settings(accountId);
 	}
 

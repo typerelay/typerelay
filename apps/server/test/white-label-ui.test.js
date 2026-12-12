@@ -72,3 +72,21 @@ for (const domain of [false, true]) test(`removing a ${domain ? 'domain' : 'logo
 		else assert.equal(sent.data.url, settings.logo.url);
 	} finally { dom.window.close(); }
 });
+
+for (const existing of [false, true]) test(`domain and asset updates submit the reviewed ${existing ? 'existing' : 'empty'} values`, async () => {
+	const { dom, client, document } = await Fixture.open();
+	try {
+		const settings = { ...Fixture.settings(existing ? 'old.example.test' : ''), logo: existing ? { url: '/old.png' } : null };
+		client.applyWhiteLabel({ html: Fixture.render(settings) });
+		let domain; let url;
+		client.whiteLabelRequest = async (_, method, data) => { domain = { method, ...data }; };
+		document.querySelector('#white-label-hostname').value = 'new.example.test';
+		await client.onSubmit({ target: document.querySelector('#white-label-domain-form'), preventDefault() {} });
+		assert.deepEqual(domain, { method: 'PUT', hostname: 'new.example.test', version: settings.domain_version });
+		const input = document.querySelector('[data-white-label-file="logo"]');
+		Object.defineProperty(input, 'files', { value: [new dom.window.File(['logo'], 'logo.png')] });
+		client.upload = async (_, body) => { url = body.get('url'); return {}; };
+		await client.whiteLabelUpload(input);
+		assert.equal(url, existing ? '/old.png' : '');
+	} finally { dom.window.close(); }
+});

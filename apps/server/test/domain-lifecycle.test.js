@@ -12,7 +12,7 @@ class Fixture {
 	static dns = async () => ['custom.typerelay.com.'];
 	static txt = async name => (await Account.find({ 'white_label.hostname': name.replace(/^_typerelay\./, '') }).lean()).map(account => [`typerelay-domain-verification=${account._id}`]);
 	static barrier() { let start; let release; const ready = new Promise(resolve => { start = resolve; }); const gate = new Promise(resolve => { release = resolve; }); return { ready, release, wait: async () => { start(); await gate; } }; }
-	static async account(hostname = `${randomUUID()}.example.test`) { const account = await Account.create({ name: 'Domain lifecycle', plan: 'team', billing: { status: 'active' } }); await WhiteLabel.configure(account._id, hostname); return WhiteLabel.account(account._id, true); }
+	static async account(hostname = `${randomUUID()}.example.test`) { const account = await Account.create({ name: 'Domain lifecycle', plan: 'team', billing: { status: 'active' } }); await WhiteLabel.configure(account._id, hostname, { version: WhiteLabel.domainVersion(account) }); return WhiteLabel.account(account._id, true); }
 	static expire(account) { return Account.updateOne({ _id: account._id }, { $set: { 'white_label.operation_until': new Date(0) } }); }
 	static response(result, status = 200) { return { ok: status < 400, status, json: async () => ({ success: status < 400, result, ...(status >= 400 ? { errors: [{ message: 'Provider rejected request' }] } : {}) }) }; }
 	static busy(error) { return error.status === 409 && error.code === 'domain_busy'; }
@@ -67,11 +67,11 @@ for (const mutation of ['remove', 'configure']) for (const valid of [true, false
 	await barrier.ready;
 	try {
 		await assert.rejects(WhiteLabel.remove(account._id, provider.options(account)), Fixture.busy);
-		await assert.rejects(WhiteLabel.configure(account._id, 'replacement.example.test', provider.options()), Fixture.busy);
+		await assert.rejects(WhiteLabel.configure(account._id, 'replacement.example.test', provider.options(account)), Fixture.busy);
 		await Fixture.expire(account);
 		await Account.updateOne({ _id: account._id }, { $set: { 'white_label.logo': { url: '/concurrent-logo.png' } } });
 		if (mutation === 'remove') await WhiteLabel.remove(account._id, provider.options(account));
-		else await WhiteLabel.configure(account._id, 'replacement.example.test', provider.options());
+		else await WhiteLabel.configure(account._id, 'replacement.example.test', provider.options(account));
 	} finally { barrier.release(); await rejected; }
 	const current = await WhiteLabel.account(account._id, true);
 	assert.equal(current.white_label.hostname, mutation === 'remove' ? '' : 'replacement.example.test');
@@ -95,7 +95,7 @@ test('paused CREATE holds its claim through remove, lease expiry, exact token re
 		assert.deepEqual(provider.calls[0].body.custom_metadata, { catalog: Billing.catalogName, account: String(account._id), claim_token: creating.white_label.claim_token });
 		await assert.rejects(WhiteLabel.verify(account._id, provider.options()), Fixture.busy);
 		await assert.rejects(WhiteLabel.remove(account._id, provider.options(account)), Fixture.busy);
-		await assert.rejects(WhiteLabel.configure(account._id, 'other.example.test', provider.options()), Fixture.busy);
+		await assert.rejects(WhiteLabel.configure(account._id, 'other.example.test', provider.options(account)), Fixture.busy);
 		await assert.rejects(WhiteLabel.verify(next._id, provider.options()), error => error.code === 'hostname_conflict');
 		await Fixture.expire(account);
 		await assert.rejects(WhiteLabel.remove(account._id, provider.options(account)), Fixture.unresolved);
@@ -118,7 +118,7 @@ test('unknown CREATE never replays POST or expires its durable marker, even duri
 	const account = await Fixture.account(); const provider = new Provider(); provider.beforeCreate = async () => { throw new Error('Transport outcome unknown'); };
 	await assert.rejects(WhiteLabel.verify(account._id, provider.options()), Fixture.unresolved);
 	for (const action of ['verify', 'refresh', 'remove']) await assert.rejects(WhiteLabel[action](account._id, provider.options(account)), Fixture.unresolved);
-	await assert.rejects(WhiteLabel.configure(account._id, 'unknown-replacement.example.test', provider.options()), Fixture.unresolved);
+	await assert.rejects(WhiteLabel.configure(account._id, 'unknown-replacement.example.test', provider.options(account)), Fixture.unresolved);
 	await Account.updateOne({ _id: account._id }, { $set: { 'white_label.next_check_at': new Date(0) } });
 	const result = await WhiteLabel.reconcile(provider.options()); assert.ok(result.failed >= 1);
 	await Account.updateOne({ _id: account._id }, { $set: { is_active: false, 'deletion.requested_at': new Date(), 'deletion.stage': 'database', 'deletion.lease': 'expired', 'deletion.lease_until': new Date(0) } });
@@ -284,7 +284,7 @@ for (const mutation of ['remove', 'configure']) test(`failed ${mutation} cleanup
 	const account = await Fixture.account(); const provider = new Provider(); await WhiteLabel.verify(account._id, provider.options());
 	const target = mutation === 'remove' ? '' : `${randomUUID()}.replacement.test`;
 	provider.beforeDelete = async () => { throw new Error('DELETE failed'); };
-	const action = mutation === 'remove' ? WhiteLabel.remove(account._id, provider.options(account)) : WhiteLabel.configure(account._id, target, provider.options());
+	const action = mutation === 'remove' ? WhiteLabel.remove(account._id, provider.options(account)) : WhiteLabel.configure(account._id, target, provider.options(account));
 	await assert.rejects(action, /DELETE failed/);
 	let current = await WhiteLabel.account(account._id, true); assert.equal(current.white_label.hostname, account.white_label.hostname); assert.equal(current.white_label.pending_hostname, target); assert.equal(current.white_label.provider_action, 'deleting'); assert.ok(current.white_label.dns_verified_at);
 	provider.beforeDelete = undefined;
@@ -321,7 +321,7 @@ test('a stale claimed-conflict error cannot change the replacement hostname', { 
 	const account = await Fixture.account(); const provider = new Provider(); const barrier = Fixture.barrier();
 	t.mock.method(WhiteLabel, 'claimed', async (id, hostname) => { if (hostname !== account.white_label.hostname) return null; await barrier.wait(); return { _id: new mongoose.Types.ObjectId() }; });
 	const verifying = WhiteLabel.verify(account._id, provider.options()); const rejected = assert.rejects(verifying, Fixture.busy); await barrier.ready;
-	try { await Fixture.expire(account); await WhiteLabel.configure(account._id, 'conflict-replacement.example.test', provider.options()); }
+	try { await Fixture.expire(account); await WhiteLabel.configure(account._id, 'conflict-replacement.example.test', provider.options(account)); }
 	finally { barrier.release(); await rejected; }
 	const current = await WhiteLabel.account(account._id, true); assert.equal(current.white_label.hostname, 'conflict-replacement.example.test'); assert.equal(current.white_label.last_error, ''); assert.equal(current.white_label.dns_verified_at, null); assert.equal(provider.count('POST'), 0);
 });
@@ -346,9 +346,9 @@ test('split TXT chunks match exactly within one record and settings never expose
 	assert.equal(settings.claim_token, undefined);
 	const current = await WhiteLabel.account(account._id, true);
 	assert.equal(WhiteLabel.public(current).txt_value, undefined); assert.equal(WhiteLabel.serialize(current).txt_name, undefined); assert.equal(WhiteLabel.public(current).claim_token, undefined);
-	assert.equal((await WhiteLabel.saveAsset(account._id, 'favicon', { url: '/reviewed.png' })).txt_value, settings.txt_value);
+	assert.equal((await WhiteLabel.saveAsset(account._id, 'favicon', { url: '/reviewed.png' }, '')).txt_value, settings.txt_value);
 	assert.equal((await WhiteLabel.deleteAsset(account._id, 'favicon', '/reviewed.png')).txt_name, settings.txt_name);
-	const changed = await WhiteLabel.configure(account._id, 'changed-proof.example.test', provider.options());
+	const changed = await WhiteLabel.configure(account._id, 'changed-proof.example.test', provider.options(account));
 	assert.equal(changed.txt_name, '_typerelay.changed-proof.example.test'); assert.equal(changed.txt_value, settings.txt_value);
 	await assert.rejects(WhiteLabel.remove(account._id, provider.options(account)), error => error.code === 'domain_changed');
 	assert.equal((await WhiteLabel.settings(account._id)).domain_version, changed.domain_version);

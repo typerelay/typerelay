@@ -142,3 +142,19 @@ test('adding and removing a member preserves group drafts and only advances a ma
 		assert.equal(edit.isConnected, true);
 	} finally { dom.window.close(); }
 });
+
+test('an externally edited subscription schedule refreshes billing with a warning', async () => {
+	const { dom, client, document } = await Fixture.open('free', 1, { scheduled_change: { schedule_id: 'secret-schedule', plan: 'pro', seat_quantity: 2, pending: true } });
+	try {
+		const result = { canceled: false, warning: 'Review the schedule in Stripe.' };
+		const notices = [];
+		let refreshed;
+		client.confirm = async () => true;
+		client.request = async () => result;
+		client.applyBilling = response => { refreshed = response; };
+		client.toast = (...args) => notices.push(args);
+		await client.onClick({ target: document.querySelector('[data-cancel-billing-change]') });
+		assert.equal(refreshed, result);
+		assert.deepEqual(notices, [[result.warning, 'warning']]);
+	} finally { dom.window.close(); }
+});
