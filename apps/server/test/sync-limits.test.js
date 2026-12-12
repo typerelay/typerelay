@@ -240,10 +240,10 @@ test('bundle imports commit image ownership, library and receipt together', asyn
 test('download skips tombstone work for quiet incremental syncs but still reports purges', async t => {
 	const ctx = await Fixture.context('Quiet sync');
 	const { library, targets } = await Fixture.trashed(ctx, 1);
-	await Support.change(ctx.account, library._id, 'library', null);
-	const before = await Libraries.download(ctx, 0);
+	const cursor = await mongoose.connection.transaction(session => Support.change(ctx.account, library._id, 'library', session));
+	assert.ok(cursor > 0);
 	await Libraries.mutate(ctx, randomUUID(), { targets }, (fresh, session) => Libraries.empty(fresh, targets, session));
-	const after = await Libraries.download(ctx, before.cursor);
+	const after = await Libraries.download(ctx, cursor);
 	assert.deepEqual(after.tombstones.map(row => row.id), [targets[0].id]);
 	const find = Snippet.find; const filters = [];
 	t.mock.method(Snippet, 'find', function (filter, ...rest) { filters.push(filter); return find.call(this, filter, ...rest); });
