@@ -151,6 +151,7 @@ test('conflict resolution restores the chosen trigger even after the old trigger
 	const replacement = randomUUID();
 	({ library } = await Fixture.upload(ctx, library, [{ id: replacement, base_revision: null, value: { trigger: original.trigger, replace: 'New snippet' } }]));
 	const resolve = body => Libraries.mutate(ctx, randomUUID(), body, (actor, session) => Libraries.resolve(actor, conflicts[0], body, session));
+	await assert.rejects(resolve({ choice: 'local', base_library: 'previous-library', base_revision: library.revision }), /Library changed/);
 	await assert.rejects(resolve({ choice: 'merged', base_revision: library.revision, value: { trigger: original.trigger, replace: 'Colliding choice' } }), /duplicate/i);
 	assert.ok(await Conflict.exists({ _id: conflicts[0] }));
 	assert.equal((await Snippet.findOne({ account: ctx.account, id: original.id }).lean()).state, 'trashed');

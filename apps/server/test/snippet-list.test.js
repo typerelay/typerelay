@@ -297,6 +297,7 @@ test('resolution submits the revision shown in the form even if a newer revision
 	let sent;
 	client.request = async (path, method, body) => { assert.equal(path, 'conflicts/conflict'); sent = body; throw new Error('Review latest version'); };
 	await assert.rejects(client.onClick({ target: document.querySelector('[data-resolve]') }), /Review latest/);
+	assert.equal(sent.base_library, 'one');
 	assert.equal(sent.base_revision, 1);
 	assert.ok(document.querySelector('[data-conflict]'));
 });

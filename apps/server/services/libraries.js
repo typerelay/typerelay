@@ -862,7 +862,7 @@ export class Libraries {
 		Support.assert(conflict, 'Conflict no longer exists', 404);
 		const library = await Libraries.get(ctx, String(conflict.library), session, true);
 		Support.assert(Support.access(ctx, library).edit, 'Library is read-only', 403);
-		Support.assert(body.base_revision === library.revision, 'Library changed; review latest version', 409);
+		Support.assert((body.base_library === undefined || body.base_library === String(library._id)) && body.base_revision === library.revision, 'Library changed; review latest version', 409);
 		Support.assert(['local', 'server', 'merged'].includes(body.choice), 'Choose a resolution');
 		let result = { library: Libraries.view(ctx, library) };
 		if (body.choice !== 'server') {

@@ -131,10 +131,10 @@ function requireSupported(rendered) {
 }
 
 async function expand(editor, saved, id, expected = '', erase = 0, match = null) {
+	const unchanged = item => item?.id === match.id && item.library_id === match.library_id && item.revision === match.revision && item.trigger === match.trigger && !item.abbreviation_collision;
 	const prepare = async (values, preview) => {
 		const result = await send({ type: 'prepare', id, values, preview });
-		const item = result.item;
-		if (match && (item.id !== match.id || item.library_id !== match.library_id || item.revision !== match.revision || item.trigger !== match.trigger || item.abbreviation_collision)) throw new Error('Abbreviation changed');
+		if (match && (prefix !== expected[0] || !unchanged(result.item) || !unchanged(items.find(row => row.id === id)))) throw new Error('Abbreviation changed');
 		return result;
 	};
 	const preview = await prepare({}, true);

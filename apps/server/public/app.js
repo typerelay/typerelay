@@ -353,6 +353,9 @@ class TypeRelay {
 			event.preventDefault(); this.open(event.target.dataset.id).catch(error => this.toast(error.message, 'error'));
 		}
 	}
+	samePermissions(a, b) {
+		return a.permissions?.edit === b.permissions?.edit && a.permissions?.manage === b.permissions?.manage;
+	}
 	async open(id) {
 		const version = ++this.openVersion;
 		const initial = this.libraries.get(id);
@@ -360,7 +363,7 @@ class TypeRelay {
 		const html = result.html;
 		if (version !== this.openVersion) return;
 		const current = this.libraries.get(id);
-		if (this.tombstones.get(id) >= result.library.revision || current?.revision > result.library.revision || (current !== initial && current?.revision === result.library.revision && (current.permissions.edit !== result.library.permissions.edit || current.permissions.manage !== result.library.permissions.manage))) throw new Error('Library changed. Open it again.');
+		if (this.tombstones.get(id) >= result.library.revision || current?.revision > result.library.revision || (current !== initial && current?.revision === result.library.revision && !this.samePermissions(current, result.library))) throw new Error('Library changed. Open it again.');
 		if (this.selected !== id) { this.selectedSnippets.clear(); this.selectionAnchor = null; }
 		this.selected = id;
 		this.libraries.set(id, result.library);
@@ -760,7 +763,7 @@ class TypeRelay {
 		if (data.revokeInvitation && await this.confirm('Revoke this invitation?')) { await this.request('team/invitations/' + data.revokeInvitation, 'DELETE'); document.querySelector('[data-invitation="' + data.revokeInvitation + '"]').remove(); await this.refreshBilling(); }
 		if (data.revokeDevice && await this.confirm('Revoke this device?')) { button.disabled = true; ++this.devicesVersion; try { await this.request('devices/' + data.revokeDevice, 'DELETE'); ++this.devicesVersion; document.querySelector('[data-device="' + data.revokeDevice + '"]')?.remove(); } finally { button.disabled = false; } }
 		if (data.resolve) return this.form('conflict', { library: data.library, conflict: data.resolve }, async fields => {
-			const result = await this.request('conflicts/' + data.resolve, 'POST', { base_revision: Number(fields.get('base_revision')), choice: fields.get('choice'), value: await this.snippetValue(fields) });
+			const result = await this.request('conflicts/' + data.resolve, 'POST', { base_library: data.library, base_revision: Number(fields.get('base_revision')), choice: fields.get('choice'), value: await this.snippetValue(fields) });
 			await this.apply(result);
 			document.querySelector('[data-conflict="' + data.resolve + '"]')?.remove();
 		});
@@ -775,7 +778,7 @@ class TypeRelay {
 		for (const library of result.libraries) {
 			if (library.state !== "active") { await this.apply({ library }); continue; }
 			const prior = this.libraries.get(library._id);
-			if (prior && (prior.revision > library.revision || (prior.revision === library.revision && prior.permissions?.edit === library.permissions?.edit && prior.permissions?.manage === library.permissions?.manage))) continue;
+			if (prior && (prior.revision > library.revision || (prior.revision === library.revision && this.samePermissions(prior, library)))) continue;
 			const detail = await this.request('library-view/' + library._id);
 			await this.apply(detail);
 		}
