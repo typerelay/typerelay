@@ -106,7 +106,7 @@ pub struct App {
     move_from: Screen,
     move_items: Vec<serde_json::Value>,
     pending_batch: Option<(String, Option<String>, Vec<serde_json::Value>)>,
-	pending_merge:Option<(String,String,usize)>,
+	pending_merge:Option<(String,String,usize,String,String)>,
     bulk_buttons: Vec<Rect>,
     pending_trash: Option<(String, Vec<serde_json::Value>)>,
     recovery_text: TextArea<'static>,
@@ -393,14 +393,15 @@ impl App {
         self.screen = Screen::Move;
         Ok(())
     }
-	fn request_merge(&mut self)->Result<()>{anyhow::ensure!(self.screen==Screen::Files,"Open the library picker first");anyhow::ensure!(!self.global_active(),"Clear search before merging a library");let index=self.file_state.selected().unwrap_or(0);anyhow::ensure!(index>0,"Choose a library to merge");let name=&self.files.get(index-1).context("Choose a source library")?.name;let db=typerelay_client::database::Database::open(&self.store.directory)?;let source=db.editor(name)?;let mut choices=db.merge_destinations(&source.id)?;for library in &mut choices{let id=library["_id"].as_str().context("Missing destination ID")?.to_owned();library["merge_sync"]=serde_json::json!(if db.synced(&id)?{"Synced"}else{"Local only"});library["merge_count"]=serde_json::json!(db.records(&id)?.iter().filter(|record|record["state"]=="active").count());}anyhow::ensure!(!choices.is_empty(),"No eligible destination. Upload a local destination before merging a synced library into it.");self.move_choices=choices;self.move_items=vec![serde_json::json!({"source":source.id,"name":source.name,"count":source.entries.len()})];self.move_state.select(Some(0));self.move_from=Screen::Files;self.screen=Screen::Move;Ok(())}
+	fn request_merge(&mut self)->Result<()>{anyhow::ensure!(self.screen==Screen::Files,"Open the library picker first");anyhow::ensure!(!self.global_active(),"Clear search before merging a library");let index=self.file_state.selected().unwrap_or(0);anyhow::ensure!(index>0,"Choose a library to merge");let name=&self.files.get(index-1).context("Choose a source library")?.name;let db=typerelay_client::database::Database::open(&self.store.directory)?;let transaction=db.connection.unchecked_transaction()?;let source=db.editor(name)?;let source_version=db.merge_version(&source.id)?;let mut choices=db.merge_destinations(&source.id)?;for library in &mut choices{let id=library["_id"].as_str().context("Missing destination ID")?.to_owned();library["merge_version"]=serde_json::json!(db.merge_version(&id)?);library["merge_sync"]=serde_json::json!(if db.synced(&id)?{"Synced"}else{"Local only"});library["merge_count"]=serde_json::json!(db.records(&id)?.iter().filter(|record|record["state"]=="active").count());}transaction.commit()?;anyhow::ensure!(!choices.is_empty(),"No eligible destination. Upload a local destination before merging a synced library into it.");self.move_choices=choices;self.move_items=vec![serde_json::json!({"source":source.id,"version":source_version,"name":source.name,"count":source.entries.len()})];self.move_state.select(Some(0));self.move_from=Screen::Files;self.screen=Screen::Move;Ok(())}
     fn choose_move(&mut self) -> Result<()> {
-        let destination = self.move_choices.get(self.move_state.selected().unwrap_or(0)).context("Choose a destination")?["_id"].as_str().context("Missing destination")?.to_owned();
+        let choice = self.move_choices.get(self.move_state.selected().unwrap_or(0)).context("Choose a destination")?;
+        let destination = choice["_id"].as_str().context("Missing destination")?.to_owned();
 		let source=if self.move_from==Screen::Files{self.move_items.first().and_then(|item|item["source"].as_str()).context("Missing merge source")?.to_owned()}else{self.file.as_ref().context("Choose a source")?.id.clone()};
         if self.move_from == Screen::Edit {
             self.move_destination = if destination == source { None } else { Some(destination) };
             self.screen = Screen::Edit;
-		}else if self.move_from==Screen::Files{let count=self.move_items.first().and_then(|item|item["count"].as_u64()).unwrap_or(0)as usize;self.pending_merge=Some((source,destination,count));self.confirm_from=Screen::Move;self.screen=Screen::Confirm;
+		}else if self.move_from==Screen::Files{let count=self.move_items.first().and_then(|item|item["count"].as_u64()).unwrap_or(0)as usize;self.pending_merge=Some((source,destination,count,self.move_items[0]["version"].as_str().context("Missing source version")?.to_owned(),choice["merge_version"].as_str().context("Missing destination version")?.to_owned()));self.confirm_from=Screen::Move;self.screen=Screen::Confirm;
 		}else {
             self.pending_batch = Some((source, Some(destination), self.move_items.clone()));
             self.confirm_from = Screen::Move;
@@ -423,7 +424,7 @@ impl App {
         Ok(())
     }
     fn confirm(&mut self, choice: usize) -> Result<()> {
-		if let Some((source,destination,_))=self.pending_merge.clone(){if choice==0{let queued=typerelay_client::database::Database::open(&self.store.directory)?.merge(&source,&destination)?;if queued{let _=typerelay_client::sync::Sync::trigger(self.settings.config_dir());}self.reload_files(false)?;self.file_state.select(Some(0));self.screen=Screen::Files;self.message(if queued{"Merge queued"}else{"Libraries merged"},false);}else{self.screen=Screen::Files;}self.pending_merge=None;return Ok(());}
+		if let Some((source,destination,_,source_version,destination_version))=self.pending_merge.clone(){if choice==0{let queued=typerelay_client::database::Database::open(&self.store.directory)?.merge_reviewed(&source,&destination,&source_version,&destination_version)?;if queued{let _=typerelay_client::sync::Sync::trigger(self.settings.config_dir());}self.reload_files(false)?;self.file_state.select(Some(0));self.screen=Screen::Files;self.message(if queued{"Merge queued"}else{"Libraries merged"},false);}else{self.screen=Screen::Files;}self.pending_merge=None;return Ok(());}
         if let Some((source, destination, items)) = self.pending_batch.clone() {
             if choice == 0 {
                 typerelay_client::database::Database::open(&self.store.directory)?.batch(&source, destination.as_deref(), &items)?;
@@ -1013,7 +1014,7 @@ impl App {
         if self.screen == Screen::Confirm {
             let dialog = Rect::new(area.x + (area.width - 56) / 2, area.y + (area.height - 7) / 2, 56, 7);
             frame.render_widget(Clear, dialog);
-			let prompt=if let Some((source,destination,count))=&self.pending_merge{let db=typerelay_client::database::Database::open(&self.store.directory);let source_name=db.as_ref().ok().and_then(|db|db.library(source).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"source".into());let destination_name=db.as_ref().ok().and_then(|db|db.library(destination).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"destination".into());format!("Merge {count} snippets from {source_name} into {destination_name}?\nDestination sharing applies. Source moves to Trash.")}else if let Some((_, destination, items)) = &self.pending_batch {
+			let prompt=if let Some((source,destination,count,..))=&self.pending_merge{let db=typerelay_client::database::Database::open(&self.store.directory);let source_name=db.as_ref().ok().and_then(|db|db.library(source).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"source".into());let destination_name=db.as_ref().ok().and_then(|db|db.library(destination).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"destination".into());format!("Merge {count} snippets from {source_name} into {destination_name}?\nDestination sharing applies. Source moves to Trash.")}else if let Some((_, destination, items)) = &self.pending_batch {
                 if let Some(id) = destination {
                     let name = self.move_choices.iter().find(|library|library["_id"] == *id).and_then(|library|library["name"].as_str()).unwrap_or("destination");
                     format!("Move {} snippets to {name}?\nDestination sharing permissions apply.", items.len())
@@ -1819,7 +1820,23 @@ mod tests {
         assert_eq!(db.snapshot().unwrap().len(), 3);
     }
 	#[test]
-	fn library_picker_merges_selected_source_and_supports_confirmation_cancel() {
+    fn library_picker_refuses_to_merge_after_destination_changes() {
+        let temp=tempfile::tempdir().unwrap();let mut app=Fixture::app(temp.path());let db=typerelay_client::database::Database::open(&app.store.directory).unwrap();
+        let destination=db.import("Destination","matches: [{trigger: first, replace: First}]").unwrap();
+        let source=db.import("Source","matches: [{trigger: second, replace: Second}]").unwrap();
+        app.refresh();
+        let index=app.files.iter().position(|file|file.name=="Source").unwrap()+1;
+        app.file_state.select(Some(index));
+        Fixture::key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);
+        Fixture::key(&mut app,KeyCode::Enter,KeyModifiers::NONE);
+        assert_eq!(app.screen,Screen::Confirm);
+        db.edit(&destination,Some(0),None).unwrap();
+        assert!(app.confirm(0).unwrap_err().to_string().contains("Library changed"));
+        assert_eq!(db.library(&source.id).unwrap()["state"],"active");
+        assert!(db.editor("Destination").unwrap().entries.is_empty());
+    }
+    #[test]
+    fn library_picker_merges_selected_source_and_supports_confirmation_cancel() {
 		let temp=tempfile::tempdir().unwrap();let mut app=Fixture::app(temp.path());let db=typerelay_client::database::Database::open(&app.store.directory).unwrap();db.import("Destination","matches: [{trigger: first, replace: First}]").unwrap();let source=db.import("Recovered","matches: [{trigger: second, replace: Second}]").unwrap();app.refresh();let index=app.files.iter().position(|file|file.name=="Recovered").unwrap()+1;app.file_state.select(Some(index));Fixture::key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Move);Fixture::key(&mut app,KeyCode::Enter,KeyModifiers::NONE);assert_eq!(app.screen,Screen::Confirm);Fixture::key(&mut app,KeyCode::Esc,KeyModifiers::NONE);assert_eq!(app.screen,Screen::Files);app.file_state.select(Some(index));let mut terminal=ratatui::Terminal::new(ratatui::backend::TestBackend::new(100,30)).unwrap();terminal.draw(|frame|app.draw(frame)).unwrap();app.handle(Event::Mouse(ratatui::crossterm::event::MouseEvent{kind:MouseEventKind::Down(MouseButton::Left),column:app.merge_button.x+1,row:app.merge_button.y+1,modifiers:KeyModifiers::NONE}));assert_eq!(app.screen,Screen::Move);Fixture::key(&mut app,KeyCode::Enter,KeyModifiers::NONE);Fixture::key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Files);assert_eq!(app.status,"Libraries merged");assert_eq!(db.library(&source.id).unwrap()["state"],"trashed");assert_eq!(db.editor("Destination").unwrap().entries.len(),2);
 	}
     #[test]

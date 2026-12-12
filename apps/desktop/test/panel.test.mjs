@@ -369,16 +369,38 @@ test('Sync settings retain synced libraries and reconcile only changed rows afte
  }finally{f.dom.window.close();}
 });
 
+test('rejected merge refreshes the source version for another review',async()=>{
+ const f=await Fixture.create();try{
+  const rows=[{id:'source',version:'4:0',name:'Recovered',synced:false,snippets:5,can_merge:true}];
+  const original=f.panel.invoke;
+  f.panel.invoke=async(name,args)=>{
+   if(name==='libraries')return structuredClone(rows);
+   if(name==='merge_destinations')return [{id:'target',version:'3:0',name:'Notes',snippets:2}];
+   if(name==='merge_library'){rows[0].version='5:0';rows[0].snippets++;throw Error('Library changed');}
+   return original(name,args);
+  };
+  f.dom.window.Swal.fire=async()=>({isConfirmed:true});
+  await f.panel.refreshLibraries();
+  const node=f.dom.window.document.querySelector('#local-libraries [data-id="source"]');
+  const button=node.querySelector('.library-merge-submit');
+  await f.panel.openMerge(node);
+  await assert.rejects(f.panel.mergeLibrary(node,button),/Library changed/);
+  assert.equal(node._library.version,'5:0');
+  assert.equal(button.disabled,false);
+  assert.match(node.querySelector('.library-name').textContent,/6/);
+ }finally{f.dom.window.close();}
+});
+
 for(const os of ['macos','windows','linux'])test(`${os} library merge uses a Pug selector and updates only affected rows`,async()=>{
  const f=await Fixture.create();try{
-	 f.dom.window.document.body.dataset.os=os;let rows=[{id:'source',name:'Recovered',synced:false,snippets:5,can_merge:true,merge_pending:false},{id:'destination',name:'My snippets',synced:true,snippets:77,can_merge:true,merge_pending:false}];const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='libraries')return structuredClone(rows);if(name==='merge_destinations')return[{id:'destination',name:'My snippets',synced:true,snippets:77}];if(name==='merge_library'){f.calls.push({name,args});rows=[{...rows[1],snippets:82}];return{queued:true};}return original(name,args);};let confirmation;f.dom.window.Swal.fire=async options=>{confirmation=options;return{isConfirmed:true};};
+	 f.dom.window.document.body.dataset.os=os;let rows=[{id:'source',version:'4:0',name:'Recovered',synced:false,snippets:5,can_merge:true,merge_pending:false},{id:'destination',version:'9:1',name:'My snippets',synced:true,snippets:77,can_merge:true,merge_pending:false}];const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='libraries')return structuredClone(rows);if(name==='merge_destinations')return[{id:'destination',version:'9:1',name:'My snippets',synced:true,snippets:77}];if(name==='merge_library'){f.calls.push({name,args});rows=[{...rows[1],snippets:82}];return{queued:true};}return original(name,args);};let confirmation;f.dom.window.Swal.fire=async options=>{confirmation=options;rows[0].version='5:0';await f.panel.refreshLibraries();return{isConfirmed:true};};
 	 await f.panel.refreshLibraries();const container=f.dom.window.document.querySelector('#local-libraries');const source=container.querySelector('[data-id="source"]');const destination=container.querySelector('[data-id="destination"]');source.querySelector('.library-merge').click();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(source.querySelector('.library-merge-form').hidden,false);assert.match(source.querySelector('option').textContent,/My snippets · 77 snippets · Synced/);const selector=source.querySelector('.library-merge-destination');assert.equal(selector.closest('form'),null);selector.dispatchEvent(new f.dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true}));assert.ok(!f.calls.some(call=>call.name==='enroll'));
-	 await f.panel.mergeLibrary(source,source.querySelector('.library-merge-submit'));const call=f.calls.findLast(call=>call.name==='merge_library');assert.deepEqual(JSON.parse(JSON.stringify(call.args)),{source:'source',destination:'destination'});assert.match(confirmation.text,/Destination sharing applies/);assert.equal(container.querySelector('[data-id="source"]'),null);assert.equal(container.querySelector('[data-id="destination"]'),destination);assert.match(destination.querySelector('.library-name').textContent,/82/);assert.ok(!f.calls.some(call=>call.name==='dismiss'));
+	 await f.panel.mergeLibrary(source,source.querySelector('.library-merge-submit'));const call=f.calls.findLast(call=>call.name==='merge_library');assert.deepEqual(JSON.parse(JSON.stringify(call.args)),{source:'source',destination:'destination',sourceVersion:'4:0',destinationVersion:'9:1'});assert.match(confirmation.text,/Destination sharing applies/);assert.equal(container.querySelector('[data-id="source"]'),null);assert.equal(container.querySelector('[data-id="destination"]'),destination);assert.match(destination.querySelector('.library-name').textContent,/82/);assert.ok(!f.calls.some(call=>call.name==='dismiss'));
  }finally{f.dom.window.close();}
 });
 
 test('merge pending disables source mutation and remains visible',async()=>{
- const f=await Fixture.create();try{const original=f.panel.invoke;f.panel.invoke=async(name,args)=>name==='libraries'?[{id:'source',name:'Recovered',synced:false,snippets:5,can_merge:false,merge_pending:true}]:original(name,args);await f.panel.refreshLibraries();const row=f.dom.window.document.querySelector('[data-id="source"]');assert.equal(row.querySelector('.library-sync-state').textContent,'Merge pending');assert.equal(row.querySelector('input').disabled,true);assert.equal(row.querySelector('.library-merge').hidden,true);}finally{f.dom.window.close();}
+ const f=await Fixture.create();try{const original=f.panel.invoke;f.panel.invoke=async(name,args)=>name==='libraries'?[{id:'source',version:'4:0',name:'Recovered',synced:false,snippets:5,can_merge:false,merge_pending:true}]:original(name,args);await f.panel.refreshLibraries();const row=f.dom.window.document.querySelector('[data-id="source"]');assert.equal(row.querySelector('.library-sync-state').textContent,'Merge pending');assert.equal(row.querySelector('input').disabled,true);assert.equal(row.querySelector('.library-merge').hidden,true);}finally{f.dom.window.close();}
 });
 
 for(const os of ['macos','windows','linux'])test(`${os} search gear opens native settings focus mode`,async()=>{
@@ -510,6 +532,11 @@ test('desktop recovery list copies content and dismisses one item without reload
   const one=section.querySelector('[data-id="one"]');const two=section.querySelector('[data-id="two"]');assert.equal(one.querySelector('.recovery-title').textContent,'My snippets · Hello');assert.match(one.querySelector('.recovery-reason').textContent,/403/);assert.equal(one.querySelector('.recovery-content').textContent,'Hello there');
   await f.panel.refreshRecovery();assert.equal(section.querySelector('[data-id="one"]'),one);
   one.querySelector('.recovery-copy').click();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(copied,'Hello there');
+  rows[0].data={record:rows[0].data.value,item:{value:{title:'Moved',content:{markdown:'Edited text'}}}};
+  await f.panel.refreshRecovery();
+  assert.equal(one.querySelector('.recovery-title').textContent,'My snippets · Moved');
+  assert.equal(one.querySelector('.recovery-content').textContent,'Edited text');
+  one.querySelector('.recovery-copy').click();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(copied,'Edited text');
   one.querySelector('.recovery-dismiss').click();await new Promise(resolve=>setTimeout(resolve,0));
   assert.equal(f.calls.findLast(call=>call.name==='dismiss_recovery').args.id,'one');assert.equal(section.querySelector('[data-id="one"]'),null);assert.equal(section.querySelector('[data-id="two"]'),two);assert.match(document.querySelector('#recovery-count').textContent,/^1 rejected edit /);
  }finally{f.dom.window.close();}

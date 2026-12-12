@@ -122,7 +122,7 @@ impl App {
     }
     pub(super) fn recovered_entry(row: &Value) -> Result<Match> {
         let data=&row["data"];
-        let value=[&data["value"],&data["record"],&data["item"]["value"],data].into_iter().find(|value|value["content"].is_object()).context("This recovery contains an operation; export it before dismissal")?;
+        let value=[&data["value"],&data["item"]["value"],&data["record"],data].into_iter().find(|value|value["content"].is_object()).context("This recovery contains an operation; export it before dismissal")?;
         Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?.into_iter().next().context("No recoverable snippet")
     }
     pub(super) fn current_library(&self) -> Result<(String,String)> { if self.screen==Screen::Files {self.file_state.selected().and_then(|i|i.checked_sub(1)).and_then(|i|self.files.get(i)).map(|file|(file.id.clone(),file.name.clone()))}else{self.file.as_ref().map(|file|(file.id.clone(),file.name.clone()))}.context("Select a library first") }
@@ -353,6 +353,16 @@ mod tests {
     fn key(app:&mut App,code:KeyCode,modifiers:KeyModifiers){app.handle(Event::Key(KeyEvent::new(code,modifiers)));}
     fn new_draft(app:&mut App,text:&str){app.file=Some(app.store.create("Local").unwrap());app.screen=Screen::Browse;app.edit(true).unwrap();app.editor_focus=1;app.handle(Event::Paste(text.into()));}
     #[test]
+    fn rejected_move_recovers_edited_content_and_images_before_original() {
+        let entry = Match { kind:"rich_text".into(), replace:format!(r#"<img src="typerelay-asset:{}" alt="Edited">"#,"a".repeat(64)), ..Default::default() };
+        let mut row = json!({"data":{"item":{"value":entry.value()},"record":{"content":{"version":1,"type":"plain_text","text":"Original"}}}});
+        assert_eq!(App::recovered_entry(&row).unwrap().replace,entry.replace);
+        assert!(App::recovery_has_assets(&row));
+        row["data"]["item"]["value"] = Value::Null;
+        assert_eq!(App::recovered_entry(&row).unwrap().replace,"Original");
+        assert!(!App::recovery_has_assets(&row));
+    }
+    #[test]
     fn restart_gates_navigation_and_quit_preserves_until_save() {
         let root=tempfile::tempdir().unwrap();let mut first=app(root.path());new_draft(&mut first,"Restart draft");let db=Database::open(&first.store.directory).unwrap();assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace,"Restart draft");
         let second=app(root.path());assert!(!second.draft_gate,"Active terminal draft must not be hijacked");drop(first);let mut recovered=app(root.path());assert!(recovered.draft_gate);key(&mut recovered,KeyCode::F(1),KeyModifiers::NONE);assert!(recovered.workflow.is_some());key(&mut recovered,KeyCode::Esc,KeyModifiers::NONE);assert!(recovered.workflow.is_some());key(&mut recovered,KeyCode::Char('q'),KeyModifiers::NONE);assert!(recovered.quit);assert_eq!(db.drafts(&Value::Null).unwrap().len(),1);drop(recovered);
@@ -451,7 +461,7 @@ mod tests {
         use base64::Engine as _;use sha2::Digest as _;
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let png=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();let id=format!("{:x}",sha2::Sha256::digest(&png));
         db.put_asset(&json!({"id":id.clone(),"mime_type":"image/png","size":png.len(),"width":1,"height":1,"animated":false,"source_urls":[]}),&png,false).unwrap();
-        db.recover("library",Some("snippet"),&json!({"value":{"trigger":"img","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{id})"),"assets":[id.clone()]}}}),"Access revoked").unwrap();
+        db.recover("library",Some("snippet"),&json!({"record":{"content":{"version":1,"type":"plain_text","text":"Original"}},"item":{"value":{"trigger":"img","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{id})"),"assets":[id.clone()]}}}}),"Access revoked").unwrap();
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('c'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert!(app.error);assert_eq!(db.recovery().unwrap().len(),1);key(&mut app,KeyCode::Esc,KeyModifiers::NONE);
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('e'),KeyModifiers::NONE);let json_path=root.path().join("recovery.json");app.handle(Event::Paste(json_path.to_string_lossy().into()));key(&mut app,KeyCode::Enter,KeyModifiers::NONE);assert!(app.error);assert!(!json_path.exists());key(&mut app,KeyCode::Esc,KeyModifiers::NONE);
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert_eq!(db.recovery().unwrap().len(),1);key(&mut app,KeyCode::Esc,KeyModifiers::NONE);

@@ -167,6 +167,20 @@ mod tests {
         db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.edit',json('false'))",[]).unwrap();assert!(db.save_draft(&Value::Null,&changed,false).is_err());assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace,"Changed");
     }
     #[test]
+    fn cleanup_preserves_images_until_mobile_draft_is_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path()).unwrap();
+        let id = "a".repeat(64);
+        db.put_asset(&json!({"id":id,"mime_type":"image/png","width":1,"height":1,"source_urls":[]}),b"image",false).unwrap();
+        db.connection.execute("UPDATE assets SET created_at=0",[]).unwrap();
+        db.set_meta("mobile_draft",&json!({"entry":{"replace":format!("![Draft](typerelay-asset:{id})")}})).unwrap();
+        db.cleanup().unwrap();
+        assert!(db.asset(&id).unwrap().is_some());
+        db.set_meta("mobile_draft",&Value::Null).unwrap();
+        db.cleanup().unwrap();
+        assert!(db.asset(&id).unwrap().is_none());
+    }
+    #[test]
     fn draft_images_survive_cleanup_and_export_but_purge_scrubs_draft() {
         let root=tempfile::tempdir().unwrap();let db=Database::open(root.path()).unwrap();let file=db.import("Local","matches: [{replace: Original}]").unwrap();let id="a".repeat(64);db.put_asset(&json!({"id":id,"mime_type":"image/png","width":1,"height":1,"source_urls":[]}),b"image",false).unwrap();db.connection.execute("UPDATE assets SET created_at=0",[]).unwrap();
         let draft=Draft::new(&file,Some(0),Match{kind:"rich_text".into(),replace:format!("<img src=\"typerelay-asset:{id}\" alt=\"Kept\">"),..Default::default()},None);db.put_draft(&Value::Null,&draft,None).unwrap();db.cleanup().unwrap();assert!(db.asset(&id).unwrap().is_some());let output=root.path().join("draft.typerelay.zip");db.export_entries("Draft",std::slice::from_ref(&draft.entry),&output).unwrap();assert!(output.exists());
