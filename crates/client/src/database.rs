@@ -1294,15 +1294,15 @@ impl Database {
                     let departed: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM departures WHERE library=?1 AND id=?2)", params![id,change["id"].as_str()], |row|row.get(0))?;
                     if departed { continue; }
                     let records = self.records(id)?;
-                    // A newer server row can claim the offline trigger before upload. Keep the
-                    // edit queued for conflict handling without making the projection invalid.
-                    if let Some(trigger) = change["value"]["trigger"].as_str().filter(|trigger| !trigger.is_empty())
-                        && records.iter().any(|row| row["state"] == "active" && row["id"] != change["id"] && row["trigger"] == trigger) { continue; }
-                    let old = records.into_iter().find(|record| record["id"] == change["id"]);
+                    let old = records.iter().find(|record| record["id"] == change["id"]).cloned();
                     if old.as_ref().is_some_and(|record| record["state"] == "purged") { continue; }
                     if library["state"] != "active" || (old.as_ref().is_some_and(|record| record["state"] == "trashed") && !change["value"].is_null()) {
                         self.recover(id, change["id"].as_str(), &change["value"], "The library or snippet is no longer active")?; continue;
                     }
+                    // A newer server row can claim the offline trigger before upload. Keep the
+                    // edit queued for conflict handling without making the projection invalid.
+                    if let Some(trigger) = change["value"]["trigger"].as_str().filter(|trigger| !trigger.is_empty())
+                        && records.iter().any(|row| row["state"] == "active" && row["id"] != change["id"] && row["trigger"] == trigger) { continue; }
                     let mut record = old.unwrap_or(json!({"id":change["id"],"position":self.records(id)?.iter().filter_map(|entry|entry["position"].as_i64()).max().unwrap_or(-1)+1}));
                     record["revision"] = json!(change["base_revision"].as_i64().unwrap_or(0)+1);
                     if change["value"].is_null() { Self::mark_trash(&mut record, false); }
@@ -1938,6 +1938,11 @@ mod tests {
         assert_eq!(db.pending().unwrap(), pending);
         assert_eq!(pending[0].1["body"]["changes"][0]["value"]["content"]["text"], "Offline");
         assert_eq!(db.record("shared", "first").unwrap().unwrap()["trigger"], "old");
+
+        response["libraries"][0]["revision"] = json!(3);
+        response["libraries"][0]["records"][0]["state"] = json!("trashed");
+        db.apply(&response, None).unwrap();
+        assert_eq!(db.recovery().unwrap()[0]["data"]["content"]["text"], "Offline");
     }
     #[test]
     fn shared_download_collisions_do_not_block_sync_and_an_override_can_disambiguate() {
