@@ -21,6 +21,7 @@ import row from '../views/ajax/row.pug';
 import edit from '../views/ajax/edit.pug';
 import fill from '../views/ajax/fill.pug';
 import review from '../views/ajax/review.pug';
+import reviewDestination from '../views/ajax/review-destination.pug';
 import libraryFilter from '../views/ajax/library-filter.pug';
 import trash from '../views/ajax/trash.pug';
 import mobileSelect from '../views/ajax/mobile-select.pug';
@@ -31,11 +32,14 @@ export class MobileApp {
  static state: State = { generation: '', libraries: [], pending: 0, conflicts: [] };
  static listeners = new Set<() => void>();
  static syncJob: Promise<void> | null = null;
+ static syncVersion: number;
+ static stateRequest = 0;
+ static appliedStateRequest = 0;
  static editorSaving = false;
  static active = true;
  static draftTimer: ReturnType<typeof setTimeout>;
  static draftJob: Promise<unknown> = Promise.resolve();
- static editing: { library: string; id?: string; revision: number; record_revision?: number; operation_id: string } | null = null;
+ static editing: { library: string; id?: string; revision: number; record_revision?: number; operation_id: string; source_library?: string } | null = null;
  static richView: any;
  static template: any;
  static codeReadonly = false;
@@ -83,18 +87,42 @@ export class MobileApp {
  static async refreshEmailConfirmation() { MobileApp.$('email-confirmation').hidden = !Auth.tokens || (await Auth.request('email-confirmation', 'GET')).confirmed; }
  static subscribe = (listener: () => void) => { MobileApp.listeners.add(listener); return () => MobileApp.listeners.delete(listener); };
  static snapshot = () => MobileApp.state;
- static async load() { const state = Auth.tokens ? await Native.call('state') : { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] }; if (Auth.tokens && state.mobile_bridge_version !== 2) throw new Error('The mobile native bridge is out of date. Rebuild or update the mobile app.'); MobileApp.state = state; for (const listener of MobileApp.listeners) listener(); }
+ static applyState(state: State, version: number, request: number) {
+  if (Auth.version !== version || request <= MobileApp.appliedStateRequest) return false;
+  if (Auth.tokens && state.mobile_bridge_version !== 2) throw new Error('The mobile native bridge is out of date. Rebuild or update the mobile app.');
+  MobileApp.appliedStateRequest = request; MobileApp.state = state; for (const listener of MobileApp.listeners) listener();
+  return true;
+ }
+ static async load() {
+  const version = Auth.version; const request = ++MobileApp.stateRequest;
+  const state = Auth.tokens ? await Native.call('state') : { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] };
+  return MobileApp.applyState(state, version, request);
+ }
  static async sync() {
   if (!Auth.tokens || !MobileApp.active) return;
-  if (!MobileApp.syncJob) MobileApp.syncJob = (async () => {
+  const version = Auth.version; const server = Auth.server;
+  if (MobileApp.syncJob && MobileApp.syncVersion === version) return MobileApp.syncJob;
+  MobileApp.syncVersion = version;
+  const synchronize = async (force: boolean) => {
+   const access_token = await Auth.access(force); Auth.assert(version);
+   const request = ++MobileApp.stateRequest;
+   const state = await Native.call('sync', { server, access_token });
+   MobileApp.applyState(state, version, request);
+  };
+  const job = (async () => {
    MobileApp.$('sync-status').textContent = 'Syncing…';
    try {
-    try { await Native.call('sync', { server: Auth.server, access_token: await Auth.access() }); }
-    catch (error: any) { if (String(error.code) !== '401') throw error; await Native.call('sync', { server: Auth.server, access_token: await Auth.access(true) }); }
-    await MobileApp.load();
-   } catch (error) { await MobileApp.load(); MobileApp.$('sync-status').textContent = `${MobileApp.state.pending} pending · Sync unavailable`; throw error; }
-  })().finally(() => { MobileApp.syncJob = null; });
-  return MobileApp.syncJob;
+    try { await synchronize(false); }
+    catch (error: any) { if (Auth.version !== version || String(error.code) !== '401') throw error; await synchronize(true); }
+   } catch (error) {
+    if (Auth.version !== version) return;
+    const applied = await MobileApp.load();
+    if (applied) MobileApp.$('sync-status').textContent = `${MobileApp.state.pending} pending · Sync unavailable`;
+    if (Auth.version === version) throw error;
+   }
+  })().finally(() => { if (MobileApp.syncJob === job) MobileApp.syncJob = null; });
+  MobileApp.syncJob = job;
+  return job;
  }
  static reconcile(state: State) {
   if (!Auth.tokens && MobileApp.$('login').hidden) MobileApp.restoreLoginServer();
@@ -113,6 +141,8 @@ export class MobileApp {
    for (const status of card.querySelectorAll<HTMLElement>('[data-pending-choice]')) status.hidden = status.dataset.pendingChoice !== conflict.pending_choice;
    for (const control of card.querySelectorAll<HTMLElement>('[data-resolve]')) control.hidden = stale || !!conflict.pending_choice;
   }
+  const draftPreview = document.querySelector<HTMLElement>('[data-draft-preview]');
+  if (draftPreview && [draftPreview.dataset.draftPreview, draftPreview.dataset.draftSource].some(id => !state.libraries.some(library => library._id === id && library.permissions.read))) draftPreview.remove();
   if (!Auth.tokens) MobileApp.$('email-confirmation').hidden = true;
   MobileApp.$('settings-pending').textContent = String(state.pending);
   MobileApp.$('settings-conflicts').textContent = String(state.conflicts.length);
@@ -147,10 +177,17 @@ export class MobileApp {
   document.documentElement.scrollTop = 0;
  }
  static library(id: string) { const library = MobileApp.state.libraries.find(library => library._id === id); if (!library) throw new Error('Library is no longer available'); return library; }
- static async openEditor(library: Library, snippet?: Snippet, draft?: any) {
-  await MobileApp.editorCloseJob;
-  if (!library.permissions.edit) throw new Error('Library is read-only');
-  if (MobileApp.state.draft && (!draft?.editing?.operation_id || draft.editing.operation_id !== MobileApp.state.draft.editing?.operation_id)) { const answer = await Swal.fire({ title: 'Replace the saved draft?', text: 'Resume the existing draft from the snippet list to keep editing it.', showCancelButton: true, confirmButtonText: 'Replace draft' }); if (!answer.isConfirmed) return; }
+ static async openEditor(library: Library, snippet?: Snippet, draft?: any, replacedOperation?: string) {
+  const version = Auth.version;
+  await MobileApp.editorCloseJob; Auth.assert(version);
+  if (!MobileApp.library(library._id).permissions.edit) throw new Error('Library is read-only');
+  if (replacedOperation) {
+   const original = MobileApp.state.draft?.editing;
+   if (original?.operation_id !== replacedOperation) throw new Error('The saved draft changed. Resume it again.');
+   if (!MobileApp.library(original.library).permissions.read) throw new Error('The draft library is no longer readable.');
+  }
+  if (!replacedOperation && MobileApp.state.draft && (!draft?.editing?.operation_id || draft.editing.operation_id !== MobileApp.state.draft.editing?.operation_id)) { const answer = await Swal.fire({ title: 'Replace the saved draft?', text: 'Resume the existing draft from the snippet list to keep editing it.', showCancelButton: true, confirmButtonText: 'Replace draft' }); if (!answer.isConfirmed) return; Auth.assert(version); if (!MobileApp.library(library._id).permissions.edit) throw new Error('Library is read-only'); }
+  if (draft?.editing?.source_library && !MobileApp.library(draft.editing.source_library).permissions.read) throw new Error('The draft library is no longer readable.');
   MobileApp.richView?.destroy(); MobileApp.richView = null;
   MobileApp.$('editor-content').replaceChildren(MobileApp.fragment(edit({ libraries: MobileApp.state.libraries, library, snippet, draft })));
   MobileApp.editing = draft?.editing || { library: library._id, id: snippet?.id, revision: library.editor_revision, record_revision: snippet?.revision, operation_id: crypto.randomUUID() };
@@ -167,7 +204,7 @@ export class MobileApp {
    typeMenu.hidden = true; typeButton.setAttribute('aria-expanded', 'false'); MobileApp.$('language-field').hidden = option.dataset.snippetType !== 'code';
    MobileApp.configureEditor(); MobileApp.scheduleDraft();
   };
-  MobileApp.input('edit-library').onchange = () => { const selected = MobileApp.library(MobileApp.input('edit-library').value); MobileApp.editing = { library: selected._id, revision: selected.editor_revision, operation_id: crypto.randomUUID() }; MobileApp.scheduleDraft(); };
+  MobileApp.input('edit-library').onchange = () => { const selected = MobileApp.library(MobileApp.input('edit-library').value); MobileApp.editing = { library: selected._id, revision: selected.editor_revision, operation_id: crypto.randomUUID(), source_library: MobileApp.editing?.source_library }; MobileApp.scheduleDraft(); };
   MobileApp.$('editor-form').addEventListener('input', MobileApp.scheduleDraft);
   MobileApp.$('editor-form').addEventListener('click', event => { const target = event.target as HTMLElement; if (!target.closest('#type-picker')) { typeMenu.hidden = true; typeButton.setAttribute('aria-expanded', 'false'); } if (!target.closest('.mobile-select')) for (const menu of MobileApp.$('editor-form').querySelectorAll<HTMLElement>('.mobile-select-menu')) menu.hidden = true; });
   MobileApp.$('cancel-edit').onclick = () => { Modal.getInstance(MobileApp.$('form-modal'))?.hide(); };
@@ -247,15 +284,72 @@ export class MobileApp {
   const edit = document.getElementById('edit-from-detail'); if (edit) edit.onclick = () => { const modal = MobileApp.$('detail-modal'); modal.addEventListener('hidden.bs.modal', () => { void MobileApp.openEditor(library, snippet).catch(MobileApp.error); }, { once: true }); Modal.getInstance(modal)?.hide(); };
   MobileApp.$('detail-modal').classList.add('is-drawer'); Modal.getOrCreateInstance(MobileApp.$('detail-modal')).show();
  }
+ static reviewDestination(button: HTMLButtonElement) {
+  const select = button.parentElement!.querySelector<HTMLSelectElement>('[data-review-destination]');
+  if (select) return select;
+  const libraries = MobileApp.state.libraries.filter(library => library.permissions.edit);
+  if (!libraries.length) return;
+  const field = MobileApp.fragment(reviewDestination({ libraries }));
+  button.before(field);
+  return field.querySelector<HTMLSelectElement>('[data-review-destination]')!;
+ }
+ static selectedReviewLibrary(button: HTMLButtonElement) {
+  const select = MobileApp.reviewDestination(button);
+  if (!select) throw new Error('No editable libraries are available.');
+  if (!select.value) { select.focus(); return; }
+  const library = MobileApp.state.libraries.find(library => library._id === select.value && library.permissions.edit);
+  if (!library) { select.parentElement?.remove(); MobileApp.reviewDestination(button)?.focus(); throw new Error('The selected library is no longer editable.'); }
+  return library;
+ }
+ static async resumeDraft() {
+  const draft = MobileApp.state.draft; if (!draft) return;
+  const session = Auth.version;
+  const library = MobileApp.library(draft.editing.library);
+  const source = MobileApp.library(draft.editing.source_library || library._id);
+  if (!source.permissions.read || !library.permissions.read) throw new Error('The draft library is no longer readable.');
+  if (library.permissions.edit) return MobileApp.openEditor(library, library.records.find(item => item.id === draft.editing.id), draft);
+  const detail = MobileApp.$('detail-modal'); detail.classList.remove('is-drawer');
+  const editable = MobileApp.state.libraries.some(library => library.permissions.edit);
+  const panel = MobileApp.fragment(review({ mode: 'draft', title: 'Saved draft', draft, library, editable })) as HTMLElement;
+  MobileApp.$('detail-content').replaceChildren(panel);
+  const save = panel.querySelector<HTMLButtonElement>('[data-copy-draft]');
+  if (save) {
+   MobileApp.reviewDestination(save);
+   save.onclick = () => { void MobileApp.busy(save, async () => {
+    const destination = MobileApp.selectedReviewLibrary(save);
+    if (!destination) return;
+    const editing = { library: destination._id, revision: destination.editor_revision, operation_id: crypto.randomUUID(), source_library: source._id };
+    await MobileApp.closeReview(detail); Auth.assert(session);
+    await MobileApp.openEditor(destination, undefined, { ...draft, editing, fields: { ...draft.fields, trigger: '', 'edit-library': destination._id } }, draft.editing.operation_id);
+   }); };
+  }
+  Modal.getOrCreateInstance(detail).show();
+ }
+ static async closeReview(detail: HTMLElement) {
+  const modal = Modal.getInstance(detail);
+  if (!modal || !detail.classList.contains('show')) return;
+  await new Promise<void>(resolve => { detail.addEventListener('hidden.bs.modal', () => resolve(), { once: true }); modal.hide(); });
+ }
  static async showReview(mode: string) {
+  const session = Auth.version;
   MobileApp.$('detail-modal').classList.remove('is-drawer');
   const items = mode === 'conflicts' ? MobileApp.state.conflicts : (await Native.call('recovery')).map(({ data, ...item }: any) => ({ ...item, version: data?.value || data?.item?.value || data?.record || data }));
+  Auth.assert(session);
   MobileApp.$('detail-content').replaceChildren(MobileApp.fragment(review({ mode, title: mode === 'conflicts' ? 'Conflicts' : 'Recovered edits', items })));
-  for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-restore]')) button.onclick = () => { void MobileApp.busy(button, async () => {
-   const version = items[Number(button.dataset.restore)].version; const library = MobileApp.state.libraries.find(library => library.permissions.edit); if (!library) throw new Error('Choose an editable library before restoring.');
-   const draft = { editing: { library: library._id, revision: library.editor_revision, operation_id: crypto.randomUUID() }, fields: { title: version.title || '', trigger: '', 'snippet-type': version.content.type, language: version.content.language || 'plain_text', replace: version.content.markdown || version.content.text, 'edit-library': library._id }, variables: version.content.variables || {} };
-   Modal.getInstance(MobileApp.$('detail-modal'))?.hide(); await MobileApp.openEditor(library, undefined, draft);
-  }); };
+  for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-restore]')) {
+   const item = items[Number(button.dataset.restore)]; const version = item.version;
+   const originalLibrary = () => MobileApp.state.libraries.find(library => library._id === item.library && library.permissions.edit);
+   if (!originalLibrary()) MobileApp.reviewDestination(button);
+   button.onclick = () => { void MobileApp.busy(button, async () => {
+    Auth.assert(session);
+    const chosen = button.parentElement!.querySelector('[data-review-destination]');
+    const library = (!chosen && originalLibrary()) || MobileApp.selectedReviewLibrary(button);
+    if (!library) return;
+    const draft = { editing: { library: library._id, revision: library.editor_revision, operation_id: crypto.randomUUID() }, fields: { title: version.title || '', trigger: '', 'snippet-type': version.content.type === 'template' ? 'plain_text' : version.content.type, language: version.content.language || 'plain_text', replace: version.content.markdown || version.content.text, 'edit-library': library._id }, variables: version.content.variables || {} };
+    await MobileApp.closeReview(MobileApp.$('detail-modal')); Auth.assert(session);
+    await MobileApp.openEditor(library, undefined, draft);
+   }); };
+  }
   for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-dismiss-recovery]')) button.onclick = () => { void MobileApp.busy(button, async () => {
    const result = await Swal.fire({ title: 'Dismiss recovered edit?', text: 'This permanently removes the recovered copy from this device.', icon: 'warning', showCancelButton: true, focusCancel: true, confirmButtonText: 'Dismiss' });
    if (!result.isConfirmed) return;
@@ -408,7 +502,7 @@ export class MobileApp {
   MobileApp.$('clear-search').onclick = () => { MobileApp.input('search').value = ''; clearTimeout(MobileApp.searchTimer); MobileApp.filter(); MobileApp.input('search').focus(); };
   MobileApp.$('library-filters').onclick = event => { const button = (event.target as HTMLElement).closest<HTMLElement>('[data-library-filter]'); if (!button) return; MobileApp.input('library').value = button.dataset.libraryFilter || ''; MobileApp.filter(); };
   MobileApp.$('add').onclick = () => { MobileApp.switchScreen('snippets'); const library = MobileApp.state.libraries.find(library => library.permissions.edit && (!MobileApp.input('library').value || library._id === MobileApp.input('library').value)); if (!library) return MobileApp.toast('Choose an editable library. Create libraries in the web app.', 'error'); void MobileApp.openEditor(library).catch(MobileApp.error); };
-  MobileApp.$('resume-draft').onclick = () => { const draft = MobileApp.state.draft; if (!draft) return; try { const library = MobileApp.library(draft.editing.library); void MobileApp.openEditor(library, library.records.find(item => item.id === draft.editing.id), draft).catch(MobileApp.error); } catch (error) { MobileApp.error(error); } };
+  MobileApp.$('resume-draft').onclick = () => { void MobileApp.resumeDraft().catch(MobileApp.error); };
   MobileApp.$('discard-draft').onclick = () => { void MobileApp.discardDraft().catch(MobileApp.error); };
   MobileApp.$('email-confirmation-resend').onclick = () => { const button = MobileApp.$('email-confirmation-resend') as HTMLButtonElement; void MobileApp.busy(button, async () => { MobileApp.toast((await Auth.request('email-confirmation', 'POST')).message); }); };
   MobileApp.$('conflicts').onclick = () => { void MobileApp.showReview('conflicts').catch(MobileApp.error); }; MobileApp.$('sync-failure').onclick = MobileApp.$('recovery').onclick = () => { void MobileApp.showReview('recovery').catch(MobileApp.error); };

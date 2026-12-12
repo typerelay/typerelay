@@ -6,8 +6,6 @@ let items = [];
 let prefix = ';';
 let ownedUntil = 0;
 const MAX_BEFORE = 128;
-let lastEditor;
-let lastSelection;
 let promptOpen = false;
 const confirmingKeys = new Set();
 const expansionEditors = new Map();
@@ -37,16 +35,16 @@ function moved(saved, current) {
 
 function beforeCaret(editor, saved = selectionFor(editor)) {
 	if (!saved) return null;
-	if ('start' in saved) return saved.start === saved.end ? editor.value.slice(0, saved.start) : null;
+	if ('start' in saved) return saved.start === saved.end ? editor.value.slice(Math.max(0, saved.start - MAX_BEFORE), saved.start) : null;
 	if (!saved.collapsed || !editor.contains(saved.startContainer)) return null;
 	// The matcher only reads the last 128 characters, so walk text nodes backwards from the caret instead of copying the whole field.
 	const container = saved.startContainer;
 	const walker = editor.ownerDocument.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
 	let text = '';
 	let node;
-	if (container.nodeType === Node.TEXT_NODE) { text = container.data.slice(0, saved.startOffset); walker.currentNode = container; node = walker.previousNode(); }
+	if (container.nodeType === Node.TEXT_NODE) { text = container.data.slice(Math.max(0, saved.startOffset - MAX_BEFORE), saved.startOffset); walker.currentNode = container; node = walker.previousNode(); }
 	else { const next = container.childNodes[saved.startOffset]; walker.currentNode = next || container; node = next ? walker.previousNode() : walker.lastChild() || walker.previousNode(); }
-	while (node && text.length < MAX_BEFORE) { text = node.data + text; node = walker.previousNode(); }
+	while (node && text.length < MAX_BEFORE) { text = node.data.slice(text.length - MAX_BEFORE) + text; node = walker.previousNode(); }
 	return text.slice(-MAX_BEFORE);
 }
 
@@ -149,22 +147,22 @@ function requireSupported(rendered) {
 	if (keys) throw new Error('Chrome cannot perform ' + keys + ' key actions. The field was left unchanged.');
 }
 
-async function expand(editor, saved, id, expected = '', erase = 0, match = null) {
+async function expand(editor, saved, match, expected, erase) {
 	const unchanged = item => item?.id === match.id && item.library_id === match.library_id && item.revision === match.revision && item.trigger === match.trigger && !item.abbreviation_collision;
 	const prepare = async (values, preview) => {
-		const result = await send({ type: 'prepare', id, values, preview });
-		if (match && (prefix !== expected[0] || !unchanged(result.item) || !unchanged(items.find(row => row.id === id)))) throw new Error('Abbreviation changed');
+		const result = await send({ type: 'prepare', id: match.id, values, preview });
+		if (prefix !== expected[0] || !unchanged(result.item) || !unchanged(items.find(row => row.id === match.id))) throw new Error('Abbreviation changed');
 		return result;
 	};
 	const preview = await prepare({}, true);
 	requireSupported(preview.rendered);
-	if (expected && (document.activeElement !== editor || !document.hasFocus())) throw new Error('The original field lost focus; abbreviation left unchanged');
+	if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 	const fields = preview.rendered.fields || [];
 	const values = fields.length ? await promptFields(fields, preview.rendered.variables, editor) : {};
 	if (values === null) { if (editor.isConnected && saved) restore(editor, selectionFor(editor) || saved); return; }
 	const result = await prepare(values, false);
 	requireSupported(result.rendered);
-	if (expected && !fields.length && (document.activeElement !== editor || !document.hasFocus())) throw new Error('The original field lost focus; abbreviation left unchanged');
+	if (!fields.length && (document.activeElement !== editor || !document.hasFocus())) throw new Error('The original field lost focus; abbreviation left unchanged');
 	insert(editor, saved, expected, erase, result.rendered, result.item.content.type === 'rich_text');
 	await send({ type: 'usage', event: { event_id: crypto.randomUUID(), identity: result.statisticsIdentity, library: result.item.library_id, snippet: result.item.id, shared: result.item.shared, action: 'insert', client: 'extension', occurred_at: new Date().toISOString(), characters: Math.max(0, (result.rendered.characters ?? [...result.rendered.text].length) - erase) } }).catch(() => undefined);
 }
@@ -185,9 +183,9 @@ void send({ type: 'snapshot' }).then(snapshot => { items = snapshot.items; prefi
 // Heartbeat must stay under the native 700 ms browser lease (crates/client/src/browser_lease.rs) or both sides expand.
 setInterval(() => { if (items.length) void claim(); }, 400);
 
-document.addEventListener('focusin', event => { const editor = editorFor(event.target); if (editor) { lastEditor = editor; lastSelection = selectionFor(editor); void send({ type: 'focus' }).catch(() => undefined); void claim(); } }, true);
-document.addEventListener('keyup', event => { if (event.isTrusted && confirmingKeys.has(event.code || event.key)) { confirmingKeys.delete(event.code || event.key); event.preventDefault(); event.stopImmediatePropagation(); return; } const editor = editorFor(event.target); if (editor) { lastEditor = editor; lastSelection = selectionFor(editor); } }, true);
-document.addEventListener('mouseup', event => { const editor = editorFor(event.target); if (editor) { lastEditor = editor; lastSelection = selectionFor(editor); } }, true);
+window.addEventListener('blur', () => confirmingKeys.clear());
+document.addEventListener('focusin', event => { if (editorFor(event.target)) void claim(); }, true);
+document.addEventListener('keyup', event => { if (event.isTrusted && confirmingKeys.delete(event.code || event.key)) { event.preventDefault(); event.stopImmediatePropagation(); } }, true);
 
 document.addEventListener('keydown', event => {
 	if (!event.isTrusted || ![' ', 'Enter'].includes(event.key)) return;
@@ -210,18 +208,8 @@ document.addEventListener('keydown', event => {
 	void send({ type: 'match', before, prefix, triggers: [...new Set(items.filter(row => !row.abbreviation_collision).map(row => row.trigger).filter(Boolean))] }).then(result => {
 		if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 		if (!result || result.trigger !== item.trigger || result.erase !== match[0].length) throw new Error('Abbreviation changed');
-		return expand(editor, saved, item.id, match[0], result.erase, item);
+		return expand(editor, saved, item, match[0], result.erase);
 	}).catch(error => { reinsertDelimiter(editor, saved, event.key, match[0]); notice(error.message); }).finally(() => { expansionEditors.delete(editor); });
 }, true);
-
-chrome.runtime.onMessage.addListener((message, _sender, reply) => {
-	if (message.type !== 'insert') return;
-	if (googleDocs) { reply({ ok: false, error: 'Google Docs insertion is not supported yet. Copy your snippet and paste it into the document.' }); return; }
-	const editor = editorFor(document.activeElement) || lastEditor;
-	const saved = editor ? selectionFor(editor) || lastSelection : null;
-	if (!editor || !saved) { reply({ ok: false, error: 'Focus an editable field first' }); return; }
-	void expand(editor, saved, message.id).then(() => reply({ ok: true }), error => reply({ ok: false, error: error.message }));
-	return true;
-});
 
 })();

@@ -163,14 +163,19 @@ impl Mobile {
                 transaction.commit()?;
                 json!({"completed":true,"items":db.trash()?})
             }
-            "suspend" => { db.set_meta("keyboard_blocked", &json!(true))?; Self::publish(&db, shared)?; json!({}) },
+            "suspend" => { db.set_meta("keyboard_blocked", &json!(true))?; Self::publish(&db, shared, &Self::state(&db)?)?; json!({}) },
             "save" => {
                 let operation = Self::text(request, "operation_id")?;
                 ensure!((16..=128).contains(&operation.len()) && operation.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'), "Invalid operation ID");
                 let key = format!("mobile-save-{operation}");
                 let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
-                if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This save already completed with different content. Reopen the snippet."); Self::publish(&db, shared)?; return Ok(receipt["result"].clone()); }
+                if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This save already completed with different content. Reopen the snippet."); Self::publish(&db, shared, &Self::state(&db)?)?; return Ok(receipt["result"].clone()); }
                 let transaction = db.connection.unchecked_transaction()?;
+                if let Some(source) = request["source_library"].as_str() {
+                    ensure!(request["id"].is_null(), "A draft copy must create a new snippet.");
+                    let source = db.library(source).context("The draft library is no longer readable.")?;
+                    ensure!(source["state"] == "active" && source["permissions"]["read"] == true, "The draft library is no longer readable.");
+                }
                 let file = db.editor_id(Self::text(request, "library")?)?;
                 let index = if let Some(id) = request["id"].as_str() { Some(file.ids.iter().position(|existing| existing == id).context("Snippet is no longer available")?) } else { None };
                 if let Some(index) = index { let record = db.records(&file.id)?.into_iter().find(|record| record["id"] == file.ids[index]).context("Snippet no longer exists")?; ensure!(record["revision"] == request["record_revision"], "This snippet changed. Your draft is kept; save as a new snippet to keep both versions."); }
@@ -186,7 +191,7 @@ impl Mobile {
                 ensure!((16..=128).contains(&operation.len()) && operation.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'), "Invalid operation ID");
                 let key = format!("mobile-delete-{operation}");
                 let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
-                if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This delete already completed for another snippet."); Self::publish(&db, shared)?; return Ok(receipt["result"].clone()); }
+                if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This delete already completed for another snippet."); Self::publish(&db, shared, &Self::state(&db)?)?; return Ok(receipt["result"].clone()); }
                 let transaction = db.connection.unchecked_transaction()?;
                 let file = db.editor_id(Self::text(request, "library")?)?;
                 let id = Self::text(request, "id")?;
@@ -209,9 +214,10 @@ impl Mobile {
                 let result = sync.cycle_authenticated(&mut credentials);
                 // A partially completed cycle may have removed access or applied acknowledged writes.
                 if result.is_ok() { db.set_meta("keyboard_blocked", &json!(false))?; }
-                Self::publish(&db, shared)?;
+                let state = Self::state(&db)?;
+                Self::publish(&db, shared, &state)?;
                 result?;
-                Self::state(&db)?
+                state
             }
             "asset_fetch" => {
                 let credentials = Credentials { server: Self::text(request,"server")?.into(), access_token: Self::text(request,"access_token")?.into(), refresh_token: String::new(), account:None, device:None, user:None };
@@ -239,7 +245,8 @@ impl Mobile {
             "draft" => { db.set_meta("mobile_draft", request.get("draft").unwrap_or(&Value::Null))?; json!({}) }
             _ => anyhow::bail!("Unknown mobile action"),
         };
-        if matches!(action, "state" | "save" | "delete" | "trash_action") { Self::publish(&db, shared)?; }
+        if action == "state" { Self::publish(&db, shared, &result)?; }
+        if matches!(action, "save" | "delete" | "trash_action") { Self::publish(&db, shared, &Self::state(&db)?)?; }
         Ok(result)
     }
     fn keyboard_matches(snapshot: &Value, request: &Value) -> Result<Value> {
@@ -321,12 +328,14 @@ impl Mobile {
         transaction.commit()?;
         Ok(result)
     }
-    fn publish(db: &Database, shared: &Path) -> Result<()> {
-        let mut state = Self::state(db)?;
-        if db.meta("keyboard_blocked")? == Some(json!(true)) { state["libraries"] = json!([]); state["generation"] = json!("suspended"); }
+    fn publish(db: &Database, shared: &Path, state: &Value) -> Result<()> {
+        let blocked = db.meta("keyboard_blocked")? == Some(json!(true));
+        let empty = json!([]);
+        let suspended = json!("suspended");
+        let (libraries, generation) = if blocked { (&empty, &suspended) } else { (&state["libraries"], &state["generation"]) };
         let mut referenced = BTreeSet::new();
         fs::create_dir_all(shared.join("assets"))?;
-        for library in state["libraries"].as_array().unwrap() {
+        for library in libraries.as_array().unwrap() {
             for record in library["records"].as_array().unwrap() {
                 for id in record["content"]["assets"].as_array().into_iter().flatten() {
                     let id = id.as_str().context("Invalid asset ID")?;
@@ -335,7 +344,7 @@ impl Mobile {
                 }
             }
         }
-        Paths::atomic_write(&shared.join("keyboard.json"), &serde_json::to_vec(&json!({"generation":state["generation"],"libraries":state["libraries"],"statistics_identity":db.meta("statistics_identity")?}))?, false)?;
+        Paths::atomic_write(&shared.join("keyboard.json"), &serde_json::to_vec(&json!({"generation":generation,"libraries":libraries,"statistics_identity":db.meta("statistics_identity")?}))?, false)?;
         for file in fs::read_dir(shared.join("assets"))? { let file = file?; if !referenced.contains(&file.file_name().to_string_lossy().to_string()) && file.file_type()?.is_file() { fs::remove_file(file.path())?; } }
         Ok(())
     }

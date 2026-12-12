@@ -24,18 +24,25 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
   if (dialog) { window.eval(readFileSync(new URL('../../server/node_modules/bootstrap/dist/js/bootstrap.bundle.js', import.meta.url), 'utf8')); window.bootstrap.Modal.getOrCreateInstance(document.querySelector('#dialog'), { backdrop: 'static' }).show(); }
   let shadow; const attach = window.Element.prototype.attachShadow;
   window.Element.prototype.attachShadow = function (options) { shadow = attach.call(this, options); return shadow; };
+  let keydown; const listen = document.addEventListener.bind(document);
+  document.addEventListener = (type, handler, ...args) => { if (type === 'keydown') keydown = handler; listen(type, handler, ...args); };
+  const item = { id: 'one', library_id: 'library', trigger: 'brb', content: { type: 'template' } };
   window.realPromptFields = promptFields;
   window.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { getURL: name => name, onMessage: { addListener() {} }, sendMessage: async message => {
-   if (message.type === 'prepare') return { ok: true, value: { item: { id: 'one', library_id: 'library', content: { type: 'template' } }, rendered: { fields: message.preview ? ['name'] : [], variables: {}, text: message.preview ? 'Hello [name]' : 'Hello ' + message.values.name } } };
+   if (message.type === 'snapshot') return { ok: true, value: { items: [item], prefix: ';' } };
+   if (message.type === 'match') return { ok: true, value: { trigger: item.trigger, erase: 4 } };
+   if (message.type === 'prepare') return { ok: true, value: { item, rendered: { fields: message.preview ? ['name'] : [], variables: {}, text: message.preview ? 'Hello [name]' : 'Hello ' + message.values.name } } };
    return { ok: true, value: { items: [], verified: true } };
   } } };
   const html = pug.renderFile(new URL('../prompt.pug', import.meta.url).pathname);
   window.fetch = async name => ({ text: async () => name === 'prompt.html' ? html : '' });
   document.execCommand = (_command, _ui, text) => { const editor = document.activeElement; editor.value = editor.value.slice(0, editor.selectionStart) + text + editor.value.slice(editor.selectionEnd); editor.setSelectionRange(text.length, text.length); return true; };
-  const source = readFileSync(new URL('../content.js', import.meta.url), 'utf8').replace("await import(chrome.runtime.getURL('prompt.js'))", '({ promptFields: window.realPromptFields })').replace('})();', 'window.testExpand = expand; })();');
+  const source = readFileSync(new URL('../content.js', import.meta.url), 'utf8').replace("await import(chrome.runtime.getURL('prompt.js'))", '({ promptFields: window.realPromptFields })');
   window.eval(source);
+  await tick();
   const editor = document.querySelector('textarea'); editor.value = ';brb'; editor.focus(); editor.setSelectionRange(4, 4);
-  const expansion = window.testExpand(editor, { start: 4, end: 4 }, 'one', ';brb', 4);
+  await tick();
+  keydown({ key: ' ', isTrusted: true, target: editor, preventDefault() {}, stopImmediatePropagation() {} });
   await tick(); await tick();
   const host = shadow.host; const field = shadow.querySelector('input');
   assert.equal(host.shadowRoot, null); assert.equal(host.parentElement, dialog ? document.querySelector('#dialog') : document.documentElement);
@@ -43,7 +50,7 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
   if (action === 'submit') { field.value = 'Ada'; shadow.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); }
   else if (action === 'cancel') shadow.querySelector('[data-cancel]').click();
   else field.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-  await expansion;
+  await tick();
   assert.equal(host.isConnected, false); assert.equal(document.activeElement, editor); assert.equal(editor.value, action === 'submit' ? 'Hello Ada' : ';brb');
   if (action !== 'submit') { assert.equal(editor.selectionStart, 4); assert.equal(editor.selectionEnd, 4); }
  } finally { dom.window.close(); }
