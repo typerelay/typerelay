@@ -7,7 +7,7 @@ description: "Understand TypeRelay Cloud plans, USD and EUR pricing, trials, sea
 
 Hosted TypeRelay accounts start on Free. Account owners and admins can open **Settings → Subscription** to start the one-time seven-day Pro trial, buy Pro or Team, change purchased seat capacity, update payment details, view invoices, or cancel at the end of the billing period.
 
-If a subscription has an unpaid invoice or a payment is incomplete, choose **Review payment in Stripe**. Resolve the existing payment before starting another checkout.
+If your subscription status is **Unpaid** or **Incomplete**, choose **Review payment in Stripe**. For a past-due subscription, choose **Manage billing, invoices, or cancellation** to update your payment method.
 
 If a billing action reports that billing changed, refresh Subscription and retry. An older confirmation cannot overwrite a newer subscription update or cancellation.
 
