@@ -78,6 +78,24 @@ test('Free resource gates reject a second library and second machine', async () 
 	assert.throws(() => Billing.assertLimit(Fixture.ctx, 'snippets', 250, 1), error => error.code === 'plan_limit');
 });
 
+test('machine overrides retain the oldest active devices up to the effective limit', async () => {
+	const account = await Account.create({ name: 'Device cap' });
+	const ctx = { user: String(Fixture.owner._id), account: String(account._id) };
+	const [browser, first, second, third] = await Device.insertMany(['browser', 'desktop', 'mobile', 'cli'].map(client_type => ({ user: ctx.user, account: ctx.account, client_type })));
+	for (const limit of [1, 2, 0]) {
+		ctx.entitlements = Billing.entitlements({ admin_override: { limits: { machines: limit } } });
+		await Billing.assertDevice(ctx, browser);
+		await Billing.assertDevice(ctx, first);
+		if (limit === 1) await assert.rejects(Billing.assertDevice(ctx, second), { code: 'plan_limit' });
+		else await Billing.assertDevice(ctx, second);
+		if (limit) await assert.rejects(Billing.assertDevice(ctx, third), error => error.status === 403 && error.details.limit === limit);
+		else await Billing.assertDevice(ctx, third);
+	}
+	await Device.updateOne({ _id: first._id }, { $set: { revoked: true } });
+	ctx.entitlements = Billing.entitlements({ admin_override: { limits: { machines: 1 } } });
+	await Billing.assertDevice(ctx, second);
+});
+
 test('Free permits unlimited browser connections without consuming its machine slot', async () => {
 	const ctx = await Fixture.context();
 	const redirect_uri = new URL('/oauth/browser-callback', Auth.origin).href;

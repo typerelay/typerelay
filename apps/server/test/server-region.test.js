@@ -103,6 +103,12 @@ test('SSO discovery uses a bound account and preserves trusted OAuth return path
 });
 
 
+test('invitation sign-in redirects require an exact local invitation URL', () => {
+	const destination = '/?invite=' + 'a'.repeat(43);
+	assert.equal(Auth.continuation(destination), destination);
+	for (const path of ['https://elsewhere.test' + destination, '//elsewhere.test' + destination, destination + '&redirect=elsewhere', destination + '#extra', '/?invite=']) assert.throws(() => Auth.continuation(path), /Invalid sign-in continuation/);
+});
+
 test('branded consent and recovery cannot access a different account', async t => {
 	const guard = t.mock.method(Security, 'context', async () => assert.fail('Cross-account consent reached account lookup'));
 	const recovery = t.mock.method(Security, 'ssoAccount', async () => assert.fail('Cross-account recovery reached account lookup'));

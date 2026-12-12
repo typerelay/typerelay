@@ -98,6 +98,13 @@ test('sharing, groups, creator and admin permissions', async () => {
 	await assert.rejects(Fixture.settings(assigned, library, {}), /Only creator/);
 	await Group.updateOne({ _id: group._id }, { $set: { users: [] } });
 	await assert.rejects(Libraries.get(await Support.context(another.user, another.account), library._id), /not found/);
+	const removed = { deleted: true };
+	await Libraries.mutate(Fixture.owner, randomUUID(), removed, (ctx, session) => Team.group(ctx, String(group._id), removed, session));
+	const fresh = await Libraries.get(Fixture.member, library._id);
+	assert.deepEqual(fresh.groups, []);
+	assert.equal(fresh.revision, library.revision + 1);
+	({ library } = await Fixture.settings(Fixture.member, fresh, { name: 'Renamed', groups: fresh.groups }));
+	assert.equal(library.name, 'Renamed');
 	({ library } = await Fixture.settings(Fixture.member, library, { shared: false }));
 	await assert.rejects(Libraries.get(Fixture.admin, library._id), /not found/);
 });
@@ -185,6 +192,7 @@ test('PKCE account binding, one-time code, rotating token, device revoke', async
 	const exchange = { grant_type: 'authorization_code', code: redirect.searchParams.get('code'), client_id: body.client_id, redirect_uri: body.redirect_uri, code_verifier: verifier };
 	await assert.rejects(Auth.exchange({ ...exchange, code_verifier: Support.token() }), /Invalid authorization/);
 	const tokens = await Auth.exchange(exchange);
+	assert.equal(tokens.user, Fixture.owner.user);
 	const connected = await Device.findById(tokens.device).lean();
 	assert.equal(connected.client_type, 'desktop'); assert.equal(connected.os, 'macos'); assert.ok(connected.createdAt); assert.ok(connected.last_active);
 	await Device.updateOne({ _id: tokens.device }, { $set: { last_active: new Date(0) } });
@@ -192,6 +200,7 @@ test('PKCE account binding, one-time code, rotating token, device revoke', async
 	assert.ok((await Device.findById(tokens.device).lean()).last_active > new Date(0));
 	await assert.rejects(Auth.exchange(exchange), /Invalid authorization/);
 	const rotated = await Auth.exchange({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+	assert.equal(rotated.user, Fixture.owner.user);
 	await assert.rejects(Auth.exchange({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token }), /Invalid refresh/);
 	await Device.updateOne({ _id: tokens.device }, { $set: { revoked: true } });
 	await assert.rejects(Auth.bearer(rotated.access_token), /revoked/);

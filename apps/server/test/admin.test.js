@@ -279,6 +279,9 @@ test('personal deletion revokes access, waits for owned-account cleanup and eras
 	await M.MigrationBackup.create([{ key: 'deletion-snippet-backup', source_collection: 'snippets', payload: { library: removed._id, content: 'legacy private content' } }, { key: 'deletion-operation-backup', source_collection: 'operations', payload: { user: owner._id, result: { library: { _id: String(removed._id), content: 'legacy content' } } } }]);
 	await M.Snippet.create([{ account: other._id, library: removed._id, id: 'erase-me', content: { type: 'rich_text', assets: ['private-asset', 'shared-asset'] }, state: 'active' }, { account: other._id, library: retained._id, id: 'keep-me', content: { type: 'rich_text', assets: ['shared-asset'] }, state: 'active' }]);
 	await M.SnippetAsset.create(['private-asset', 'shared-asset', 'unrelated-upload'].map(id => ({ account: other._id, id, data: Buffer.from(id) })));
+	await M.SnippetAsset.updateOne({ account: other._id, id: 'shared-asset' }, { $set: { staged_by: [user._id, owner._id] } });
+	await M.SnippetAsset.updateOne({ account: other._id, id: 'unrelated-upload' }, { $set: { sources_by_user: { [String(user._id)]: ['private'], [String(owner._id)]: ['retained'] } } });
+	await M.Snippet.updateOne({ id: 'keep-me' }, { $set: { state: 'trashed', trashed_by: String(user._id) } });
 	await M.PersonalAbbreviation.create({ account: other._id, user: owner._id, snippet: 'erase-me', trigger: ';erase' });
 	const device = await M.Device.create({ account: owned._id, user: user._id });
 	const body = { confirmation: user.email, confirm: true, accounts: [String(owned._id)] };
@@ -306,8 +309,9 @@ test('personal deletion revokes access, waits for owned-account cleanup and eras
 	assert.equal(await M.Snippet.exists({ id: 'erase-me' }), null);
 	assert.equal(await M.PersonalAbbreviation.exists({ snippet: 'erase-me' }), null);
 	assert.equal(await M.SnippetAsset.exists({ account: other._id, id: 'private-asset' }), null);
-	assert.ok(await M.SnippetAsset.exists({ account: other._id, id: 'shared-asset' }));
-	assert.ok(await M.SnippetAsset.exists({ account: other._id, id: 'unrelated-upload' }));
+	assert.deepEqual((await M.SnippetAsset.findOne({ account: other._id, id: 'shared-asset' }).lean()).staged_by.map(String), [String(owner._id)]);
+	assert.deepEqual((await M.SnippetAsset.findOne({ account: other._id, id: 'unrelated-upload' }).select('+sources_by_user').lean()).sources_by_user, { [String(owner._id)]: ['retained'] });
+	assert.equal((await M.Snippet.findOne({ id: 'keep-me' }).lean()).trashed_by, undefined);
 	assert.ok(await M.Library.exists({ _id: retained._id }));
 	assert.ok(await M.Ticket.exists({ email: user.email, kind: 'deletion-complete' }));
 	await AdminAccounts.purgeUser(user._id);
