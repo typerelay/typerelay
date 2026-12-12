@@ -116,6 +116,11 @@ export class Team {
 		await Support.change(ticket.account, null, 'membership', session);
 		return { account: String(ticket.account) };
 	}
+	// Group membership and admin grants can change readers without changing the library's grant lists.
+	static async changeAudience(account, groups, session) {
+		if (groups && !groups.length) return;
+		await Library.updateMany({ account, shared: true, state: { $ne: 'purged' }, ...(groups && { groups: { $in: groups } }) }, { $inc: { audience_version: 1, revision: 1 } }, { session });
+	}
 	static async member(ctx, id, body, session) {
 		const target = await Member.findOne({ _id: Support.id(id), account: ctx.account }).session(session).read('primary').lean();
 		Support.assert(target && target.role !== 'owner' && Support.admin(ctx) && (ctx.role === 'owner' || (target.role === 'member' && !body.role)), 'Cannot change this member', 403);
@@ -124,6 +129,7 @@ export class Team {
 			Billing.assertTeam(ctx);
 			Support.assert(['admin', 'member'].includes(body.role) && ctx.role === 'owner', 'Only owners appoint admins', 403);
 			await Member.updateOne({ _id: target._id }, { $set: { role: body.role } }, { session });
+			if (target.role !== body.role) await Team.changeAudience(ctx.account, null, session);
 		} else {
 			await Member.deleteOne({ _id: target._id }, { session });
 			const membership = { account: ctx.account, users: target.user };
@@ -131,6 +137,7 @@ export class Team {
 			removed = { user: target.user, groups: groups.map(group => ({ id: group._id, revision: (group.revision || 0) + 1 })) };
 			await Group.updateMany(membership, { $pull: { users: target.user }, $inc: { revision: 1 } }, { session });
 			await Library.updateMany({ account: ctx.account, members: target.user }, { $pull: { members: target.user }, $inc: { revision: 1 } }, { session });
+			await Team.changeAudience(ctx.account, target.role === 'admin' ? null : groups.map(group => group._id), session);
 			await Device.updateMany({ account: ctx.account, user: target.user }, { $set: { revoked: true } }, { session });
 			const grants = await Integration.find({ account: ctx.account, user: target.user, revoked: false }).select('_id').session(session).read('primary').lean();
 			await Integration.updateMany({ _id: { $in: grants.map(grant => grant._id) } }, { $set: { revoked: true } }, { session }); await IntegrationToken.deleteMany({ grant: { $in: grants.map(grant => grant._id) } }, { session });
@@ -155,8 +162,10 @@ export class Team {
 			Support.assert(Array.isArray(body.users) && body.users.length <= 1000, 'Invalid group members');
 			const users = [...new Set(body.users.map(Support.id))];
 			Support.assert(await Member.countDocuments({ account: ctx.account, user: { $in: users } }).session(session).read('primary') === users.length, 'Member not in account');
+			const previous = id && await Support.transactionRead(Group.findOne(filter).select('users').lean(), session);
 			const group = await Group.findOneAndUpdate(filter, { $set: { name: Support.text(body.name), users }, $inc: { revision: 1 } }, { upsert: !id, returnDocument: 'after', session }).lean();
 			Support.assert(group, changed, 409);
+			if (previous && previous.users.map(String).sort().join() !== users.sort().join()) await Team.changeAudience(ctx.account, [id], session);
 			await Support.change(ctx.account, null, 'membership', session);
 			return { group };
 		}

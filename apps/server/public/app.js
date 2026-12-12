@@ -247,6 +247,7 @@ class TypeRelay {
 		this.libraries.set(library._id, library);
 		if (library.deleted) {
 			this.tombstones.set(library._id, library.revision);
+			this.ai?.removeLibrary(library._id);
 			++this.searchVersion;
 			this.searchAbort?.abort();
 			for (const row of document.querySelectorAll('[data-search-library="' + library._id + '"]')) row.remove();

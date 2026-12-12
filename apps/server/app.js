@@ -463,6 +463,7 @@ export class Server {
 		if (kind === 'import') Support.assert(Object.hasOwn(Libraries.importFormats, query.format || ''), 'Unknown import format');
 		Support.assert(['library', 'snippet', 'personal', 'conflict', 'move', 'snippetslab', 'import'].includes(kind), 'Unknown form');
 		const library = query.library ? Libraries.view(ctx, await Libraries.raw(ctx, query.library)) : null;
+		Support.assert(kind !== 'snippet' || library, 'Library required');
 		const conflict = kind === 'conflict' && library ? await Conflict.findOne({ _id: Support.id(query.conflict), account: ctx.account, library: library._id, resolved: false }).lean() : null;
 		if (kind === 'conflict') Support.assert(conflict && library.permissions.edit, 'Conflict not found', 404);
 		if (kind === 'personal') Support.assert(library?.shared && library.permissions.edit, 'Shared-library editing permission required', 403);

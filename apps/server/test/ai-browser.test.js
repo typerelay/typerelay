@@ -251,3 +251,28 @@ test('included Typerelay AI controls appear only on hosted settings', () => {
 		assert.match(render(true), /data-ai-managed/); assert.doesNotMatch(render(false), /data-ai-managed|Use private Typerelay AI/); assert.match(render(false), /data-ai-connections/);
 	}
 });
+
+test('removing a library clears its AI previews and invalidates an in-flight result', async t => {
+	const results = ['one', 'two'].map(library => ({ library, id: library, preview: library, source: 'server' }));
+	const response = { status: BrowserFixture.status, results, html: pug.renderFile('views/ajax/ai-search-results.pug', { results }) };
+	const pending = Promise.withResolvers();
+	let calls = 0;
+	const fixture = BrowserFixture.create(async () => ++calls === 1 ? response : pending.promise);
+	t.after(() => fixture.dom.window.close());
+	const { document, client } = fixture;
+	document.body.insertAdjacentHTML('beforeend', pug.renderFile('views/ajax/ai-search.pug'));
+	const root = document.querySelector('[data-ai-search]');
+	client.bindSearch(root, async () => ({}), () => {});
+	client.ready = async () => {};
+	const search = () => client.click({ target: root.querySelector('[data-ai-search-run]') });
+	await search();
+	assert.equal(root.querySelectorAll('[data-ai-result]').length, 2);
+	const slow = search();
+	await BrowserFixture.tick();
+	client.removeLibrary('one');
+	pending.resolve(response);
+	await slow;
+	assert.equal(calls, 2);
+	assert.deepEqual([...root.querySelectorAll('[data-ai-result]')].map(row => row.dataset.library), ['two']);
+	assert.deepEqual(client.results.get(root).map(row => row.library), ['two']);
+});

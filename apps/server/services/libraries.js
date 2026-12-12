@@ -121,12 +121,12 @@ export class Libraries {
 	}
 	static audience(library) {
 		if (!library.shared) return 'personal';
-		return Support.hash(JSON.stringify([library.creator, library.editable, library.members.map(String).sort(), library.groups.map(String).sort()]));
+		return Support.hash(JSON.stringify([library.creator, library.editable, library.members.map(String).sort(), library.groups.map(String).sort(), library.audience_version || 0]));
 	}
 	static checkAudience(library, body) {
 		Support.assert(body.destination_audience === undefined || body.destination_audience === Libraries.audience(library), 'Library sharing changed. Review who can access this library before saving again.', 409);
 	}
-	static view(ctx, library) { return { ...library, audience: Libraries.audience(library), _id: String(library._id), deleted: library.state !== 'active', permissions: Support.access(ctx, library) }; }
+	static view(ctx, library) { const { audience_version, ...data } = library; return { ...data, audience: Libraries.audience(library), _id: String(library._id), deleted: library.state !== 'active', permissions: Support.access(ctx, library) }; }
 	static async hydrate(library, session, records = null) {
 		const entries = records || await Support.transactionRead(Snippet.find({ library: library._id, state: { $ne: 'purged' } }).sort({ position: 1, id: 1 }).session(session || null).lean(), session);
 		const html = await Libraries.richHtml(entries);
@@ -145,7 +145,7 @@ export class Libraries {
 		return (await Libraries.personalize(ctx, [await Libraries.hydrate(library, session)], session))[0];
 	}
 	static async editable(ctx, session = null) {
-		const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: 'active' }).select('name shared account creator state editable members groups revision').session(session).lean(), session);
+		const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: 'active' }).select('name shared account creator state editable members groups revision audience_version').session(session).lean(), session);
 		return libraries.filter(item => Support.access(ctx, item).edit);
 	}
 	static async list(ctx, session) {

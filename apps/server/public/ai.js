@@ -213,6 +213,18 @@ export class AiClient {
 		parent?.addEventListener('change', event => { if (!root.contains(event.target)) { binding.job?.abort(); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; } });
 		this.update();
 	}
+	removeLibrary(id) {
+		for (const root of document.querySelectorAll('[data-ai-search]')) {
+			this.bindings.get(root)?.job?.abort();
+			const results = this.results.get(root);
+			if (!results) continue;
+			const remaining = results.filter(result => result.library !== id);
+			if (remaining.length === results.length) continue;
+			this.results.set(root, remaining);
+			for (const button of root.querySelectorAll('[data-ai-result]')) if (button.dataset.library === id) button.remove();
+			root.querySelector('[data-ai-search-status]').textContent = remaining.length + ' matching snippets';
+		}
+	}
 	bindSearch(root, payload, select) {
 		if (!root) return;
 		const binding = { payload, select }; this.bindings.set(root, binding);
