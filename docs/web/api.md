@@ -18,6 +18,8 @@ Private libraries are creator-only. Shared libraries are visible to their creato
 
 Mutations below require `operation_id` (16–128 alphanumeric, underscore or hyphen characters; UUID recommended). Persist it before sending. Identical retries return the committed result. Reusing the ID with a different method, path, target or body returns 409.
 
+Older receipts may lack the import format or the distinction between creating and editing a group. If the server cannot match the original operation, it returns 409. Check the current state before submitting a new operation.
+
 - `GET /api/v2/libraries`: accessible libraries.
 - `POST /api/v2/import/preview {yaml}`: Rust validation and parsed matches; does not persist.
 - `POST /api/v2/libraries {operation_id,name,yaml?}` creates a private library. Supply `yaml` or `snippets`. Omit both for an empty library. Sending both returns 400.
@@ -25,6 +27,8 @@ Mutations below require `operation_id` (16–128 alphanumeric, underscore or hyp
 - `POST /api/v2/libraries/:id/snippets {operation_id,base_revision,changes[],yaml?}`: merge changes atomically. Each change: `{id,base_revision,base?,value}`; value is `{trigger,replace}` or null for deletion; new snippets have null base_revision. Web edits retain IDs; desktop trigger renames delete/create.
 - Normal sync uploads structured content only. YAML is accepted for import and generated for export, with a managed-file header.
 - Responses include `library` and optional conflict IDs. Browser responses additionally include Pug-rendered per-item fragments.
+- `GET /api/v2/personal-abbreviations` returns your `personal_abbreviations` and the corresponding `personal_sequence`. When sync includes the same list, use its cursor to order updates.
+- `POST /api/v2/snippets/:id/personal-abbreviation` accepts `operation_id`, `base_revision`, and `trigger`. Set `trigger` to `null` to use the shared abbreviation. The response includes your updated overrides. Apply them to the existing rows and check for collisions across visible libraries.
 - `GET /api/v2/library-view/:id`, `/editor/:id`, `/forms/:kind`, `/fragments/:type/:id`: permission-checked browser representations.
 
 Library metadata/grants and individual snippet documents are separate. Snippets use a versioned content envelope, ordering, revision and lifecycle state. Writes, conflicts, content-free receipts and change events commit transactionally.
@@ -111,7 +115,7 @@ POST /api/v2/snippets/batch accepts operation_id, action (move or trash), source
 A value is allowed only for a single edit-and-move; it uses the existing abbreviation/content validation.
 Both libraries must be active, in the same account, and editable by the actor. Moved snippets inherit destination permissions.
 The transaction preserves IDs and relative order, appends to the destination, updates both library revisions/change events, and rejects the whole batch on stale selection or duplicates.
-Replies include libraries and item-level Pug updates. Reuse an operation ID only for the same HTTP method, route, target and payload. If an older receipt cannot identify the original operation, such as the import format or group creation versus editing, the server returns 409. Check the current state before submitting a new operation.
+Replies include libraries and item-level Pug updates.
 
 Desktop bearer requests require `X-TypeRelay-Sync-Protocol: 6`. Older clients receive 426 before reads/writes; browser session routes remain v2.
 Sync responses use protocol 6 and include content-free source departure IDs plus asset metadata, filtered to readable libraries. Stale source edits cannot recreate moved records. Image bytes use separate authenticated, hash-addressed transfers and never appear in library JSON.
