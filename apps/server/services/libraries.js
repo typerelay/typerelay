@@ -630,7 +630,7 @@ export class Libraries {
 				writes.push({ updateOne: { filter: { _id: record._id }, update: { $set: { library: destination._id, position: position++, ...change }, $inc: { revision: 1 } }, timestamps: item.value !== undefined } });
 			}
 			await Snippet.bulkWrite(writes, { session });
-			if (hasConflicts) await Conflict.updateMany(conflicts, { $set: { library: destination._id } }, { session });
+			if (hasConflicts) await Conflict.updateMany(conflicts, { $set: { library: destination._id, moved: true } }, { session });
 			const entries = await Snippet.find({ library: destination._id, state: 'active' }).session(session).read('primary').lean();
 			Libraries.librarySize(await Libraries.validate(entries, ctx, session));
 			for (const library of [source, destination]) {
@@ -866,7 +866,9 @@ export class Libraries {
 		Support.assert(conflict, 'Conflict no longer exists', 404);
 		const library = await Libraries.get(ctx, String(conflict.library), session, true);
 		Support.assert(Support.access(ctx, library).edit, 'Library is read-only', 403);
-		Support.assert((body.base_library === undefined || body.base_library === String(library._id)) && body.base_revision === library.revision, 'Library changed; review latest version', 409);
+		// Legacy v2 decisions carry only a revision. A move can reuse the same revision in another library.
+		const moved = conflict.moved || (conflict.server?.library && !Support.equal(conflict.server.library, library._id));
+		Support.assert((body.base_library === String(library._id) || (body.base_library === undefined && !moved)) && body.base_revision === library.revision, 'Library changed; review latest version', 409);
 		Support.assert(['local', 'server', 'merged'].includes(body.choice), 'Choose a resolution');
 		let result = { library: Libraries.view(ctx, library) };
 		if (body.choice !== 'server') {

@@ -428,8 +428,13 @@ test('moving a snippet with an unpublished conflict preserves its editor audienc
 	assert.equal((await Libraries.get(ctx, source._id)).revision, source.revision);
 	assert.equal((await Libraries.get(ctx, destination._id)).revision, destination.revision);
 	({ library: source } = await Fixture.settings(ctx, source, { members: [member.user] }));
-	await perform();
+	const { libraries } = await perform();
 	assert.equal(String((await Conflict.findById(contested.conflicts[0]).lean()).library), destination._id);
+	const decision = { choice: 'server', base_revision: libraries[1].revision };
+	const resolve = body => Libraries.mutate(ctx, randomUUID(), body, (actor, session) => Libraries.resolve(actor, contested.conflicts[0], body, session));
+	await assert.rejects(resolve(decision), /Library changed/);
+	await assert.rejects(resolve({ ...decision, base_library: source._id }), /Library changed/);
+	assert.equal((await resolve({ ...decision, base_library: destination._id })).resolved, contested.conflicts[0]);
 });
 test('incremental sync reports a departure only from the library a snippet last left', async () => {
 	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Departures' }))._id);

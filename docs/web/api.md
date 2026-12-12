@@ -40,7 +40,7 @@ Library metadata/grants and individual snippet documents are separate. Snippets 
 `accessible` is the complete current access manifest; remove previously managed IDs no longer present. `libraries` contains changed visible libraries, or all on cursor 0 / membership change. Commit the returned cursor locally only after activation succeeds. The client reads SQLite. Changes to exported YAML never alter database records.
 Changes to separate snippet IDs merge. Divergent changes to one ID retain local/base/server values in a conflict record.
 
-Send `POST /api/v2/conflicts/:id {operation_id,base_library,base_revision,choice,value?}` with the library ID and revision shown during review. Choose `local`, `server`, or `merged`. A merged value is a snippet or null. The server checks edit access and rejects a changed library or revision. Older v2 clients can omit `base_library`.
+Send `POST /api/v2/conflicts/:id {operation_id,base_library,base_revision,choice,value?}` with the library ID and revision shown during review. Choose `local`, `server`, or `merged`. A merged value is a snippet or null. The server checks edit access and rejects a changed library or revision. Older v2 clients can omit `base_library` only if the conflict has stayed in its original library.
 
 ## Account/team/devices
 

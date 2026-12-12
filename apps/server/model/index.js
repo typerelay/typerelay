@@ -138,7 +138,7 @@ const operation = new mongoose.Schema({ account: objectid, user: objectid, opera
 operation.index({ account: 1, user: 1, operation: 1 }, { unique: true });
 operation.index({ expires: 1 }, { expireAfterSeconds: 0 });
 const Operation = mongoose.model('Operation', operation);
-const Conflict = mongoose.model('Conflict', new mongoose.Schema({ account: objectid, library: objectid, user: objectid, snippet: String, local: mixed, base: mixed, server: mixed, resolved: { type: Boolean, default: false } }, { timestamps: true, 'read': 'secondaryPreferred' }));
+const Conflict = mongoose.model('Conflict', new mongoose.Schema({ account: objectid, library: objectid, user: objectid, snippet: String, local: mixed, base: mixed, server: mixed, moved: Boolean, resolved: { type: Boolean, default: false } }, { timestamps: true, 'read': 'secondaryPreferred' }));
 
 export { mongoose, User, Account, Member, Group, Ticket, SignupNotification, Library, Device, Change, Operation, Conflict, Passkey, Snippet, SnippetAsset, Migration, MigrationBackup };
 
