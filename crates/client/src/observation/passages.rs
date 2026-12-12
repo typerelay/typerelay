@@ -158,11 +158,16 @@ mod tests {
     fn idle_and_backspace_revise_the_same_observed_range(){let mut h=Harness::new();h.write("previous",1,"Heute geht es uber alles");let mut detector=Detector::default();for c in "Heute geht es uber allex".chars(){detector.event(Event{epoch:1,field:"editor".into(),app:"obsidian".into(),safe:true,direct:true,edit:Edit::Text(c.to_string())},&h.settings,1,h.now*1000);}detector.idle(h.now*1000+5000);let first=detector.take_passages().pop().unwrap();let id=first.id.clone();h.write(&id,first.revision,&first.text);detector.event(Event{epoch:1,field:"editor".into(),app:"obsidian".into(),safe:true,direct:true,edit:Edit::Backspace},&h.settings,1,h.now*1000+6000);detector.event(Event{epoch:1,field:"editor".into(),app:"obsidian".into(),safe:true,direct:true,edit:Edit::Text("s".into())},&h.settings,1,h.now*1000+6100);detector.idle(h.now*1000+12000);let corrected=detector.take_passages().pop().unwrap();assert_eq!(corrected.id,id);h.write(&id,corrected.revision,&corrected.text);assert!(h.ready().iter().any(|row|row.text=="Heute geht es uber alles"&&row.count==2));}
 }
 
+// Keep the two large SQLite workloads from competing during the per-batch timing check.
+#[cfg(test)]
+static LONG_PASSAGE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod bounds_tests {
     use super::*;
     #[test]
     fn long_documents_are_processed_in_batches_and_do_not_flood_cards(){
+        let _guard = LONG_PASSAGE_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let root=tempfile::tempdir().unwrap();let store=Store::open(root.path()).unwrap();let settings=Settings{enabled:true,native_capture:true,threshold:2,..Default::default()};let text=(0..420).map(|index|format!("word{index:04}")).collect::<Vec<_>>().join(" ");let mut longest=std::time::Duration::ZERO;let mut batches=0;
         for id in ["first","second"]{let mut work=store.begin_passage(PassageRevision{id:id.into(),revision:1,base:0,changed_from:0,text:text.clone(),at_ms:100000}).unwrap();loop{let start=std::time::Instant::now();let step=store.advance_passage(&mut work,&settings,100).unwrap();longest=longest.max(start.elapsed());batches+=1;if matches!(step,PassageProgress::Complete(_)){break;}}}
         assert!(batches>10);let rows=store.list(100,&settings).unwrap();assert!(!rows.is_empty());assert!(rows.len()<=5,"overlapping long windows produced {} cards",rows.len());assert!(longest<std::time::Duration::from_secs(2),"batch took {longest:?}");println!("passage batches={batches}, slowest={longest:?}");
@@ -194,6 +199,7 @@ mod rollover_tests {
     use super::*;
     #[test]
     fn passage_crossing_rolling_windows_counts_once_per_message(){
+        let _guard = LONG_PASSAGE_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let root=tempfile::tempdir().unwrap();let store=Store::open(root.path()).unwrap();let settings=Settings{enabled:true,threshold:2,..Default::default()};let closing="I hope this help. Just reply and I'll help.";
         for (index,label) in ["alpha","bravo"].iter().enumerate(){let mut detector=Detector::default();let mut text=(0..480).map(|i|format!("{label}{i:03}")).collect::<Vec<_>>().join(" ");text.push('\n');text.push_str(closing);let mut revisions=vec![];for c in text.chars(){detector.event(Event{epoch:1,field:"editor".into(),app:"obsidian".into(),safe:true,direct:true,edit:Edit::Text(c.into())},&settings,1,100000+index as i64*10000);revisions.extend(detector.take_passages());}detector.idle(116000+index as i64*10000);revisions.extend(detector.take_passages());for revision in revisions{assert!(revision.text.chars().count()<=4096);let mut work=store.begin_passage(revision).unwrap();while matches!(store.advance_passage(&mut work,&settings,130).unwrap(),PassageProgress::Pending){}}}
         let rows=store.list(130,&settings).unwrap();let row=rows.iter().find(|row|row.text==closing).expect("closing across rolling window");assert_eq!(row.count,2);
