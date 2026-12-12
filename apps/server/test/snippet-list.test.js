@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
 import pug from 'pug';
+import { BrowserSource } from './browser-source.js';
 
 test('personal abbreviation updates only its row and ignores duplicate and out-of-order responses', async () => {
 	const snippets = [{ id: 'one', title: 'One', trigger: 'tw', effective_trigger: 'tw', replace: 'Shared', revision: 1, personal: { revision: 0, trigger: null, conflicts: [] } }, { id: 'two', title: 'Two', trigger: 'other', replace: 'Other', revision: 1 }];
@@ -180,7 +181,7 @@ test('failed saves restore the submitter focus without stealing moved focus or r
 test('reused form and Save carry the active Managani feature and section', async () => {
 	const dom = new JSDOM('<div id="settings"></div><div id="form-modal"><h2 id="form-title"></h2><form id="record-form"><div id="form-fields"></div><button type="button" data-bs-dismiss="modal">Cancel</button><button type="submit">Save</button></form></div>', { runScripts: 'outside-only' });
 	try {
-		const source = (await readFile('./public/app.js', 'utf8')).replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;');
+		const source = (await BrowserSource.script()).replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;');
 		dom.window.eval(source);
 		const { document } = dom.window;
 		const modal = document.querySelector('#form-modal');
@@ -192,7 +193,7 @@ test('reused form and Save carry the active Managani feature and section', async
 		client.codeEditor = async () => {};
 		client.toast = () => {};
 		const saved = [];
-		const fragment = kind => '<input name="kind" value="' + kind + '"><select id="destination-library"><option>Library</option></select>';
+		const fragment = kind => '<input name="kind" value="' + kind + '">' + (kind === 'conflict' ? pug.renderFile('./views/ajax/form.pug', { kind, library: { revision: 1 }, conflict: { local: {} }, current: {} }) : '<select id="destination-library"><option>Library</option></select>');
 		client.request = async path => fragment(path.split(/[/?]/)[1]);
 		const record = fields => saved.push(fields.get('kind'));
 		const context = element => [element.closest('[data-managani-feature]').dataset.managaniFeature, element.closest('[data-managani-section]').dataset.managaniSection];
