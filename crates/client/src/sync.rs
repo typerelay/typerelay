@@ -122,7 +122,16 @@ impl Sync {
         ensure!(format!("{:x}", Sha256::digest(&bytes)) == id, "Asset hash mismatch");
         db.put_asset(metadata, &bytes, true)
     }
-    fn download_assets(&self, credentials: &Credentials, db: &Database, response: &Value) -> Result<()> { for metadata in response["assets"].as_array().into_iter().flatten() { self.download_asset(credentials, db, metadata)?; } Ok(()) }
+    fn download_assets(&self, credentials: &Credentials, db: &Database, response: &Value) -> Result<()> {
+        ensure!(response["protocol"] == 6, "Server upgrade required: sync protocol 6");
+        for metadata in response["assets"].as_array().into_iter().flatten() {
+            if let Err(error) = self.download_asset(credentials, db, metadata) {
+                db.apply_restrictions(response)?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 
     fn upload_assets(&self, credentials: &mut Credentials, db: &Database, seq: i64) -> Result<()> {
         for ids in db.pending_asset_ids(seq)?.chunks(1000) {
@@ -259,9 +268,14 @@ impl Sync {
                 if operation["kind"] == "merge_synced" {
                     if operation.get("trash_body").is_none() {
                         let moved = self.request(credentials, reqwest::Method::POST, "snippets/batch", Some(&operation["move_body"]))?;
-                        db.apply(&moved, None)?;
                         let source = operation["source"].as_str().context("Missing merge source")?;
                         let library = moved["libraries"].as_array().and_then(|rows| rows.iter().find(|library| library["_id"] == source)).context("Merge response omitted source library")?;
+                        let remaining = library["records"].as_array().context("Merge response omitted source records")?;
+                        if remaining.iter().any(|record| record["state"] == "active") {
+                            db.record_failed_operation(&operation, "The selected snippets moved. The source library still contains snippets and was kept.")?;
+                            return Ok(moved);
+                        }
+                        db.apply(&moved, None)?;
                         operation["trash_body"] = json!({"operation_id":operation["trash_operation_id"],"target":{"type":"library","id":source,"library":source,"revision":library["revision"]},"action":"trash"});
                         db.connection.execute("UPDATE outbox SET operation=?2 WHERE seq=?1", rusqlite::params![seq,operation.to_string()])?;
                     }
@@ -287,6 +301,7 @@ impl Sync {
                         db.record_failed_operation(&operation, &message)?;
                         db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
                         db.rebase_edits_after_rejection(seq, &operation)?;
+                        db.set_meta("cursor", &json!(0))?; // Retry the rollback even if the next pull fails.
                         transaction.commit()?;
                         // Full refresh rolls back rejected optimistic moves on both sides.
                         let fresh = self.request(credentials, reqwest::Method::GET, "sync?cursor=0", None)?;
@@ -330,7 +345,11 @@ impl Sync {
         db.set_meta("cursor", &json!(0))?;
         db.set_meta("personal_abbreviations", &json!([]))?; db.set_meta("personal_capability", &Value::Null)?;
         db.connection.execute("DELETE FROM meta WHERE key LIKE 'personal_rejected:%'", [])?;
-		if !libraries.is_empty(){db.set_meta("detached",&json!({"server":credentials.as_ref().map(|value|value.server.as_str()),"account":credentials.as_ref().and_then(|value|value.account.as_deref()),"libraries":libraries}))?;}
+        if !libraries.is_empty() {
+            let mut accounts = db.detached_accounts()?;
+            accounts.push(json!({"server":credentials.as_ref().map(|value|value.server.as_str()),"account":credentials.as_ref().and_then(|value|value.account.as_deref()),"libraries":libraries}));
+            db.set_meta("detached", &Value::Array(accounts))?;
+        }
         transaction.commit()?;
         match fs::remove_file(self.path("credentials.json")){Ok(())=>(),Err(error)if error.kind()==ErrorKind::NotFound=>(),Err(error)=>return Err(error.into())}
         Ok(())
@@ -529,7 +548,7 @@ mod tests {
         fresh["libraries"][0]["records"].as_array_mut().unwrap().push(json!({"id":"snippet-0000000002","trigger":"image","title":"","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{asset})"),"assets":[asset]},"revision":1,"state":"active","position":1}));
         let listener=TcpListener::bind("127.0.0.1:0").unwrap(); let server=format!("http://{}",listener.local_addr().unwrap());
         let worker=std::thread::spawn(move||{
-            for index in 0..7 {
+            for index in 0..8 {
                 let (mut stream,_)=listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); let mut headers=Vec::new(); let mut byte=[0];
                 while !headers.ends_with(b"\r\n\r\n") {stream.read_exact(&mut byte).unwrap();headers.push(byte[0]);}
                 let headers=String::from_utf8(headers).unwrap(); let length=headers.lines().find_map(|line|line.to_lowercase().strip_prefix("content-length: ").and_then(|length|length.parse::<usize>().ok())).unwrap_or(0);let mut request = vec![0; length]; stream.read_exact(&mut request).unwrap();
@@ -538,12 +557,21 @@ mod tests {
                     let request: Value = serde_json::from_slice(&request).unwrap();
                     assert_eq!(request["changes"][0]["value"]["content"]["type"], "template");
                     assert_eq!(request["changes"][0]["value"]["content"]["text"], source);
-                    ("422 Unprocessable Entity","application/json",json!({"error":rejection}).to_string().into_bytes())},3=>{assert!(headers.starts_with("GET /api/v2/assets/"));("200 OK","image/png",bytes.clone())},_=>("200 OK","application/json",fresh.to_string().into_bytes())};
+                    ("422 Unprocessable Entity","application/json",json!({"error":rejection}).to_string().into_bytes())},
+                    2 => ("503 Unavailable","application/json",json!({"error":"Refresh failed"}).to_string().into_bytes()),
+                    3 => {
+                        assert!(headers.starts_with("GET /api/v2/sync?cursor=0 "));
+                        ("200 OK","application/json",fresh.to_string().into_bytes())
+                    },
+                    4 => {assert!(headers.starts_with("GET /api/v2/assets/"));("200 OK","image/png",bytes.clone())},_=>("200 OK","application/json",fresh.to_string().into_bytes())};
                 write!(stream,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();stream.write_all(&body).unwrap();
             }
         });
         let sync=Sync::new(root.path().into(),directory.clone()).unwrap(); sync.secret(&Credentials{server,access_token:"access".into(),refresh_token:"".into(),account:None,device:None}).unwrap();
         let expected_reason = format!("Server 422: {rejection}");
+        assert!(sync.cycle().unwrap_err().to_string().contains("Refresh failed"));
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(0)));
         for _ in 0..2 {
             sync.cycle().unwrap();
             assert_eq!(db.latest_recovery_failure().unwrap(), (Some(expected_reason.clone()), Some(expected_reason.clone()), true));
@@ -670,6 +698,50 @@ mod tests {
         assert_eq!(stored,expected);assert_eq!(cached["size"],json!(expected.len()));assert!(db.pending().unwrap().is_empty());
     }
     #[test]
+    fn failed_asset_download_applies_only_server_restrictions() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let sync = Sync::new(root.path().into(), directory.clone()).unwrap();
+        let db = Database::open(&directory).unwrap();
+        let credentials = Credentials { server:"http://127.0.0.1:9".into(), access_token:"offline".into(), refresh_token:String::new(), account:None, device:None };
+        let library = |id: &str| json!({"_id":id,"name":id,"state":"active","revision":1,"permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":id,"state":"active","revision":1,"content":{"version":1,"type":"plain_text","text":id}}]});
+        db.apply(&json!({"libraries":[library("lost"),library("purged"),library("retained")],"cursor":1}), None).unwrap();
+        let mut response = json!({"protocol":6,"cursor":2,"accessible":["retained"],"purged":["purged"],"libraries":[library("retained")],"assets":[{"id":"a".repeat(64),"size":42}]});
+        response["libraries"][0]["permissions"]["edit"] = json!(false);
+        response["libraries"][0]["records"] = json!([]);
+        assert!(sync.download_assets(&credentials, &db, &response).is_err());
+        assert_eq!(db.library("lost").unwrap()["state"], "revoked");
+        assert!(db.records("lost").unwrap().is_empty());
+        assert_eq!(db.library("purged").unwrap()["state"], "purged");
+        assert_eq!(db.library("retained").unwrap()["permissions"]["edit"], false);
+        assert_eq!(db.records("retained").unwrap().len(), 1);
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(1)));
+    }
+
+    #[test]
+    fn disconnecting_a_second_account_preserves_the_first_accounts_offline_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let sync = Sync::new(root.path().into(), directory.clone()).unwrap();
+        let db = Database::open(&directory).unwrap();
+        let server = "http://127.0.0.1:9";
+        let response = |id: &str| json!({"protocol":6,"accessible":[id],"libraries":[{"_id":id,"name":id,"state":"active","revision":1,"permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":format!("snippet-{id}"),"trigger":id,"state":"active","revision":1,"content":{"version":1,"type":"plain_text","text":"Server"}}]}]});
+        for id in ["first","second"] {
+            sync.secret(&Credentials { server:server.into(), access_token:"offline".into(), refresh_token:String::new(), account:Some(id.into()), device:None }).unwrap();
+            db.reconcile_detached(&response(id), server, Some(id)).unwrap();
+            db.apply(&response(id), None).unwrap();
+            sync.disconnect().unwrap();
+            db.edit(&db.editor(id).unwrap(), Some(0), Some(crate::config::Match { trigger:id.into(), replace:"Offline".into(), ..Default::default() })).unwrap();
+        }
+        db.reconcile_detached(&response("first"), server, Some("first")).unwrap();
+        db.apply(&response("first"), None).unwrap();
+        assert_eq!(db.editor("first").unwrap().entries[0].replace, "Offline");
+        assert_eq!(db.pending().unwrap().len(), 1);
+        assert_eq!(db.detached_accounts().unwrap()[0]["account"], "second");
+        assert!(db.meta("last_reconnect_backup").unwrap().is_some());
+    }
+
+    #[test]
     fn disconnect_succeeds_when_server_is_unavailable() {
         let root = tempfile::tempdir().unwrap(); let directory = root.path().join("snippets");
         let sync = Sync::new(root.path().into(), directory.clone()).unwrap();
@@ -679,9 +751,9 @@ mod tests {
         sync.disconnect().unwrap();
         assert!(db.pending_usage(&identity).unwrap().is_empty());
         assert!(!root.path().join("sync/credentials.json").exists());
-		let db=Database::open(&directory).unwrap();assert_eq!(db.meta("cursor").unwrap(), Some(json!(0)));assert_eq!(db.connection.query_row("SELECT count(*) FROM base_snippets",[],|row|row.get::<_,i64>(0)).unwrap(),1);assert_eq!(db.meta("detached").unwrap().unwrap()["account"],"account-one");
+		let db=Database::open(&directory).unwrap();assert_eq!(db.meta("cursor").unwrap(), Some(json!(0)));assert_eq!(db.connection.query_row("SELECT count(*) FROM base_snippets",[],|row|row.get::<_,i64>(0)).unwrap(),1);assert_eq!(db.meta("detached").unwrap().unwrap()[0]["account"],"account-one");
         sync.disconnect().unwrap();
-		assert_eq!(Database::open(&directory).unwrap().meta("detached").unwrap().unwrap()["account"],"account-one");
+		assert_eq!(Database::open(&directory).unwrap().meta("detached").unwrap().unwrap()[0]["account"],"account-one");
     }
 	#[test]
 	fn disconnect_cancels_pending_local_merge_without_removing_source() {
@@ -705,10 +777,99 @@ mod tests {
 	fn desktop_authentication_can_cancel_and_ignores_a_late_callback() {
 		let root=tempfile::tempdir().unwrap();let path=root.path().to_path_buf();let sync=Sync::new(path.clone(),path.join("snippets")).unwrap();let cancelled=std::sync::Arc::new(AtomicBool::new(false));let signal=cancelled.clone();let worker=std::thread::spawn(move||sync.connect_cancellable("http://127.0.0.1:3040",false,true,&signal));std::thread::sleep(Duration::from_millis(50));Sync::receive_callback(&path,"typerelay://oauth/callback?code=late&state=old-state").unwrap();std::thread::sleep(Duration::from_millis(50));cancelled.store(true,Ordering::SeqCst);assert_eq!(worker.join().unwrap().unwrap_err().to_string(),"Authentication cancelled");assert!(!path.join("sync/credentials.json").exists());
 	}
-	#[test]
-	fn synced_library_merge_moves_then_trashes_with_stable_operations() {
-		let root=tempfile::tempdir().unwrap();let directory=root.path().join("snippets");let db=Database::open(&directory).unwrap();let source="0123456789abcdef01234567";let destination="1123456789abcdef01234567";let source_record=json!({"id":"snippet-source-000000","trigger":"source","title":"","content":{"version":1,"type":"plain_text","text":"Source"},"revision":1,"state":"active","position":0});let destination_record=json!({"id":"snippet-destination-0","trigger":"destination","title":"","content":{"version":1,"type":"plain_text","text":"Destination"},"revision":1,"state":"active","position":0});let active_source=json!({"_id":source,"name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[source_record]});let active_destination=json!({"_id":destination,"name":"Destination","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[destination_record]});db.apply(&json!({"protocol":6,"cursor":1,"libraries":[active_source,active_destination],"accessible":[source,destination],"assets":[],"conflicts":[]}),None).unwrap();assert!(db.merge(source,destination).unwrap());let operation=db.pending().unwrap()[0].1.clone();let move_id=operation["move_body"]["operation_id"].clone();let trash_id=operation["trash_operation_id"].clone();let mut moved_source=active_source.clone();moved_source["revision"]=json!(2);moved_source["records"]=json!([]);let mut moved_destination=active_destination.clone();moved_destination["revision"]=json!(2);let mut records=moved_destination["records"].as_array().unwrap().clone();let mut moved=source_record.clone();moved["library"]=json!(destination);moved["revision"]=json!(2);moved["position"]=json!(1);records.push(moved);moved_destination["records"]=json!(records);let mut trashed_source=moved_source.clone();trashed_source["revision"]=json!(3);trashed_source["state"]=json!("trashed");trashed_source["expires_at"]=json!((chrono::Utc::now()+chrono::Duration::days(30)).to_rfc3339());let listener=TcpListener::bind("127.0.0.1:0").unwrap();let server=format!("http://{}",listener.local_addr().unwrap());let worker=std::thread::spawn(move||{let mut paths=Vec::new();for request_index in 0..4{let(mut stream,_)=listener.accept().unwrap();let mut bytes=Vec::new();let mut byte=[0];while !bytes.ends_with(b"\r\n\r\n"){stream.read_exact(&mut byte).unwrap();bytes.push(byte[0]);}let headers=String::from_utf8(bytes).unwrap();let first=headers.lines().next().unwrap().to_owned();let length=headers.lines().find_map(|line|line.to_ascii_lowercase().strip_prefix("content-length: ").and_then(|value|value.parse::<usize>().ok())).unwrap_or(0);let mut body=vec![0;length];stream.read_exact(&mut body).unwrap();paths.push(first.clone());let response=if first.starts_with("POST /api/v2/snippets/batch "){let body:Value=serde_json::from_slice(&body).unwrap();assert_eq!(body["operation_id"],move_id);json!({"libraries":[moved_source,moved_destination],"moved":["snippet-source-000000"]})}else if first.starts_with("POST /api/v2/trash/action "){let body:Value=serde_json::from_slice(&body).unwrap();assert_eq!(body["operation_id"],trash_id);assert_eq!(body["target"]["revision"],2);json!({"library":trashed_source})}else if request_index==0{json!({"protocol":6,"cursor":1,"libraries":[active_source,active_destination],"accessible":[source,destination],"assets":[],"conflicts":[]})}else{json!({"protocol":6,"cursor":2,"libraries":[trashed_source,moved_destination],"accessible":[source,destination],"assets":[],"conflicts":[]})};let text=response.to_string();write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",text.len(),text).unwrap();}paths});let sync=Sync::new(root.path().into(),directory.clone()).unwrap();sync.secret(&Credentials{server,access_token:"access".into(),refresh_token:"refresh".into(),account:Some("account".into()),device:Some("device".into())}).unwrap();sync.cycle().unwrap();let paths=worker.join().unwrap();assert!(paths[1].contains("snippets/batch"));assert!(paths[2].contains("trash/action"));let db=Database::open(&directory).unwrap();assert!(db.pending().unwrap().is_empty());assert_eq!(db.library(source).unwrap()["state"],"trashed");assert_eq!(db.records(destination).unwrap().iter().filter(|record|record["state"]=="active").count(),2);
-	}
+    #[test]
+    fn synced_library_merge_moves_then_trashes_with_stable_operations() {
+        for concurrent_addition in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("snippets");
+            let db = Database::open(&directory).unwrap();
+            let source = "0123456789abcdef01234567";
+            let destination = "1123456789abcdef01234567";
+            let source_record = json!({"id":"snippet-source-000000","trigger":"source","title":"","content":{"version":1,"type":"plain_text","text":"Source"},"revision":1,"state":"active","position":0});
+            let destination_record = json!({"id":"snippet-destination-0","trigger":"destination","title":"","content":{"version":1,"type":"plain_text","text":"Destination"},"revision":1,"state":"active","position":0});
+            let active_source = json!({"_id":source,"name":"Source","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[source_record]});
+            let active_destination = json!({"_id":destination,"name":"Destination","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[destination_record]});
+            db.apply(&json!({"protocol":6,"cursor":1,"libraries":[active_source,active_destination],"accessible":[source,destination],"assets":[],"conflicts":[]}), None).unwrap();
+            assert!(db.merge(source, destination).unwrap());
+            let operation = db.pending().unwrap()[0].1.clone();
+            let move_id = operation["move_body"]["operation_id"].clone();
+            let trash_id = operation["trash_operation_id"].clone();
+            let mut moved_source = active_source.clone();
+            moved_source["revision"] = json!(2);
+            moved_source["records"] = json!([]);
+            if concurrent_addition {
+                let mut extra = source_record.clone();
+                extra["id"] = json!("snippet-arrived-later");
+                extra["trigger"] = json!("added");
+                moved_source["records"] = json!([extra]);
+            }
+            let mut moved_destination = active_destination.clone();
+            moved_destination["revision"] = json!(2);
+            let mut records = moved_destination["records"].as_array().unwrap().clone();
+            let mut moved = source_record.clone();
+            moved["library"] = json!(destination);
+            moved["revision"] = json!(2);
+            moved["position"] = json!(1);
+            records.push(moved);
+            moved_destination["records"] = json!(records);
+            let mut trashed_source = moved_source.clone();
+            trashed_source["revision"] = json!(3);
+            trashed_source["state"] = json!("trashed");
+            trashed_source["expires_at"] = json!((chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                let mut paths = Vec::new();
+                for request_index in 0..(if concurrent_addition { 3 } else { 4 }) {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut bytes = Vec::new();
+                    let mut byte = [0];
+                    while !bytes.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        bytes.push(byte[0]);
+                    }
+                    let headers = String::from_utf8(bytes).unwrap();
+                    let first = headers.lines().next().unwrap().to_owned();
+                    let length = headers.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ").and_then(|value| value.parse::<usize>().ok())).unwrap_or(0);
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).unwrap();
+                    paths.push(first.clone());
+                    let response = if first.starts_with("POST /api/v2/snippets/batch ") {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["operation_id"], move_id);
+                        json!({"libraries":[moved_source,moved_destination],"moved":["snippet-source-000000"]})
+                    } else if first.starts_with("POST /api/v2/trash/action ") {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["operation_id"], trash_id);
+                        assert_eq!(body["target"]["revision"], 2);
+                        json!({"library":trashed_source})
+                    } else if request_index == 0 {
+                        json!({"protocol":6,"cursor":1,"libraries":[active_source,active_destination],"accessible":[source,destination],"assets":[],"conflicts":[]})
+                    } else {
+                        let final_source = if concurrent_addition { &moved_source } else { &trashed_source };
+                        json!({"protocol":6,"cursor":2,"libraries":[final_source,moved_destination],"accessible":[source,destination],"assets":[],"conflicts":[]})
+                    };
+                    let text = response.to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", text.len(), text).unwrap();
+                }
+                paths
+            });
+            let sync = Sync::new(root.path().into(), directory.clone()).unwrap();
+            sync.secret(&Credentials { server, access_token: "access".into(), refresh_token: "refresh".into(), account: Some("account".into()), device: Some("device".into()) }).unwrap();
+            sync.cycle().unwrap();
+            let paths = worker.join().unwrap();
+            assert!(paths[1].contains("snippets/batch"));
+            assert_eq!(paths[2].contains("trash/action"), !concurrent_addition);
+            let db = Database::open(&directory).unwrap();
+            assert!(db.pending().unwrap().is_empty());
+            assert_eq!(db.library(source).unwrap()["state"], if concurrent_addition { "active" } else { "trashed" });
+            if concurrent_addition {
+                assert_eq!(db.records(source).unwrap()[0]["id"], "snippet-arrived-later");
+                assert!(db.meta("last_failure").unwrap().unwrap().as_str().unwrap().contains("was kept"));
+            }
+            assert_eq!(db.records(destination).unwrap().iter().filter(|record| record["state"] == "active").count(), 2);
+        }
+    }
     #[cfg(target_os="linux")]
     #[test]
     fn only_ssl_trusted_nss_certificates_are_loaded() {

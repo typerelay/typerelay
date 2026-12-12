@@ -221,13 +221,30 @@ impl Database {
         }
         Ok(())
     }
-	pub fn reconcile_detached(&self,response:&Value,server:&str,account:Option<&str>)->Result<()> {
-		let Some(mut detached)=self.meta("detached")? else{return Ok(());};
-		let provenance=detached["server"]==server&&!detached["account"].as_str().is_some_and(|stored|account!=Some(stored));
-		let Some(ids)=detached["libraries"].as_array().cloned()else{return Ok(());};
-		let remotes=response["libraries"].as_array().cloned().unwrap_or_default();
-		let matched:Vec<String>=ids.iter().filter_map(Value::as_str).filter(|id|remotes.iter().any(|remote|remote["_id"]==*id)).map(str::to_owned).collect();
-		if matched.is_empty(){return Ok(());}
+    pub(crate) fn detached_accounts(&self) -> Result<Vec<Value>> {
+        Ok(match self.meta("detached")? {
+            Some(Value::Array(accounts)) => accounts,
+            Some(account) if account.is_object() => vec![account], // Legacy single-account record.
+            _ => Vec::new(),
+        })
+    }
+    pub fn reconcile_detached(&self, response: &Value, server: &str, account: Option<&str>) -> Result<()> {
+        let mut detached = self.detached_accounts()?;
+        if detached.is_empty() { return Ok(()); }
+        let remotes: std::collections::BTreeSet<_> = response["libraries"].as_array().into_iter().flatten().filter_map(|library| library["_id"].as_str()).collect();
+        let mut matched = Vec::new();
+        let mut collisions = Vec::new();
+        for group in &mut detached {
+            let same_account = group["server"] == server && group["account"].as_str().is_none_or(|stored| account == Some(stored));
+            let Some(ids) = group["libraries"].as_array_mut() else { continue; };
+            ids.retain(|id| {
+                let Some(id) = id.as_str().filter(|id| remotes.contains(id)) else { return true; };
+                if same_account { matched.push(id.to_owned()); } else { collisions.push(id.to_owned()); }
+                false
+            });
+        }
+        if matched.is_empty() && collisions.is_empty() { return Ok(()); }
+        detached.retain(|group| group["libraries"].as_array().is_some_and(|ids| !ids.is_empty()));
 		let backup=self.directory.parent().context("Missing configuration directory")?.join("backups").join(format!("reconnect-{}",Uuid::new_v4()));
 		fs::create_dir_all(&backup)?;self.connection.backup(rusqlite::MAIN_DB,backup.join("typerelay.sqlite"),rusqlite::backup::NO_PROGRESS)?;
 		let transaction=rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
@@ -236,11 +253,53 @@ impl Database {
         let mut statement = self.connection.prepare("SELECT DISTINCT json_extract(entry.value,'$.id') FROM outbox, json_each(operation,'$.body.snippets') entry WHERE json_extract(operation,'$.kind')='create' AND json_type(entry.value,'$.id')='text'")?;
         let enrolling = statement.query_map([], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
         let mut replacements = std::collections::BTreeMap::new();
-		let mut moved=std::collections::BTreeSet::new();
-		if provenance {let mut bases=std::collections::BTreeMap::new();let mut locals=std::collections::BTreeMap::new();for library in &matched{let exists:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM base_libraries WHERE id=?1)",[library],|row|row.get(0))?;if !exists{continue;}let mut statement=self.connection.prepare("SELECT data FROM base_snippets WHERE library=?1")?;for text in statement.query_map([library],|row|row.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?{let record:Value=serde_json::from_str(&text)?;if let Some(id)=record["id"].as_str(){bases.insert(id.to_owned(),(library.clone(),record));}}for record in self.records(library)?{if let Some(id)=record["id"].as_str(){locals.insert(id.to_owned(),(library.clone(),record));}}}for (id,(source,base)) in &bases{let Some((destination,local))=locals.get(id).filter(|(_,record)|Self::sync_value(record).is_some())else{continue;};if source==destination{continue;}let mut item=json!({"id":id,"base_revision":base["revision"]});if Self::sync_value(base)!=Self::sync_value(local){item["value"]=Self::sync_value(local).unwrap();}self.queue(&json!({"kind":"batch","library":source,"records":[base],"body":{"operation_id":Uuid::new_v4().to_string(),"action":"move","source_library":source,"destination_library":destination,"items":[item]}}))?;moved.insert(id.clone());}}
-		for id in &matched {
-			let base_library:Option<String>=self.connection.query_row("SELECT data FROM base_libraries WHERE id=?1",[id],|row|row.get(0)).optional()?;
-			if !provenance||base_library.is_none(){self.preserve_collision(id)?;continue;}let base_library:Value=serde_json::from_str(base_library.as_ref().unwrap())?;
+        let mut moved = std::collections::BTreeSet::new();
+        for id in collisions {
+            self.preserve_collision(&id)?;
+        }
+        {
+            let mut bases = std::collections::BTreeMap::new();
+            let mut locals = std::collections::BTreeMap::new();
+            for library in &matched {
+                let exists: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM base_libraries WHERE id=?1)", [library], |row| row.get(0))?;
+                if !exists {
+                    continue;
+                }
+                let mut statement = self.connection.prepare("SELECT data FROM base_snippets WHERE library=?1")?;
+                for text in statement.query_map([library], |row| row.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()? {
+                    let record: Value = serde_json::from_str(&text)?;
+                    if let Some(id) = record["id"].as_str() {
+                        bases.insert(id.to_owned(), (library.clone(), record));
+                    }
+                }
+                for record in self.records(library)? {
+                    if let Some(id) = record["id"].as_str() {
+                        locals.insert(id.to_owned(), (library.clone(), record));
+                    }
+                }
+            }
+            for (id, (source, base)) in &bases {
+                let Some((destination, local)) = locals.get(id).filter(|(_, record)| Self::sync_value(record).is_some()) else {
+                    continue;
+                };
+                if source == destination {
+                    continue;
+                }
+                let mut item = json!({"id":id,"base_revision":base["revision"]});
+                if Self::sync_value(base) != Self::sync_value(local) {
+                    item["value"] = Self::sync_value(local).unwrap();
+                }
+                self.queue(&json!({"kind":"batch","library":source,"records":[base],"body":{"operation_id":Uuid::new_v4().to_string(),"action":"move","source_library":source,"destination_library":destination,"items":[item]}}))?;
+                moved.insert(id.clone());
+            }
+        }
+        for id in &matched {
+            let base_library: Option<String> = self.connection.query_row("SELECT data FROM base_libraries WHERE id=?1", [id], |row| row.get(0)).optional()?;
+            let Some(base_library) = base_library else {
+                self.preserve_collision(id)?;
+                continue;
+            };
+            let base_library: Value = serde_json::from_str(&base_library)?;
 			let mut statement=self.connection.prepare("SELECT data FROM base_snippets WHERE library=?1")?;
 			let bases=statement.query_map([id],|row|row.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?.into_iter().map(|text|serde_json::from_str::<Value>(&text)).collect::<std::result::Result<Vec<_>,_>>()?;
             for base in &bases {
@@ -258,7 +317,8 @@ impl Database {
 			if !changes.is_empty(){self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":base_library["revision"],"changes":changes}}))?;}
 		}
         self.remap_pending_snippets(last_seq, &replacements)?;
-		detached["libraries"]=Value::Array(ids.into_iter().filter(|id|!matched.iter().any(|matched|id==matched)).collect());self.set_meta("detached",&detached)?;self.set_meta("last_reconnect_backup",&json!(backup))?;
+        self.set_meta("detached", &Value::Array(detached))?;
+        self.set_meta("last_reconnect_backup", &json!(backup))?;
 		transaction.commit()?;Ok(())
 	}
     pub fn entries(records: &[Value]) -> Result<Vec<Match>> {
@@ -1316,15 +1376,18 @@ impl Database {
         self.set_meta("conflicts", &current)?;
         Ok(())
     }
+    // A declined snapshot must still remove access. Leave its cursor and acknowledgements pending.
+    pub(crate) fn apply_restrictions(&self, response: &Value) -> Result<()> {
+        let transaction = rusqlite::Transaction::new_unchecked(&self.connection, rusqlite::TransactionBehavior::Immediate)?;
+        self.apply_server_removals(response, true)?;
+        self.apply_restricted_permissions(response)?;
+        transaction.commit()?;
+        Ok(())
+    }
     pub fn apply(&self, response: &Value, ack: Option<(i64, &Value)>) -> Result<()> {
         let result = self.apply_snapshot(response, ack);
         if result.as_ref().is_err_and(|error| error.is::<SnapshotLimit>()) {
-            // Commit authoritative removals even when a new projection cannot fit. Leave the
-            // cursor and acknowledgement pending so the full response can be applied on retry.
-            let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
-            self.apply_server_removals(response, true)?;
-            self.apply_restricted_permissions(response)?;
-            transaction.commit()?;
+            self.apply_restrictions(response)?;
         }
         result
     }
@@ -1341,7 +1404,18 @@ impl Database {
         if let Some((seq, operation)) = ack {
             if response["conflicts"].as_array().is_some_and(|rows| !rows.is_empty())
                 && let Some(changes) = operation["body"]["changes"].as_array() { for change in changes { self.recover(operation["library"].as_str().unwrap_or(""), change["id"].as_str(), &change["value"], "The server reported a conflict")?; } }
-            if operation["kind"] == "create" { self.remap(operation["library"].as_str().unwrap(), response["library"]["_id"].as_str().context("Missing created library")?)?; }
+            if operation["kind"] == "create" {
+                let old = operation["library"].as_str().context("Missing local library")?;
+                let new = response["library"]["_id"].as_str().context("Missing created library")?;
+                // After a lost reply the full pull can install the server ID before this receipt.
+                // Keep that canonical row and remap the temporary library's dependents onto it.
+                if old != new && self.connection.query_row("SELECT EXISTS(SELECT 1 FROM libraries JOIN base_libraries USING(id) WHERE id=?1 AND synced=1)", [new], |row| row.get::<_,bool>(0))? {
+                    self.connection.execute("INSERT OR IGNORE INTO library_asset_sources(library,asset,urls) SELECT ?2,asset,urls FROM library_asset_sources WHERE library=?1", params![old,new])?;
+                    self.connection.execute("DELETE FROM libraries WHERE id=?1", [old])?;
+                    self.connection.execute("DELETE FROM base_libraries WHERE id=?1", [old])?;
+                }
+                self.remap(old, new)?;
+            }
 			if operation["kind"]=="merge_local"&&!response["conflicts"].as_array().is_some_and(|rows|!rows.is_empty()){merged_source=operation["source"].as_str().map(str::to_owned);}
             self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
         }
@@ -1948,6 +2022,31 @@ mod tests {
         assert_eq!(db.editor("Offline").unwrap().entries[0].replace, "Offline edit");
         assert_eq!(db.pending().unwrap().len(), 1);
     }
+    #[test]
+    fn enrollment_receipt_after_a_full_pull_remaps_local_work_once() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let file = db.import("Offline", "matches: [{trigger: one, replace: Original}, {trigger: old, replace: Deleted}]").unwrap();
+        db.edit(&file, Some(1), None).unwrap();
+        db.enroll("Offline").unwrap();
+        let (seq, create) = db.next_pending().unwrap().unwrap();
+        let edited = db.edit(&db.editor("Offline").unwrap(), Some(0), Some(Fixture::entry("one", "Later edit"))).unwrap();
+        let draft = crate::drafts::Draft::new(&edited, Some(0), Fixture::entry("one", "Draft"), None);
+        db.put_draft(&Value::Null, &draft, None).unwrap();
+        let server = "0123456789abcdef01234567";
+        let remote = json!({"_id":server,"name":"Offline","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":create["body"]["snippets"]});
+        db.apply(&json!({"protocol":6,"accessible":[server],"libraries":[remote]}), None).unwrap();
+        db.apply(&json!({"library":remote}), Some((seq, &create))).unwrap();
+        assert_eq!(db.names().unwrap(), ["Offline"]);
+        assert_eq!(db.editor_id(server).unwrap().entries, [Fixture::entry("one", "Later edit")]);
+        assert_eq!(db.trash().unwrap()[0]["library"], server);
+        assert_eq!(db.drafts(&Value::Null).unwrap()[0].origin_library, server);
+        let pending = db.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1["kind"], "edit");
+        assert_eq!(pending[0].1["library"], server);
+    }
+
     #[test]
     fn enrollment_keeps_old_trash_in_the_original_library() {
         for legacy in [false, true] {
