@@ -57,7 +57,7 @@ async function copy(item) {
 			panel.replaceChildren($('#prompt-template').content.cloneNode(true));
 			$('#signed-in').hidden = true;
 			panel.hidden = false;
-			try { values = await promptFields(panel, fields, preview.rendered.variables, 'Copy'); }
+			try { values = await promptFields(panel, preview.rendered, 'Copy'); }
 			finally {
 				panel.hidden = true; panel.replaceChildren();
 				if (version === session) { $('#signed-in').hidden = false; $('#search').focus(); }

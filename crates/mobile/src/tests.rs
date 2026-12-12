@@ -73,6 +73,59 @@ fn keyboard_generation_is_stable_across_connections_and_rejects_stale_selection(
 }
 
 #[test]
+fn keyboard_answers_survive_only_unrelated_snapshot_changes() {
+    let fixture = Fixture::new();
+    let db = Database::open(fixture.private.path()).unwrap();
+    let identity = json!({"server":"https://example.test","account":"account","user":"user"});
+    db.set_meta("statistics_identity", &identity).unwrap();
+    let mut library = db.library(&fixture.library).unwrap();
+    library["records"] = json!(db.records(&fixture.library).unwrap());
+    library["records"][0]["content"] = json!({"version":1,"type":"template","text":"Hi {{name}}"});
+    db.apply(&json!({"libraries":[library],"accessible":[fixture.library],"protocol":6,"cursor":2}), None).unwrap();
+    let first = fixture.call(json!({"action":"state"})).unwrap();
+    let mut request = json!({"action":"keyboard_render","generation":first["generation"],"library":fixture.library,"id":"snippet-one","preview":true,"selection_key":""});
+    let preview = fixture.call(request.clone()).unwrap();
+    assert_eq!(preview["fields"], json!(["name"]));
+    request["preview"] = json!(false);
+    request["values"] = json!({"name":"Ada"});
+    request["selection_key"] = preview["selection_key"].clone();
+
+    let mut updated = first.clone();
+    updated["generation"] = json!("other-change");
+    updated["libraries"][0]["records"].as_array_mut().unwrap().push(json!({"id":"other","state":"active","revision":1}));
+    Mobile::publish(&db, fixture.shared.path(), &updated).unwrap();
+    let rendered = fixture.call(request.clone()).unwrap();
+    assert_eq!(rendered["text"], "Hi Ada");
+    assert_eq!(rendered["generation"], updated["generation"]);
+    assert_eq!(rendered["selection_key"], preview["selection_key"]);
+
+    let stale = || assert!(fixture.call(request.clone()).unwrap_err().is::<StaleKeyboardSnapshot>());
+    for (path, value) in [
+        ("/libraries/0/records/0/revision", json!(2)),
+        ("/libraries/0/records/0/content/text", json!("Changed {{name}}")),
+        ("/libraries/0/records/0/id", json!("replacement")),
+        ("/libraries/0/permissions/read", json!(false)),
+        ("/libraries/0/_id", json!("other-library")),
+        ("/libraries", json!([])),
+    ] {
+        let mut changed = updated.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        Mobile::publish(&db, fixture.shared.path(), &changed).unwrap();
+        stale();
+    }
+    for field in ["server", "account", "user"] {
+        let mut changed = identity.clone();
+        changed[field] = json!("different");
+        db.set_meta("statistics_identity", &changed).unwrap();
+        assert_ne!(fixture.call(json!({"action":"state"})).unwrap()["generation"], first["generation"]);
+        stale();
+    }
+    db.set_meta("statistics_identity", &Value::Null).unwrap();
+    fixture.call(json!({"action":"state"})).unwrap();
+    stale();
+}
+
+#[test]
 fn keyboard_matches_bare_abbreviations_without_expanding_ambiguous_text() {
     let snapshot = json!({"libraries":[{"_id":"one","records":[
         {"id":"short","trigger":"xe","title":"Short","content":{"text":"Short text"}},

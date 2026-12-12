@@ -8,6 +8,7 @@ async function fixture(snapshot = { items: [{ id: 'one', trigger: 'brb' }, { id:
 	const dom = new JSDOM('<textarea></textarea><input>', { url: 'https://example.test', runScripts: 'outside-only' });
 	const document = dom.window.document;
 	const handlers = {};
+	dom.window.setInterval = handler => { handlers.heartbeat = handler; };
 	const add = document.addEventListener.bind(document);
 	document.addEventListener = (type, handler, ...args) => { handlers[type] = handler; add(type, handler, ...args); };
 	document.hasFocus = () => true;
@@ -31,6 +32,25 @@ async function fixture(snapshot = { items: [{ id: 'one', trigger: 'brb' }, { id:
 	const event = (key, options = {}) => ({ key, target: editor, isTrusted: true, preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...options });
 	return { dom, editor, handlers, messages, matches, event, change, delay: promise => { delayed = promise; } };
 }
+
+test('focus and heartbeat claim the desktop lease only while usable abbreviations exist', async () => {
+	const f = await fixture({ items: [], prefix: ';' });
+	try {
+		const claims = () => f.messages.filter(type => type === 'claim').length;
+		await f.handlers.heartbeat();
+		assert.equal(claims(), 0);
+		const unusable = [{ trigger: '' }, { trigger: 'bad trigger' }, { trigger: 'brb', abbreviation_collision: true }];
+		f.change({ items: { newValue: unusable } }, 'local');
+		f.handlers.focusin({ target: f.editor }); await f.handlers.heartbeat();
+		assert.equal(claims(), 0);
+		f.change({ items: { newValue: [...unusable, { trigger: 'ok' }] } }, 'local');
+		await f.handlers.heartbeat();
+		assert.equal(claims(), 2);
+		f.change({ items: {} }, 'local');
+		f.handlers.focusin({ target: f.editor }); await f.handlers.heartbeat();
+		assert.equal(claims(), 2);
+	} finally { f.dom.window.close(); }
+});
 
 for (const key of [' ', 'Enter']) test(`${key === ' ' ? 'Space' : 'Enter'} consumes match and held repeats, inserts once`, async () => {
 	const f = await fixture();

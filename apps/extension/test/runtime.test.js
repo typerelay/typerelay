@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { JSDOM } from 'jsdom';
+import { promptFields } from '../prompt.js';
 import { Runtime } from '../runtime.js';
 
 globalThis.chrome = { runtime: { getURL: name => name } };
@@ -22,6 +24,25 @@ test('shared renderers expose prompts, dates, Enter actions and rich formatting'
 	const id = 'a'.repeat(64);
 	const image = await Runtime.rich({ markdown: `![Icon](typerelay-asset:${id})`, variables: {} }, {}, false, { [id]: 'data:image/png;base64,AA==' });
 	assert.match(image.html, /src="data:image\/png;base64,AA=="/);
+});
+
+test('the shared prompt reads field definitions from both WASM preview formats', async () => {
+	const variables = { notes: { multiline: true, required: false, default: 'First\nSecond', label: 'Details' } };
+	const plain = await Runtime.template({ text: '{{notes}}', variables }, {}, true);
+	const rich = await Runtime.rich({ markdown: '**{{notes}}**', variables }, {}, true, {});
+	for (const rendered of [plain, rich]) {
+		const dom = new JSDOM(await readFile(new URL('../dist/prompt.html', import.meta.url), 'utf8'));
+		try {
+			const document = dom.window.document;
+			const answers = promptFields(document, rendered);
+			const field = document.querySelector('textarea');
+			assert.equal(field.required, false); assert.equal(field.value, 'First\nSecond');
+			assert.equal(field.labels[0].textContent, 'Details');
+			field.value = '';
+			document.querySelector('form').requestSubmit();
+			assert.equal((await answers).notes, '');
+		} finally { dom.window.close(); }
+	}
 });
 
 test('the shared WASM exposes ordered Tab actions and omits them from copied text', async () => {

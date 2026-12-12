@@ -109,8 +109,14 @@ impl Mobile {
         }
         if action == "keyboard_render" {
             let snapshot = Self::keyboard_snapshot(shared)?;
-            ensure!(snapshot["generation"] == request["generation"], StaleKeyboardSnapshot);
-            let record = snapshot["libraries"].as_array().context("Invalid snapshot")?.iter().filter(|library| library["_id"] == request["library"]).flat_map(|library| library["records"].as_array().into_iter().flatten()).find(|record| record["id"] == request["id"]).context("Snippet is no longer available")?;
+            let library = snapshot["libraries"].as_array().context("Invalid snapshot")?.iter().find(|library| library["_id"] == request["library"] && library["state"] == "active" && library["permissions"]["read"] == true).ok_or(StaleKeyboardSnapshot)?;
+            let record = library["records"].as_array().context("Invalid library")?.iter().find(|record| record["id"] == request["id"] && record["state"] == "active").ok_or(StaleKeyboardSnapshot)?;
+            // Native keyboards can keep answers across unrelated syncs only after a verified first render.
+            let identity = &snapshot["statistics_identity"];
+            let key = if request["selection_key"].is_string() && ["server", "account", "user"].iter().all(|field| identity[field].as_str().is_some_and(|value| !value.is_empty())) {
+                format!("{:x}", Sha256::digest(serde_json::to_vec(&(identity, &library["_id"], &library["permissions"], record))?))
+            } else { String::new() };
+            ensure!(snapshot["generation"] == request["generation"] || (!key.is_empty() && request["selection_key"] == key), StaleKeyboardSnapshot);
             let content = &record["content"];
             // Only the containing app requests rich clipboard binaries; keyboard insertion stays lightweight.
             let mut assets = BTreeMap::new();
@@ -119,7 +125,12 @@ impl Mobile {
                 ensure!(id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid asset ID");
                 assets.insert(id.into(), fs::read_to_string(shared.join("assets").join(id))?);
             } }
-            return Self::render(content, request, assets);
+            let mut rendered = Self::render(content, request, assets)?;
+            if request["selection_key"].is_string() {
+                rendered["selection_key"] = json!(key);
+                rendered["generation"] = snapshot["generation"].clone();
+            }
+            return Ok(rendered);
         }
         let marker = shared.join("keyboard.signed-out");
         if action == "reset" {
@@ -364,7 +375,7 @@ impl Mobile {
             }
         }
         let (recovery, failure, _) = db.latest_recovery_failure()?;
-        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot_libraries)?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts":conflicts, "draft": db.meta("mobile_draft")?, "last_failure": failure.or(recovery)});
+        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&(db.meta("statistics_identity")?, snapshot_libraries))?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts":conflicts, "draft": db.meta("mobile_draft")?, "last_failure": failure.or(recovery)});
         transaction.commit()?;
         Ok(result)
     }

@@ -10,7 +10,7 @@ test('template answers preserve names inherited by ordinary JavaScript objects',
  const dom = new JSDOM(pug.renderFile(new URL('../prompt.pug', import.meta.url).pathname));
  try {
   const root = dom.window.document; const fields = ['__proto__', 'constructor', 'toString'];
-  const pending = promptFields(root, fields, Object.fromEntries(fields.map(name => [name, { required: true }])));
+  const pending = promptFields(root, { fields, variables: Object.fromEntries(fields.map(name => [name, { required: true }])) });
   for (const input of root.querySelectorAll('input')) input.value = `Answer for ${input.name}`;
   root.querySelector('form').dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
   assert.equal(JSON.stringify(await pending), JSON.stringify(Object.fromEntries(fields.map(name => [name, `Answer for ${name}`]))));
@@ -33,7 +33,7 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
    if (message.type === 'snapshot') return { ok: true, value: { items: [item], prefix: ';' } };
    if (message.type === 'match') return { ok: true, value: { trigger: item.trigger, erase: 4 } };
    if (message.type === 'prepare' && !message.preview && action === 'change focus') await new Promise(resolve => { finish = resolve; });
-   if (message.type === 'prepare') return { ok: true, value: { item, rendered: { fields: message.preview ? ['name'] : [], variables: {}, text: message.preview ? 'Hello [name]' : 'Hello ' + message.values.name } } };
+   if (message.type === 'prepare') return { ok: true, value: { item, rendered: { fields: message.preview ? ['name'] : [], template: { variables: { name: { default: 'Sam', label: 'Customer', required: false, multiline: true } } }, text: message.preview ? 'Hello [name]' : 'Hello ' + message.values.name } } };
    return { ok: true, value: { items: [], verified: true } };
   } } };
   const html = pug.renderFile(new URL('../prompt.pug', import.meta.url).pathname);
@@ -46,7 +46,8 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
   await tick();
   keydown({ key: ' ', isTrusted: true, target: editor, preventDefault() {}, stopImmediatePropagation() {} });
   await tick(); await tick();
-  const host = shadow.host; const field = shadow.querySelector('input');
+  const host = shadow.host; const field = shadow.querySelector('textarea');
+  assert.equal(field.value, 'Sam'); assert.equal(field.required, false); assert.equal(shadow.querySelector('label').textContent, 'Customer');
   assert.equal(host.shadowRoot, null); assert.equal(host.parentElement, dialog ? document.querySelector('#dialog') : document.documentElement);
   assert.equal(shadow.activeElement, field); assert.equal(document.activeElement, host);
   if (action === 'submit' || action === 'change focus') { field.value = 'Ada'; shadow.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); }
@@ -72,10 +73,10 @@ test('removing a page dialog cancels its prompt even during prompt setup', async
   const shadow = dialog.firstChild.attachShadow({ mode: 'closed' });
   const html = pug.renderFile(new URL('../prompt.pug', import.meta.url).pathname);
   shadow.innerHTML = html;
-  const pending = promptFields(shadow, ['name'], {});
+  const pending = promptFields(shadow, { fields: ['name'] });
   dialog.remove();
   assert.equal(await pending, null);
   shadow.innerHTML = html;
-  assert.equal(await promptFields(shadow, ['name'], {}), null);
+  assert.equal(await promptFields(shadow, { fields: ['name'] }), null);
  } finally { dom.window.close(); }
 });

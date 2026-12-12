@@ -12,8 +12,8 @@ const pug = require('pug');
 const render = pug.compileFile(fileURLToPath(new URL('../views/ajax/row.pug', import.meta.url)));
 
 class Fixture {
- constructor() {
-  this.dom = new JSDOM('<main><input id="filter" value="greeting"><section id="panel"><div id="snippets"></div></section><textarea id="draft">Unsaved draft</textarea></main>');
+ constructor(options) {
+  this.dom = new JSDOM('<main><input id="filter" value="greeting"><section id="panel"><div id="snippets"></div></section><textarea id="draft">Unsaved draft</textarea></main>', options);
   this.list = this.dom.window.document.getElementById('snippets');
   this.libraries = [{ _id: 'library', name: 'Team', editor_revision: 1, permissions: { read: true, edit: true }, records: ['one','two'].map(id => ({ id, title: id, trigger: id, revision: 1, content: { version: 1, type: 'plain_text', text: 'Original' } })) }];
  }
@@ -72,7 +72,7 @@ test('body-mounted SweetAlert toasts and dialogs use all four safe-area insets',
 
 async function detailFixture() {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
- const methods = source.slice(source.indexOf(' static reconcile('), source.indexOf(' static searchTimer')) + source.slice(source.indexOf(' static switchScreen('), source.indexOf(' static configureEditor(')) + source.slice(source.indexOf(' static findDetail('), source.indexOf(' static showSettings('));
+ const methods = source.slice(source.indexOf(' static reconcile('), source.indexOf(' static searchTimer')) + source.slice(source.indexOf(' static switchScreen('), source.indexOf(' static configureEditor(')) + source.slice(source.indexOf(' static findDetail('), source.indexOf(' static showSettings(')) + source.slice(source.indexOf(' static async copySnippet('), source.indexOf(' static async deleteSnippet('));
  const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
  const dom = new JSDOM(shell, { runScripts: 'outside-only' });
  const { document, Event } = dom.window;
@@ -93,6 +93,64 @@ async function detailFixture() {
  app.state = state;
  return { dom, app, Auth, document, detail, state, library, a, b };
 }
+
+for (const change of ['signed out', 'revoked', 'removed', 'edited', 'unrelated']) test('swipe Copy during sync when ' + change, async () => {
+ const { dom, app, Auth, state, library, a } = await detailFixture();
+ try {
+  const pending = Promise.withResolvers(); const usage = []; const copied = [];
+  a.content = {}; app.toast = () => {};
+  dom.window.Native = {
+   call: async (action, request) => {
+    assert.equal(request.generation, 'one');
+    if (action === 'keyboard_render') return pending.promise;
+    usage.push([action, request.generation]);
+   },
+   plugin: { copy: async output => copied.push(output.text) },
+  };
+  const copy = app.copySnippet(library, a);
+  state.generation = 'two';
+  if (change === 'signed out') ++Auth.version;
+  if (change === 'revoked') library.permissions.read = false;
+  if (change === 'removed') library.records.shift();
+  if (change === 'edited') ++a.revision;
+  pending.resolve({ text: 'Private' }); await copy;
+  assert.deepEqual(copied, change === 'unrelated' ? ['Private'] : []);
+  assert.deepEqual(usage, change === 'unrelated' ? [['keyboard_usage', 'one']] : []);
+ } finally { dom.window.close(); }
+});
+
+test('fill fields preserve an initial newline in a multiline default', async () => {
+ const { dom, app, document, library, a } = await detailFixture();
+ try {
+  const value = '\nFirst line\nSecond line';
+  dom.window.Native = { call: async () => ({ fields: ['notes'], template: { variables: { notes: { default: value, multiline: true } } }, text: value }) };
+  await app.use(library, a);
+  assert.equal(new dom.window.FormData(document.querySelector('#fill-form')).get('notes'), value);
+ } finally { dom.window.close(); }
+});
+
+test('right swipe releases the displayed action at the threshold and falls back when far is unavailable', async () => {
+ const fixture = new Fixture({ runScripts: 'outside-only' }); fixture.update();
+ const { dom, list } = fixture;
+ try {
+  const source = await readFile(new URL('../src/swipes.ts', import.meta.url), 'utf8');
+  dom.window.eval(stripTypeScriptTypes(source).replace('export class SwipeRows', 'window.SwipeRows = class SwipeRows'));
+  const { SwipeRows } = dom.window;
+  const row = list.firstElementChild; Object.defineProperty(row, 'clientWidth', { value: 400 });
+  const actions = []; SwipeRows.bind(list, action => actions.push(action));
+  const swipe = (offset, expected) => {
+   const event = { target: row, pointerId: 1, clientX: 0, clientY: 0, preventDefault() {} };
+   SwipeRows.start(event); SwipeRows.move({ ...event, clientX: offset });
+   assert.equal(row.querySelector('[data-swipe-side="right"] [data-swipe-label]').textContent, SwipeRows.meta(expected).label);
+   SwipeRows.finish(event); assert.equal(actions.pop(), expected);
+  };
+  const threshold = SwipeRows.commitThreshold(row);
+  swipe(threshold - 1, 'edit'); swipe(threshold, 'delete');
+  SwipeRows.preferences.rightFar = 'none'; swipe(threshold + 10, 'edit');
+  row.dataset.editable = 'false'; SwipeRows.preferences.right = 'copy'; SwipeRows.preferences.rightFar = 'delete';
+  swipe(threshold + 10, 'copy');
+ } finally { dom.window.close(); }
+});
 
 test('template answers refresh only the current drawer preview and ignore stale renders', async () => {
  const { dom, app, library, a } = await detailFixture();

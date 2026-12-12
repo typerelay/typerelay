@@ -54,6 +54,8 @@ class SnippetKeyboard: InputMethodService() {
 	private var snapshot = JSONObject()
 	private var selected: JSONObject? = null
 	private var selectedLibrary = ""
+	private var selectionKey = ""
+	private var renderedGeneration = ""
 	private var values = JSONObject()
 	private var activeField: EditText? = null
 	private var matches = emptyList<SnippetMatch>()
@@ -258,11 +260,17 @@ class SnippetKeyboard: InputMethodService() {
 	private fun select(match: SnippetMatch, returnMode: KeyboardMode) {
 		if (returnMode == KeyboardMode.TYPING) captureAnchor(fragment)
 		if (!validAnchor()) { if (mode == KeyboardMode.SEARCH) showTyping(); status.text = "Text changed. Select the snippet again."; status.visibility = View.VISIBLE; return }
-		selected = recordFor(match) ?: return; selectedLibrary = match.library; values = JSONObject(); previewReturnMode = returnMode
+		selected = recordFor(match) ?: return; selectedLibrary = match.library; selectionKey = ""; values = JSONObject(); previewReturnMode = returnMode
 		try { val rendered = render(true); if ((rendered.optJSONArray("fields")?.length() ?: 0) > 0 || rendered.has("html") || (rendered.optJSONArray("assets")?.length() ?: 0) > 0 || keyActions(rendered).isNotEmpty()) showPreview() else insert(false) }
 		catch (error: Exception) { if (!clearStaleSelection(error)) { status.text = error.message ?: "This snippet could not be rendered."; status.visibility = View.VISIBLE } }
 	}
-	private fun render(preview: Boolean, answers: JSONObject = values): JSONObject = NativeCore.execute(this, JSONObject().put("action", "keyboard_render").put("generation", snapshot.getString("generation")).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("values", answers).put("preview", preview), true).getJSONObject("data")
+	private fun render(preview: Boolean, answers: JSONObject = values): JSONObject {
+		val request = JSONObject().put("action", "keyboard_render").put("generation", snapshot.getString("generation")).put("selection_key", selectionKey).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("values", answers).put("preview", preview)
+		val rendered = NativeCore.execute(this, request, true).getJSONObject("data")
+		selectionKey = rendered.getString("selection_key")
+		renderedGeneration = rendered.getString("generation")
+		return rendered
+	}
 	private fun keyActions(rendered: JSONObject): String = listOfNotNull("Enter".takeIf { rendered.optInt("enter_actions") > 0 }, "Tab".takeIf { rendered.optInt("tab_actions") > 0 }).joinToString(" and ")
 	private fun previewText(rendered: JSONObject): String {
 		val source = rendered.optString("text"); val cursor = rendered.optJSONObject("cursor")
@@ -322,7 +330,7 @@ class SnippetKeyboard: InputMethodService() {
 		allButton.visibility = View.VISIBLE; allButton.text = "Done"; allButton.setOnClickListener { showPreview() }
 	}
 	private fun recordUsage(characters: Int) {
-		try { NativeCore.recordUsage(this, JSONObject().put("action", "keyboard_usage").put("generation", snapshot.getString("generation")).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("kind", "insert").put("characters", characters.coerceAtLeast(0))) } catch (_: Exception) { }
+		try { NativeCore.recordUsage(this, JSONObject().put("action", "keyboard_usage").put("generation", renderedGeneration).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("kind", "insert").put("characters", characters.coerceAtLeast(0))) } catch (_: Exception) { }
 	}
 	private fun insert(rich: Boolean) {
 		try {

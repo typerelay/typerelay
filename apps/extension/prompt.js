@@ -1,4 +1,6 @@
-export function promptFields(root, fields, variables, submitLabel = 'Insert') {
+export function promptFields(root, rendered, submitLabel = 'Insert') {
+	const fields = rendered.fields;
+	const variables = rendered.variables ?? rendered.template?.variables;
 	const form = root.querySelector('form');
 	const container = root.querySelector('[data-fields]');
 	const answers = Object.create(null);
