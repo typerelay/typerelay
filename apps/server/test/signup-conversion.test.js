@@ -68,6 +68,7 @@ before(async () => {
 	mock.method(Account, 'updateOne', async (query, update) => { for (const [key, value] of Object.entries(update.$set)) { const field = key.replace('acquisition.', ''); if (!Fixture.account.acquisition[field]) Fixture.account.acquisition[field] = value; } });
 	mock.method(User, 'exists', () => Fixture.thenable(Fixture.user ? { _id: Fixture.user._id } : null));
 	mock.method(User, 'findOneAndUpdate', (filter, update) => { if (update.$unset?.email_confirm_by && Fixture.user) Fixture.user.email_confirm_by = undefined; return Fixture.query(Fixture.user); });
+	mock.method(Ticket, 'updateOne', async () => ({ matchedCount: 1 }));
 	mock.method(Ticket, 'exists', () => Fixture.thenable(null));
 	mock.method(Ticket, 'deleteMany', async () => ({}));
 	mock.method(Member, 'findOne', () => Fixture.query(Fixture.owner ? { account: 'synthetic-account', user: Fixture.user?._id, role: 'owner' } : null));

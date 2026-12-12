@@ -351,7 +351,7 @@ export class Billing {
 
 	static async checkout(accountId, user, input = {}, options = {}) {
 		if (!Billing.enabled()) throw Billing.error(404, 'Billing is not available', 'not_found');
-		const plan = ['pro', 'team'].includes(input.plan) ? input.plan : 'pro';
+		const { plan = 'pro' } = input;
 		const seats = Billing.checkoutSeats(plan, input.seats);
 		const account = await Billing.account(accountId, null, true);
 		if (account) await AccountAccess.acquire(account._id);

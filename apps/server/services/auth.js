@@ -165,26 +165,58 @@ export class Auth {
 				created = null;
 				if (await User.exists({ email }).session(session).read('primary')) return;
 				created = await Auth.createSignup(email, name, acquisition, session, false);
+				created.confirmation = await Auth.queueConfirmation(created.user, session);
 			});
 		} catch (error) { if (error.code === 11000) return null; throw error; }
 		if (!created) return null;
+		await Auth.deliverConfirmation(created.confirmation).catch(() => console.error('Email confirmation message deferred'));
 		await Billing.initializeAccount(created.account, created.user).catch(error => console.error(`Stripe setup failed for new TypeRelay account: ${error.message}`));
-		await Auth.sendConfirmation(created.user).catch(error => console.error(`Email confirmation message deferred: ${error.message}`));
 		return created.user;
 	}
-	static async sendConfirmation(user) {
+	static async queueConfirmation(user, session, attempts = 1, expires = user.email_confirmation_retained ? new Date(Date.now() + Auth.confirmWindow) : user.email_confirm_by) {
 		const token = Support.token();
-		await mongoose.connection.transaction(async session => {
+		const data = { user: String(user._id), attempts, sending: true, next_attempt_at: new Date(Date.now() + SignupNotifications.retryDelay) };
+		const [ticket] = await Ticket.create([{ hash: Support.hash(token), kind: 'email-confirm', email: user.email, data, expires }], { session });
+		return { ticket, token, name: user.name };
+	}
+	static async deliverConfirmation({ ticket, token, name }) {
+		const claim = { _id: ticket._id, 'data.sending': true };
+		try {
+			await AdminSettings.send('email-confirmation', ticket.email, { url: Auth.origin + '/auth/confirm-email?token=' + token, name });
+		} catch (error) {
+			await Ticket.updateOne(claim, { $unset: { 'data.sending': 1, ...(ticket.data.attempts >= SignupNotifications.maxAttempts && { 'data.next_attempt_at': 1 }) } });
+			throw error;
+		}
+		await Ticket.updateOne(claim, { $set: { 'data.sent_at': new Date() }, $unset: { 'data.sending': 1, 'data.next_attempt_at': 1 } });
+	}
+	static async sendConfirmation(user) {
+		const confirmation = await mongoose.connection.transaction(async session => {
 			const current = await User.findOneAndUpdate({ _id: user._id, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
 			Support.assert(current, 'This account is no longer available', 410);
 			Support.assert(current.email_confirm_by, 'Your email address is already confirmed', 409);
 			if (!current.email_confirmation_retained && current.email_confirm_by <= new Date()) throw new Fault(410, 'The confirmation deadline has passed. Sign in with a magic link to confirm your email address.', 'confirmation_expired');
-			const recent = await Ticket.exists({ kind: 'email-confirm', 'data.user': String(current._id), _id: { $gt: mongoose.Types.ObjectId.createFromTime(Math.floor(Date.now() / 1000) - 60) } }).session(session).read('primary');
-			Support.assert(!recent, 'A confirmation email was just sent. Wait a minute before sending another.', 429);
-			await Ticket.create([{ hash: Support.hash(token), kind: 'email-confirm', email: current.email, data: { user: String(current._id) }, expires: current.email_confirmation_retained ? new Date(Date.now() + Auth.confirmWindow) : current.email_confirm_by }], { session });
-			user = current;
+			const filter = { kind: 'email-confirm', 'data.user': String(current._id) };
+			const recent = await Support.transactionRead(Ticket.findOne({ ...filter, $or: [{ 'data.sent_at': { $gt: new Date(Date.now() - 60000) } }, { 'data.sending': true, 'data.next_attempt_at': { $gt: new Date() } }] }).select('data.sending').lean(), session);
+			Support.assert(!recent, recent?.data?.sending ? 'A confirmation email is being sent. Please wait.' : 'A confirmation email was just sent. Wait a minute before sending another.', 429);
+			await Ticket.updateMany({ ...filter, 'data.next_attempt_at': { $exists: true } }, { $unset: { 'data.sending': 1, 'data.next_attempt_at': 1 } }, { session });
+			return Auth.queueConfirmation(current, session);
 		});
-		await AdminSettings.send('email-confirmation', user.email, { url: Auth.origin + '/auth/confirm-email?token=' + token, name: user.name });
+		await Auth.deliverConfirmation(confirmation);
+	}
+	static async retryConfirmations() {
+		for (let index = 0; index < 25; index++) {
+			const confirmation = await mongoose.connection.transaction(async session => {
+				const now = new Date();
+				// Retire the claim but keep its link valid if SMTP accepted it before the sender disappeared.
+				const previous = await Ticket.findOneAndUpdate({ kind: 'email-confirm', 'data.next_attempt_at': { $lte: now }, 'data.attempts': { $lt: SignupNotifications.maxAttempts }, expires: { $gt: now } }, { $unset: { 'data.sending': 1, 'data.next_attempt_at': 1 } }, { sort: { 'data.next_attempt_at': 1, _id: 1 }, session, returnDocument: 'after' }).lean();
+				if (!previous) return null;
+				const user = await User.findOneAndUpdate({ _id: previous.data.user, email: previous.email, 'deletion.requested_at': null, email_confirm_by: { $ne: null }, $or: [{ email_confirm_by: { $gt: now } }, { email_confirmation_retained: true }] }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
+				if (!user) return;
+				return Auth.queueConfirmation(user, session, previous.data.attempts + 1, previous.expires);
+			});
+			if (confirmation === null) break;
+			if (confirmation) await Auth.deliverConfirmation(confirmation).catch(() => console.error('Email confirmation delivery failed'));
+		}
 	}
 	static async confirmSignup(token) {
 		let ticket, confirmed;

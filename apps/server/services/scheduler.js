@@ -10,7 +10,7 @@ import { SignupNotifications } from './signup_notifications.js';
 import { Auth } from './auth.js';
 
 export class Scheduler {
-	static start({ CronClass = Cron, cleanup = () => Libraries.cleanup(), expireTrials = () => Billing.runTrialExpiry(), restorePendingFree = () => Billing.restorePendingFree(), retryScheduledChanges = () => Billing.retryScheduledChanges(), enrollPendingUsers = () => Helpmonks.enrollPendingUsers(), reconcileSignupNotifications = () => SignupNotifications.reconcile(message => Auth.mail.sendMail(message)), reconcileWhiteLabel = () => WhiteLabel.reconcile(), purgeAccounts = () => AdminAccounts.recover(), expireUnconfirmed = () => AdminAccounts.expireUnconfirmed(), syncProductUpdates = () => ProductUpdates.syncProductUpdates(), productUpdatesEnabled = ProductUpdates.enabled(), logger = console } = {}) {
+	static start({ CronClass = Cron, cleanup = () => Libraries.cleanup(), expireTrials = () => Billing.runTrialExpiry(), restorePendingFree = () => Billing.restorePendingFree(), retryScheduledChanges = () => Billing.retryScheduledChanges(), enrollPendingUsers = () => Helpmonks.enrollPendingUsers(), retryConfirmations = () => Auth.retryConfirmations(), reconcileSignupNotifications = () => SignupNotifications.reconcile(message => Auth.mail.sendMail(message)), reconcileWhiteLabel = () => WhiteLabel.reconcile(), purgeAccounts = () => AdminAccounts.recover(), expireUnconfirmed = () => AdminAccounts.expireUnconfirmed(), syncProductUpdates = () => ProductUpdates.syncProductUpdates(), productUpdatesEnabled = ProductUpdates.enabled(), logger = console } = {}) {
 		let running = false;
 		const cleanupJob = new CronClass('30 2 * * *', { protect: true }, async () => {
 			if (running) return;
@@ -34,6 +34,7 @@ export class Scheduler {
 			try { const summary = await enrollPendingUsers(); if (summary.checked) logger.log(`Helpmonks signup sequence complete: enrolled ${summary.enrolled}, retrying ${summary.retrying}, failed ${summary.failed}`); } catch (error) { recordException(error); logger.error(`Helpmonks signup sequence failed: ${error.message}`); }
 		});
 		const signupNotificationJob = new CronClass('* * * * *', { protect: true }, async () => {
+			try { await retryConfirmations(); } catch (error) { recordException(error); logger.error('Email confirmation reconciliation failed'); }
 			try { const summary = await reconcileSignupNotifications(); if (summary.checked) logger.log(`Signup notifications complete: sent ${summary.sent}, retrying ${summary.retrying}, failed ${summary.failed}`); } catch (error) { recordException(error); logger.error(`Signup notification reconciliation failed: ${error.message}`); }
 		});
 		const whiteLabelJob = new CronClass('*/5 * * * *', { protect: true }, async () => {

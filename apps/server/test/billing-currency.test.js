@@ -302,3 +302,12 @@ test('reviewed plan, seats and billing revision must still match before a subscr
 		await assert.rejects(Billing.change(account._id, { version, plan: 'pro', seats: 3 }, { stripe }), { code: 'billing_changed', status: 409 });
 	}
 });
+
+test('checkout defaults only an omitted plan to Pro and rejects invalid plans before account or Stripe access', async t => {
+	Fixture.env(t, 'us');
+	const account = Fixture.account(t);
+	const stripe = { prices: { retrieve: async () => Fixture.price('pro', 'usd') }, checkout: { sessions: { create: async params => ({ id: 'cs', url: params.line_items[0].price }) } } };
+	for (const plan of ['other', 'free', '', null, ['team']]) await assert.rejects(Billing.checkout(account._id, null, { plan }, { stripe }), { status: 400, code: 'invalid_plan' });
+	assert.equal(Billing.account.mock.callCount(), 0);
+	assert.equal(await Billing.checkout(account._id, null, {}, { stripe }), 'price_pro');
+});
