@@ -47,6 +47,44 @@ test('popup stays empty until search and Enter copies the arrow-selected snippet
 	assert.equal(closed, 1);
 });
 
+test('open popup follows synchronized items and clears private results and prompts on sign-out', async () => {
+	const dom = page('popup');
+	try {
+		let listener, connected = true;
+		const items = ['one', 'two'].map(id => ({ id, title: 'Test ' + id, library_id: 'mine', revision: 1 }));
+		dom.window.close = () => {};
+		globalThis.chrome = { storage: { onChanged: { addListener(callback) { listener = callback; } } }, runtime: { openOptionsPage: async () => {}, sendMessage: async message => {
+			if (message.type === 'prepare') return { ok: true, value: { item: items[1], rendered: { text: 'private', fields: ['name'] } } };
+			return { ok: true, value: message.type === 'snapshot' ? { items } : { connected } };
+		} } };
+		await import('../dist/popup.js?ui=' + randomUUID()); await tick();
+		const search = document.querySelector('#search');
+		search.value = 'test'; search.dispatchEvent(new dom.window.Event('input'));
+		search.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowDown' }));
+		for (const item of items) {
+			const button = document.createElement('button');
+			Object.assign(button.dataset, { aiResult: '', snippet: item.id, library: item.library_id, revision: item.revision });
+			document.querySelector('[data-ai-results]').append(button);
+		}
+		const retained = document.querySelector('#result-two');
+		document.querySelector('#result-one .detail').click();
+		search.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowDown' }));
+		listener({ items: { newValue: [items[1], { ...items[0], id: 'three' }] } }, 'local');
+		await tick();
+		assert.equal(search.value, 'test'); assert.equal(search.getAttribute('aria-activedescendant'), 'result-two');
+		assert.deepEqual([...document.querySelectorAll('[data-ai-result]')].map(row => row.dataset.snippet), ['two']);
+		assert.equal(document.querySelector('#result-two'), retained); assert.equal(document.querySelector('#result-one'), null); assert.ok(document.querySelector('#result-three'));
+		assert.doesNotMatch(document.querySelector('#results').textContent, /private/);
+		document.querySelector('#result-two .result-summary').click(); await tick();
+		assert.equal(document.querySelector('#copy-prompt').hidden, false);
+		connected = false;
+		listener({ tokens: { oldValue: { account: 'a' } } }, 'local');
+		await tick();
+		assert.equal(search.value, ''); assert.equal(document.querySelector('#results').childElementCount, 0);
+		assert.equal(document.querySelector('#signed-in').hidden, true); assert.equal(document.querySelector('#copy-prompt').childElementCount, 0);
+	} finally { dom.window.close(); }
+});
+
 test('signed-out popup opens the options page', async () => {
 	const dom = page('popup');
 	let opened = 0;

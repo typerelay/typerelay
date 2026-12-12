@@ -80,7 +80,7 @@ async function notice(message) {
 	} catch { /* The page can still use its unchanged field when a notice cannot load. */ }
 }
 
-async function promptFields(fields, variables, editor) {
+async function promptFields(fields, variables, editor, saved) {
 	const host = document.createElement('div');
 	host.style.position = 'fixed';
 	host.style.zIndex = '2147483647';
@@ -98,8 +98,14 @@ async function promptFields(fields, variables, editor) {
 	(editor.closest('dialog, [role="dialog"], [aria-modal="true"]') || document.documentElement).append(host);
 	try {
 		const { promptFields } = await import(chrome.runtime.getURL('prompt.js'));
+		if (document.activeElement !== editor || !document.hasFocus()) return null;
 		return await promptFields(shadow, fields, variables);
-	} finally { host.remove(); promptOpen = false; }
+	} finally {
+		const focused = document.activeElement === host && document.hasFocus();
+		host.remove();
+		promptOpen = false;
+		if (focused && editor.isConnected) restore(editor, selectionFor(editor) || saved);
+	}
 }
 
 function insert(editor, saved, expected, erase, rendered, rich) {
@@ -158,11 +164,11 @@ async function expand(editor, saved, match, expected, erase) {
 	requireSupported(preview.rendered);
 	if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 	const fields = preview.rendered.fields || [];
-	const values = fields.length ? await promptFields(fields, preview.rendered.variables, editor) : {};
-	if (values === null) { if (editor.isConnected && saved) restore(editor, selectionFor(editor) || saved); return; }
+	const values = fields.length ? await promptFields(fields, preview.rendered.variables, editor, saved) : {};
+	if (values === null) return;
 	const result = await prepare(values, false);
 	requireSupported(result.rendered);
-	if (!fields.length && (document.activeElement !== editor || !document.hasFocus())) throw new Error('The original field lost focus; abbreviation left unchanged');
+	if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 	insert(editor, saved, expected, erase, result.rendered, result.item.content.type === 'rich_text');
 	await send({ type: 'usage', event: { event_id: crypto.randomUUID(), identity: result.statisticsIdentity, library: result.item.library_id, snippet: result.item.id, shared: result.item.shared, action: 'insert', client: 'extension', occurred_at: new Date().toISOString(), characters: Math.max(0, (result.rendered.characters ?? [...result.rendered.text].length) - erase) } }).catch(() => undefined);
 }

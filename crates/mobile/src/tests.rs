@@ -11,7 +11,7 @@ impl Fixture {
         Self { private, shared, library: "0123456789abcdef01234567".into() }
     }
     fn call(&self, request: Value) -> Result<Value> { Mobile::dispatch(self.private.path(), self.shared.path(), &request) }
-    fn edit(&self, revision: i64, text: &str) -> Result<Value> { self.call(json!({"action":"save","operation_id":format!("save-operation-{revision}"),"library":self.library,"id":"snippet-one","record_revision":revision,"entry":Match{trigger:"hello".into(),replace:text.into(),..Default::default()}})) }
+    fn edit(&self, revision: i64, text: &str) -> Result<Value> { self.call(json!({"action":"save","destination_audience":"personal","operation_id":format!("save-operation-{revision}"),"library":self.library,"id":"snippet-one","record_revision":revision,"entry":Match{trigger:"hello".into(),replace:text.into(),..Default::default()}})) }
 }
 
 #[test]
@@ -134,6 +134,18 @@ fn suspended_keyboard_stays_empty_when_app_reads_state() {
 }
 
 #[test]
+fn invalid_answers_can_reopen_the_keyboard_fields_with_multiline_metadata() {
+    let content = json!({"version":1,"type":"template","text":"{{name}} {{notes}}","variables":{"name":{},"notes":{"multiline":true}}});
+    let preview = |values: Value| Mobile::render(&content, &json!({"preview":true,"values":values}), BTreeMap::new());
+    assert!(preview(json!({"name":"one\ntwo"})).is_err());
+    let retry = preview(json!({})).unwrap();
+    assert_eq!(retry["fields"], json!(["name", "notes"]));
+    assert_eq!(retry["template"]["variables"]["name"]["multiline"], false);
+    assert_eq!(retry["template"]["variables"]["notes"]["multiline"], true);
+    assert!(preview(json!({"name":"one","notes":"two\nthree"})).is_ok());
+}
+
+#[test]
 fn keyboard_renderer_shares_template_validation_and_retains_action_limits() {
     let content = json!({"version":1,"type":"template","text":"Hi {{name}}{{key:enter}}","variables":{"name":{"required":true}}});
     assert!(Mobile::render(&content, &json!({}), BTreeMap::new()).is_err());
@@ -149,7 +161,7 @@ fn rich_assets_are_shared_without_credentials_and_removed_after_revocation() {
     let fixture = Fixture::new();
     let metadata = fixture.call(json!({"action":"asset_import","base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="})).unwrap();
     let id = metadata["id"].as_str().unwrap();
-    fixture.call(json!({"action":"save","operation_id":"rich-save-operation","library":fixture.library,"id":"snippet-one","record_revision":1,"entry":Match{trigger:"hello".into(),replace:format!("**Hello**\n\n![dot](typerelay-asset:{id})"),kind:"rich_text".into(),..Default::default()}})).unwrap();
+    fixture.call(json!({"action":"save","destination_audience":"personal","operation_id":"rich-save-operation","library":fixture.library,"id":"snippet-one","record_revision":1,"entry":Match{trigger:"hello".into(),replace:format!("**Hello**\n\n![dot](typerelay-asset:{id})"),kind:"rich_text".into(),..Default::default()}})).unwrap();
     let snapshot = fixture.call(json!({"action":"keyboard"})).unwrap();
     let output = fixture.call(json!({"action":"keyboard_render","generation":snapshot["generation"],"library":fixture.library,"id":"snippet-one"})).unwrap();
     assert!(!output["html"].as_str().unwrap().contains("data:image/"));
@@ -166,7 +178,7 @@ fn rich_assets_are_shared_without_credentials_and_removed_after_revocation() {
 #[test]
 fn lost_native_response_replays_the_same_local_save_once() {
     let fixture = Fixture::new();
-    let request = json!({"action":"save","operation_id":"stable-native-operation","library":fixture.library,"entry":Match{trigger:"new".into(),replace:"New snippet".into(),..Default::default()}});
+    let request = json!({"action":"save","destination_audience":"personal","operation_id":"stable-native-operation","library":fixture.library,"entry":Match{trigger:"new".into(),replace:"New snippet".into(),..Default::default()}});
     let result = fixture.call(request.clone()).unwrap();
     assert_eq!(fixture.call(request.clone()).unwrap(), result);
     let db = Database::open(fixture.private.path()).unwrap();
@@ -179,7 +191,7 @@ fn lost_native_response_replays_the_same_local_save_once() {
 #[test]
 fn rejected_save_rolls_back_record_outbox_and_acknowledgement() {
     let fixture = Fixture::new();
-    let request = json!({"action":"save","operation_id":"rejected-native-operation","library":fixture.library,"entry":Match{trigger:"hello".into(),replace:"Collision".into(),..Default::default()}});
+    let request = json!({"action":"save","destination_audience":"personal","operation_id":"rejected-native-operation","library":fixture.library,"entry":Match{trigger:"hello".into(),replace:"Collision".into(),..Default::default()}});
     assert!(fixture.call(request).is_err());
     let db = Database::open(fixture.private.path()).unwrap();
     assert!(db.pending().unwrap().is_empty());
@@ -461,7 +473,7 @@ fn same_named_libraries_keep_distinct_editors_for_create_update_and_delete() {
     assert_eq!(libraries.len(), 2);
     assert_eq!(libraries[0]["name"], "Team");
     assert_eq!(libraries[1]["name"], format!("Team [{second}]"));
-    let mut save = json!({"action":"save","operation_id":"new-team-snippet","library":second,"entry":Match{trigger:"new".into(),replace:"Private".into(),..Default::default()}});
+    let mut save = json!({"action":"save","destination_audience":"personal","operation_id":"new-team-snippet","library":second,"entry":Match{trigger:"new".into(),replace:"Private".into(),..Default::default()}});
     let saved = fixture.call(save.clone()).unwrap();
     assert_eq!(saved["library"], second);
     save["id"] = saved["id"].clone();
@@ -507,14 +519,25 @@ fn a_downgraded_draft_can_save_a_fresh_copy_while_its_source_is_readable() {
     let draft = json!({"editing":{"id":"snippet-one","library":fixture.library},"fields":{"replace":"Local draft"}});
     fixture.call(json!({"action":"draft","draft":draft})).unwrap();
     assert!(fixture.edit(1, "Local draft").is_err());
-    let mut request = json!({"action":"save","operation_id":"draft-copy-operation","library":destination,"source_library":fixture.library,"entry":Match{replace:"Local draft".into(),..Default::default()}});
+    let mut request = json!({"action":"save","destination_audience":"personal","operation_id":"draft-copy-operation","library":destination,"source_library":fixture.library,"entry":Match{replace:"Local draft".into(),..Default::default()}});
+    let shared = json!({"_id":destination,"name":"Personal","revision":2,"shared":true,"audience":"team-a","state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]});
+    db.apply(&json!({"libraries":[shared],"accessible":[fixture.library,destination],"protocol":6,"cursor":3}), None).unwrap();
+    for audience in ["personal", "team-b"] {
+        request["destination_audience"] = json!(audience);
+        assert!(fixture.call(request.clone()).unwrap_err().to_string().contains("sharing changed"));
+        assert!(db.pending().unwrap().is_empty());
+        assert!(db.records(destination).unwrap().is_empty());
+        assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["draft"], draft);
+    }
+    request["destination_audience"] = json!("team-a");
     let copy = fixture.call(request.clone()).unwrap();
     assert_ne!(copy["id"], "snippet-one");
     assert_eq!(copy["library"], destination);
+    assert_eq!(db.pending().unwrap()[0].1["body"]["destination_audience"], "team-a");
     assert_eq!(db.records(&fixture.library).unwrap()[0]["content"]["text"], "Hello");
     assert_eq!(fixture.call(request.clone()).unwrap(), copy);
     request["operation_id"] = json!("second-copy-operation");
-    db.apply(&json!({"libraries":[],"accessible":[destination],"protocol":6,"cursor":3}), None).unwrap();
+    db.apply(&json!({"libraries":[],"accessible":[destination],"protocol":6,"cursor":4}), None).unwrap();
     assert!(fixture.call(request).unwrap_err().to_string().contains("no longer readable"));
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["draft"], draft);
 }

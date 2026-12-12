@@ -3,4 +3,4 @@ label.mobile-field.mb-3
 	select(data-review-destination required)
 		option(value="" selected disabled)
 		each library in libraries
-			option(value=library._id)= library.name + (library.shared ? ' · Shared' : ' · Personal')
+			option(value=library._id data-audience=library.audience)= library.name + (library.shared ? ' · Shared' : ' · Personal')

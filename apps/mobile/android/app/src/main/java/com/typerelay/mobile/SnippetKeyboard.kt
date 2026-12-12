@@ -64,7 +64,10 @@ class SnippetKeyboard: InputMethodService() {
 	private var anchorValid = false
 	private var lastSelectionStart = -1
 	private var lastSelectionEnd = -1
+	private var returnKey: Button? = null
+	private val returnTitle: String get() = if (mode == KeyboardMode.FIELD_EDITING && editingField?.third == false) "Done" else "Return"
 	private var mode = KeyboardMode.TYPING
+		set(value) { field = value; returnKey?.text = returnTitle }
 	private var browseAll = false
 	private var previewReturnMode = KeyboardMode.TYPING
 	private var shifted = false
@@ -166,11 +169,14 @@ class SnippetKeyboard: InputMethodService() {
 			keys.addView(row)
 		}
 		val controls = LinearLayout(this)
-		val controlKeys = if (numbers) listOf<Pair<Pair<String, Float>, () -> Unit>>(Pair("ABC", 1.4f) to { numbers = false; drawKeys() }, Pair("Space", 4f) to { type(" ") }, Pair("Delete", 1.4f) to { erase() }, Pair("Return", 1.4f) to { type("\n") }) else listOf(Pair("?123", 1.4f) to { numbers = true; shifted = false; drawKeys() }, Pair(",", 1f) to { type(",") }, Pair("Space", 4f) to { type(" ") }, Pair(".", 1f) to { type(".") }, Pair("Return", 1.4f) to { type("\n") })
+		val controlKeys = if (numbers) listOf<Pair<Pair<String, Float>, () -> Unit>>(Pair("ABC", 1.4f) to { numbers = false; drawKeys() }, Pair("Space", 4f) to { type(" ") }, Pair("Delete", 1.4f) to { erase() }) else listOf(Pair("?123", 1.4f) to { numbers = true; shifted = false; drawKeys() }, Pair(",", 1f) to { type(",") }, Pair("Space", 4f) to { type(" ") }, Pair(".", 1f) to { type(".") })
 		for ((definition, action) in controlKeys) controls.addView(key(definition.first, true, action), keyParams(definition.second))
+		returnKey = key(returnTitle, true) { type("\n") }
+		controls.addView(returnKey, keyParams(1.4f))
 		keys.addView(controls)
 	}
 	private fun type(text: String) {
+		if (mode == KeyboardMode.FIELD_EDITING && text == "\n" && editingField?.third == false) return showPreview()
 		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { if (mode == KeyboardMode.SEARCH && text == "\n") return; val field = activeField ?: search; val (start, end) = KeyboardSelection.range(field.text, field.selectionStart, field.selectionEnd); field.text.replace(start, end, text); return }
 		val connection = currentInputConnection ?: return
 		if (text == "\n") { val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE; if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) connection.performEditorAction(action) else connection.commitText("\n", 1) }
@@ -256,13 +262,21 @@ class SnippetKeyboard: InputMethodService() {
 		try { val rendered = render(true); if ((rendered.optJSONArray("fields")?.length() ?: 0) > 0 || rendered.has("html") || (rendered.optJSONArray("assets")?.length() ?: 0) > 0 || keyActions(rendered).isNotEmpty()) showPreview() else insert(false) }
 		catch (error: Exception) { if (!clearStaleSelection(error)) { status.text = error.message ?: "This snippet could not be rendered."; status.visibility = View.VISIBLE } }
 	}
-	private fun render(preview: Boolean): JSONObject = NativeCore.execute(this, JSONObject().put("action", "keyboard_render").put("generation", snapshot.getString("generation")).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("values", values).put("preview", preview), true).getJSONObject("data")
+	private fun render(preview: Boolean, answers: JSONObject = values): JSONObject = NativeCore.execute(this, JSONObject().put("action", "keyboard_render").put("generation", snapshot.getString("generation")).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("values", answers).put("preview", preview), true).getJSONObject("data")
 	private fun keyActions(rendered: JSONObject): String = listOfNotNull("Enter".takeIf { rendered.optInt("enter_actions") > 0 }, "Tab".takeIf { rendered.optInt("tab_actions") > 0 }).joinToString(" and ")
 	private fun previewText(rendered: JSONObject): String {
 		val source = rendered.optString("text"); val cursor = rendered.optJSONObject("cursor")
 		if (cursor != null) return source.substring(0, cursor.getInt("utf16")) + "▏ [Cursor position]" + source.substring(cursor.getInt("utf16"))
 		val steps = rendered.optJSONArray("steps") ?: return source
 		return (0 until steps.length()).joinToString("") { index -> val step = steps.getJSONObject(index); when (step.optString("kind")) { "enter" -> "⏎ [Enter key]"; "tab" -> "⇥ [Tab key]"; else -> step.optString("text") } }
+	}
+	private fun showFields(rendered: JSONObject) {
+		val definitions = rendered.optJSONObject("variables") ?: rendered.optJSONObject("template")?.optJSONObject("variables") ?: JSONObject(); val fields = rendered.optJSONArray("fields") ?: JSONArray()
+		for (index in 0 until fields.length()) {
+			val name = fields.getString(index); val definition = definitions.optJSONObject(name) ?: JSONObject(); val label = definition.optString("label").ifEmpty { name }
+			if (!values.has(name)) values.put(name, definition.optString("default"))
+			overlayBody.addView(button("$label: ${values.optString(name)}") { showFieldEditing(name, label, definition.optBoolean("multiline")) }, LinearLayout.LayoutParams(-1, dp(48)))
+		}
 	}
 	private fun showPreview(message: String? = null, messageIsError: Boolean = true) {
 		val record = selected ?: return showTyping()
@@ -271,12 +285,8 @@ class SnippetKeyboard: InputMethodService() {
 		prepareOverlay(title) { if (previewReturnMode == KeyboardMode.SEARCH) showSearch(browseAll, false) else showTyping() }
 		previewScroll = ScrollView(this).apply { isFillViewport = true; addView(overlayBody) }
 		try {
-			val rendered = render(true); val definitions = rendered.optJSONObject("variables") ?: rendered.optJSONObject("template")?.optJSONObject("variables") ?: JSONObject(); val fields = rendered.optJSONArray("fields") ?: JSONArray()
-			for (index in 0 until fields.length()) {
-				val name = fields.getString(index); val definition = definitions.optJSONObject(name) ?: JSONObject(); val label = definition.optString("label").ifEmpty { name }
-				if (!values.has(name)) values.put(name, definition.optString("default"))
-				overlayBody.addView(button("$label: ${values.optString(name)}") { showFieldEditing(name, label, definition.optBoolean("multiline")) }, LinearLayout.LayoutParams(-1, dp(48)))
-			}
+			val rendered = render(true)
+			showFields(rendered)
 			if (message != null) overlayBody.addView(TextView(this).apply { text = message; setTextColor(if (messageIsError) Color.RED else palette.muted); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setPadding(dp(8), dp(4), dp(8), dp(4)) })
 			overlayBody.addView(TextView(this).apply { text = previewText(rendered); setTextColor(palette.text); setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setPadding(dp(8), dp(8), dp(8), dp(8)) })
 			val keys = keyActions(rendered); val supported = keys.isEmpty()
@@ -298,13 +308,14 @@ class SnippetKeyboard: InputMethodService() {
 			overlayFooter.addView(insert, LinearLayout.LayoutParams(0, dp(48), 1.4f))
 		} catch (error: Exception) {
 			if (clearStaleSelection(error)) return
+			runCatching { render(true, JSONObject()) }.getOrNull()?.let { showFields(it) }
 			overlayBody.addView(TextView(this).apply { text = error.message ?: "This snippet could not be rendered."; setTextColor(palette.text); setPadding(dp(8), dp(8), dp(8), dp(8)) })
 			overlayFooter.addView(button("Cancel") { values = JSONObject(); showTyping() }, LinearLayout.LayoutParams(-1, dp(48)))
 		}
 		overlayLayer.addView(previewScroll, LinearLayout.LayoutParams(-1, 0, 1f)); overlayLayer.addView(overlayFooter)
 	}
 	private fun showFieldEditing(name: String, label: String, multiline: Boolean) {
-		mode = KeyboardMode.FIELD_EDITING; editingField = Triple(name, label, multiline); typingLayer.visibility = View.VISIBLE; overlayLayer.visibility = View.GONE; searchPanel.visibility = View.GONE; stripRow.visibility = View.VISIBLE; candidateStrip.removeAllViews(); candidateScroll.visibility = View.VISIBLE; status.visibility = View.GONE
+		editingField = Triple(name, label, multiline); mode = KeyboardMode.FIELD_EDITING; typingLayer.visibility = View.VISIBLE; overlayLayer.visibility = View.GONE; searchPanel.visibility = View.GONE; stripRow.visibility = View.VISIBLE; candidateStrip.removeAllViews(); candidateScroll.visibility = View.VISIBLE; status.visibility = View.GONE
 		val field = input(label).apply { isSingleLine = !multiline; setText(values.optString(name)); setSelection(text.length); addTextChangedListener(object: android.text.TextWatcher { override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}; override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { values.put(name, s.toString()) }; override fun afterTextChanged(s: android.text.Editable?) {} }) }
 		candidateStrip.addView(TextView(this).apply { text = label; setTextColor(palette.text); gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, dp(8), 0) }, LinearLayout.LayoutParams(-2, dp(44)))
 		candidateStrip.addView(field, LinearLayout.LayoutParams(dp(220), dp(44))); activeField = field; field.requestFocus()

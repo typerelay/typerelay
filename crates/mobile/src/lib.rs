@@ -215,6 +215,7 @@ impl Mobile {
                     ensure!(source["state"] == "active" && source["permissions"]["read"] == true, "The draft library is no longer readable.");
                 }
                 let file = db.editor_id(Self::text(request, "library")?)?;
+                ensure!(request["destination_audience"] == Database::audience(&db.library(&file.id)?), "Library sharing changed. Your draft is kept. Reopen it to review the destination.");
                 let index = if let Some(id) = request["id"].as_str() { Some(file.ids.iter().position(|existing| existing == id).context("Snippet is no longer available")?) } else { None };
                 if let Some(index) = index { let record = db.records(&file.id)?.into_iter().find(|record| record["id"] == file.ids[index]).context("Snippet no longer exists")?; ensure!(record["revision"] == request["record_revision"], "This snippet changed. Your draft is kept; save as a new snippet to keep both versions."); }
                 let entry: Match = serde_json::from_value(request["entry"].clone())?;
@@ -349,6 +350,7 @@ impl Mobile {
             library["records"] = json!(db.effective_records(id)?.into_iter().filter(|record| record["state"] == "active").map(|mut record| { record["abbreviation_collision"]=json!(collisions.contains(record["effective_trigger"].as_str().unwrap_or(""))); record }).collect::<Vec<_>>());
             library["name"] = json!(file.name);
             library["editor_revision"] = json!(file.revision);
+            library["audience"] = json!(Database::audience(&library));
             library["synced"] = json!(synced);
             libraries.push(library);
         }

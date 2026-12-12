@@ -16,7 +16,7 @@ test('template answers preserve names inherited by ordinary JavaScript objects',
   assert.equal(JSON.stringify(await pending), JSON.stringify(Object.fromEntries(fields.map(name => [name, `Answer for ${name}`]))));
  } finally { dom.window.close(); }
 });
-for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'Escape']) test(`template ${action} retains focus ${dialog ? 'inside a Bootstrap modal' : 'on an ordinary page'}`, async () => {
+for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'Escape', 'change focus']) test(`template ${action} retains focus ${dialog ? 'inside a Bootstrap modal' : 'on an ordinary page'}`, async () => {
  const markup = dialog ? '<div id="dialog" class="modal" role="dialog" tabindex="-1"><div class="modal-dialog"><div class="modal-content"><textarea></textarea></div></div></div>' : '<textarea></textarea>';
  const dom = new JSDOM(markup, { url: 'https://example.test', runScripts: 'outside-only' });
  try {
@@ -27,10 +27,12 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
   let keydown; const listen = document.addEventListener.bind(document);
   document.addEventListener = (type, handler, ...args) => { if (type === 'keydown') keydown = handler; listen(type, handler, ...args); };
   const item = { id: 'one', library_id: 'library', trigger: 'brb', content: { type: 'template' } };
+  let finish;
   window.realPromptFields = promptFields;
   window.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { getURL: name => name, onMessage: { addListener() {} }, sendMessage: async message => {
    if (message.type === 'snapshot') return { ok: true, value: { items: [item], prefix: ';' } };
    if (message.type === 'match') return { ok: true, value: { trigger: item.trigger, erase: 4 } };
+   if (message.type === 'prepare' && !message.preview && action === 'change focus') await new Promise(resolve => { finish = resolve; });
    if (message.type === 'prepare') return { ok: true, value: { item, rendered: { fields: message.preview ? ['name'] : [], variables: {}, text: message.preview ? 'Hello [name]' : 'Hello ' + message.values.name } } };
    return { ok: true, value: { items: [], verified: true } };
   } } };
@@ -47,11 +49,18 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
   const host = shadow.host; const field = shadow.querySelector('input');
   assert.equal(host.shadowRoot, null); assert.equal(host.parentElement, dialog ? document.querySelector('#dialog') : document.documentElement);
   assert.equal(shadow.activeElement, field); assert.equal(document.activeElement, host);
-  if (action === 'submit') { field.value = 'Ada'; shadow.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); }
+  if (action === 'submit' || action === 'change focus') { field.value = 'Ada'; shadow.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); }
   else if (action === 'cancel') shadow.querySelector('[data-cancel]').click();
   else field.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   await tick();
-  assert.equal(host.isConnected, false); assert.equal(document.activeElement, editor); assert.equal(editor.value, action === 'submit' ? 'Hello Ada' : ';brb');
+  assert.equal(host.isConnected, false); assert.equal(document.activeElement, editor);
+  if (action === 'change focus') {
+   const other = document.createElement('input'); editor.after(other); other.focus();
+   finish(); await tick();
+   assert.equal(document.activeElement, other); assert.equal(editor.value, ';brb'); assert.equal(other.value, '');
+   return;
+  }
+  assert.equal(editor.value, action === 'submit' ? 'Hello Ada' : ';brb');
   if (action !== 'submit') { assert.equal(editor.selectionStart, 4); assert.equal(editor.selectionEnd, 4); }
  } finally { dom.window.close(); }
 });

@@ -42,6 +42,19 @@ test('updating a focused row preserves its initiating control', () => {
  assert.equal(fixture.dom.window.document.activeElement.dataset.use, 'one'); fixture.dom.window.close();
 });
 
+test('synced rows move into snapshot order without losing focused controls or unchanged nodes', () => {
+ const fixture = new Fixture();
+ try {
+  fixture.update(); const [one, two] = fixture.list.children;
+  const edit = two.querySelector('[data-swipe-side]'); edit.focus();
+  const library = fixture.libraries[0]; const [a, b] = library.records;
+  library.records = [{ ...a, id: 'three' }, b, a]; fixture.update();
+  assert.deepEqual([...fixture.list.children].map(row => row.dataset.key), ['library:three', 'library:two', 'library:one']);
+  assert.equal(fixture.list.children[1], two); assert.equal(fixture.list.children[2], one);
+  assert.equal(fixture.dom.window.document.activeElement, edit);
+ } finally { fixture.dom.window.close(); }
+});
+
 test('body-mounted SweetAlert toasts and dialogs use all four safe-area insets', async () => {
  const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
  const dom = new JSDOM('<body><div class="swal2-container swal2-top-end"></div><div class="swal2-container swal2-center"></div></body>');
@@ -274,11 +287,11 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
  const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div><div id="form-modal"><div id="editor-content"></div></div>', { runScripts: 'outside-only' });
  try {
   const methods = method('$(', 'toggleAnchoredMenu') + method('library(', 'configureEditor') + method('async persistDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrashCount') + method('async finishEditorClose', 'restoreLoginServer') + method('reviewDestination', 'showSettings');
-  const library = { _id: 'library', name: 'Team', editor_revision: 3, permissions: { read: true, edit: true } };
-  const other = { ...library, _id: 'other', name: 'Other team', shared: true, permissions: { ...library.permissions } };
+  const library = { _id: 'library', name: 'Team', audience: 'personal', editor_revision: 3, permissions: { read: true, edit: true } };
+  const other = { ...library, _id: 'other', name: 'Other team', shared: true, audience: 'team-a', permissions: { ...library.permissions } };
   dom.window.Auth = { version: 1, assert: version => assert.equal(version, 1) };
   const snippet = { id: 'snippet', revision: 2, content: { type: 'plain_text', text: 'Current' } };
-  let saved = { editing: { operation_id: 'existing', library: 'library', id: 'snippet', record_revision: 1 }, fields: { replace: 'Draft A' } };
+  let saved = { editing: { operation_id: 'existing', library: 'library', destination_audience: 'personal', id: 'snippet', record_revision: 1 }, fields: { replace: 'Draft A' } };
   const prompts = []; let confirm = false; let job; const requests = [];
   dom.window.Swal = { fire: async options => { prompts.push(options.title); return { isConfirmed: confirm }; } };
   dom.window.Native = { call: async (action, data) => {
@@ -324,6 +337,12 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
   app.$('detail-content').querySelector('[data-restore]').click(); await job;
   await app.finishEditorClose();
   assert.equal(saved.editing.library, 'other');
+  assert.equal(saved.editing.destination_audience, 'team-a');
+  assert.equal(app.$('edit-library').selectedOptions[0].textContent, 'Other team · Shared');
+  other.audience = 'team-b'; confirm = false; app.state.draft = saved;
+  await app.openEditor(other, undefined, saved);
+  assert.equal(prompts.at(-1), 'Review library sharing');
+  assert.equal(saved.editing.destination_audience, 'team-a');
   const dismiss = app.$('detail-content').querySelector('[data-dismiss-recovery]');
   confirm = false; dismiss.click(); await job;
   assert.equal(requests.length, 0);
@@ -408,7 +427,7 @@ test('a reader can view a saved draft and explicitly open a fresh copy in an edi
   const state = { libraries: [
    { _id: 'source', name: 'Source', permissions: { read: true, edit: false } },
    { _id: 'shared', name: 'Shared editable', shared: true, permissions: { read: true, edit: true } },
-   { _id: 'mine', name: 'Personal', editor_revision: 7, permissions: { read: true, edit: true } },
+   { _id: 'mine', name: 'Personal', audience: 'personal', editor_revision: 7, permissions: { read: true, edit: true } },
   ], draft: { editing: { id: 'original', library: 'source', revision: 1, record_revision: 5, operation_id: 'original-operation' }, fields: { title: 'Draft', trigger: 'short', replace: 'Unsaved <text>', 'edit-library': 'source' }, variables: { name: { required: true } } } };
   const [original] = state.libraries; const attempts = [];
   let job;
@@ -428,9 +447,16 @@ test('a reader can view a saved draft and explicitly open a fresh copy in an edi
   save.click(); await job; assert.equal(attempts.length, 0);
   assert.equal(dom.window.document.activeElement, select);
   select.value = 'mine';
+  Object.assign(state.libraries[2], { shared: true, audience: 'team-a' });
+  save.click(); await assert.rejects(job, /sharing changed/);
+  assert.equal(attempts.length, 0);
+  const updated = app.$('detail-content').querySelector('[data-review-destination]');
+  assert.equal(updated.value, ''); assert.equal(updated.options[2].textContent, 'Personal · Shared');
+  updated.value = 'mine';
   save.click(); await job;
   const [destination, snippet, copy, operation] = attempts[0];
   assert.equal(destination._id, 'mine'); assert.equal(snippet, undefined);
+  assert.equal(copy.editing.destination_audience, 'team-a');
   assert.equal(copy.editing.source_library, 'source'); assert.equal(copy.editing.revision, 7); assert.equal(copy.editing.id, undefined); assert.equal(copy.editing.record_revision, undefined);
   assert.notEqual(copy.editing.operation_id, operation); assert.equal(operation, state.draft.editing.operation_id);
   assert.equal(copy.fields.trigger, ''); assert.equal(copy.fields['edit-library'], 'mine'); assert.equal(copy.fields.replace, state.draft.fields.replace); assert.equal(copy.variables, state.draft.variables);
