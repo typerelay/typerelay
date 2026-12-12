@@ -107,13 +107,24 @@ impl Mobile {
         let result = match action {
             "state" => Self::state(&db)?,
             "bind" | "check_binding" => {
-                let identity = json!({"server":Self::text(request,"server")?,"account":Self::text(request,"account")?});
+                let user = Self::text(request, "user")?;
+                ensure!(!user.is_empty(), "Missing user");
+                let identity = json!({"server":Self::text(request,"server")?,"account":Self::text(request,"account")?,"user":user});
                 let transaction = db.connection.unchecked_transaction()?;
-                if let Some(previous) = db.meta("mobile_identity")? { ensure!(previous == identity, "Sign out before switching accounts; pending drafts belong to the previous account."); }
-                else {
+                if let Some(previous) = db.meta("mobile_identity")? {
+                    ensure!(previous["server"] == identity["server"] && previous["account"] == identity["account"], "Sign out before switching accounts; pending drafts belong to the previous account.");
+                    if previous.get("user").is_none() {
+                        // Never assign a legacy cache to a new login on account membership alone.
+                        let synced = db.meta("statistics_identity")?.unwrap_or(Value::Null);
+                        let verified = if synced["user"].is_string() { synced["account"] == identity["account"] && synced["user"] == user } else { action == "check_binding" && request["legacy_refresh"] == true };
+                        ensure!(verified, "Reconnect with the original user to verify this device. Your drafts are preserved.");
+                    } else {
+                        ensure!(previous["user"] == user, "Sign out before switching users. Your drafts belong to the original user.");
+                    }
+                } else {
                     ensure!(action == "bind", "Sign in again to connect this device.");
-                    db.set_meta("mobile_identity", &identity)?;
                 }
+                db.set_meta("mobile_identity", &identity)?;
                 transaction.commit()?;
                 if signed_out { fs::remove_file(marker)?; }
                 json!({})
@@ -125,7 +136,9 @@ impl Mobile {
                 let library_id = conflict["library"].as_str().context("Missing conflict library")?;
                 db.editable(library_id)?;
                 ensure!(matches!(request["choice"].as_str(), Some("server" | "local")), "Choose a resolution");
-                if !db.pending()?.iter().any(|(_,operation)| operation["kind"] == "resolve" && operation["conflict"] == id) {
+                if let Some((_, queued)) = db.pending()?.into_iter().find(|(_,operation)| operation["kind"] == "resolve" && operation["conflict"] == id) {
+                    ensure!(queued["body"]["choice"] == request["choice"], "A different decision is already waiting to sync.");
+                } else {
                     db.queue(&json!({"kind":"resolve","conflict":id,"library":library_id,"body":{"operation_id":Self::text(request,"operation_id")?,"choice":request["choice"],"base_revision":db.library(library_id)?["revision"]}}))?;
                 }
                 json!({"queued":true})
@@ -141,15 +154,12 @@ impl Mobile {
                 let transaction = db.connection.unchecked_transaction()?;
                 if let Some(receipt) = db.meta(&key)? {
                     ensure!(receipt["signature"] == signature, "This Trash action already completed for another item.");
-                    transaction.commit()?;
-                    Self::publish(&db, shared)?;
-                    return Ok(receipt["result"].clone());
+                } else {
+                    db.trash_action(&request["target"], trash_action)?;
+                    db.set_meta(&key, &json!({"signature":signature,"at":Self::receipt_time()}))?;
                 }
-                db.trash_action(&request["target"], trash_action)?;
-                let result = json!({"completed":true,"items":db.trash()?});
-                db.set_meta(&key, &json!({"signature":signature,"result":result,"at":Self::receipt_time()}))?;
                 transaction.commit()?;
-                result
+                json!({"completed":true,"items":db.trash()?})
             }
             "suspend" => { db.set_meta("keyboard_blocked", &json!(true))?; Self::publish(&db, shared)?; json!({}) },
             "save" => {
@@ -296,7 +306,15 @@ impl Mobile {
             libraries.push(library);
         }
         let snapshot_libraries = libraries.iter().cloned().map(|mut library| { library.as_object_mut().unwrap().remove("editor_revision"); library }).collect::<Vec<_>>();
-        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot_libraries)?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts": db.meta("conflicts")?.unwrap_or(json!([])), "draft": db.meta("mobile_draft")?, "last_failure":db.meta("last_failure")?});
+        let mut conflicts = db.meta("conflicts")?.unwrap_or(json!([]));
+        if let Some(rows) = conflicts.as_array_mut().filter(|rows| !rows.is_empty()) {
+            let mut statement = db.connection.prepare("SELECT json_extract(operation,'$.conflict'), json_extract(operation,'$.body.choice') FROM outbox WHERE json_extract(operation,'$.kind')='resolve'")?;
+            let choices = statement.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?.collect::<Result<BTreeMap<_,_>,_>>()?;
+            for row in rows {
+                if let Some(choice) = row["_id"].as_str().and_then(|id| choices.get(id)) { row["pending_choice"] = json!(choice); }
+            }
+        }
+        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot_libraries)?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts":conflicts, "draft": db.meta("mobile_draft")?, "last_failure":db.meta("last_failure")?});
         transaction.commit()?;
         Ok(result)
     }

@@ -208,8 +208,8 @@ fn failed_snapshot_reset_keeps_storage_signed_out_and_clears_other_paths() {
     stale.set_meta("mobile_identity", &json!({"server":"https://example.test","account":"old"})).unwrap();
     drop(stale);
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["libraries"], json!([]));
-    assert!(fixture.call(json!({"action":"check_binding","server":"https://example.test","account":"old"})).is_err());
-    fixture.call(json!({"action":"bind","server":"https://example.test","account":"new"})).unwrap();
+    assert!(fixture.call(json!({"action":"check_binding","user":"one","server":"https://example.test","account":"old"})).is_err());
+    fixture.call(json!({"action":"bind","user":"one","server":"https://example.test","account":"new"})).unwrap();
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["libraries"], json!([]));
     assert!(!fixture.shared.path().join("keyboard.signed-out").exists());
 }
@@ -233,9 +233,21 @@ fn trash_receipt_failure_rolls_back_and_replay_republishes() {
     assert!(fixture.call(request.clone()).is_err());
     assert_eq!(db.pending_count().unwrap(), 2);
     fs::remove_dir(&path).unwrap();
-    assert_eq!(fixture.call(request).unwrap()["items"], json!([]));
+    assert_eq!(fixture.call(request.clone()).unwrap()["items"], json!([]));
     assert_eq!(fixture.call(json!({"action":"keyboard"})).unwrap()["libraries"][0]["records"][0]["id"], "snippet-one");
     assert_eq!(db.pending_count().unwrap(), 2);
+    let receipt = db.meta("mobile-trash-restore-operation-one").unwrap().unwrap();
+    assert!(receipt.get("result").is_none());
+    let revision = db.record(&fixture.library, "snippet-one").unwrap().unwrap()["revision"].clone();
+    fixture.call(json!({"action":"delete","operation_id":"delete-operation-two","library":fixture.library,"id":"snippet-one","record_revision":revision})).unwrap();
+    let current = fixture.call(json!({"action":"trash"})).unwrap();
+    assert_eq!(current.as_array().unwrap().len(), 1);
+    assert_eq!(fixture.call(request.clone()).unwrap()["items"], current);
+    let mut legacy = receipt;
+    legacy["result"] = json!({"completed":true,"items":[]});
+    db.set_meta("mobile-trash-restore-operation-one", &legacy).unwrap();
+    assert_eq!(fixture.call(request).unwrap()["items"], current);
+    assert_eq!(db.pending_count().unwrap(), 3);
 }
 
 #[test]
@@ -260,18 +272,50 @@ fn operation_receipts_expire_after_thirty_days_but_keep_recent_idempotency() {
 #[test]
 fn identities_cannot_mix_accounts_or_server_origins() {
     let fixture = Fixture::new();
-    let request = json!({"action":"bind","server":"https://example.test","account":"account-one"});
-    let check = json!({"action":"check_binding","server":"https://example.test","account":"account-one"});
+    let request = json!({"action":"bind","user":"one","server":"https://example.test","account":"account-one"});
+    let check = json!({"action":"check_binding","user":"one","server":"https://example.test","account":"account-one"});
     assert!(fixture.call(check.clone()).is_err());
     assert_eq!(Database::open(fixture.private.path()).unwrap().meta("mobile_identity").unwrap(), None);
     fixture.call(request.clone()).unwrap();
     fixture.call(check).unwrap();
     let draft = json!({"text":"Keep my draft"});
     fixture.call(json!({"action":"draft","draft":draft})).unwrap();
-    assert!(fixture.call(json!({"action":"bind","server":"https://other.test","account":"account-one"})).is_err());
-    assert!(fixture.call(json!({"action":"bind","server":"https://example.test","account":"account-two"})).is_err());
+    assert!(fixture.call(json!({"action":"bind","user":"one","server":"https://other.test","account":"account-one"})).is_err());
+    assert!(fixture.call(json!({"action":"bind","user":"one","server":"https://example.test","account":"account-two"})).is_err());
+    for action in ["bind", "check_binding"] {
+        assert!(fixture.call(json!({"action":action,"server":"https://example.test","account":"account-one","user":"two"})).is_err());
+        assert!(fixture.call(json!({"action":action,"server":"https://example.test","account":"account-one"})).is_err());
+    }
     fixture.call(request).unwrap();
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["draft"], draft);
+}
+
+#[test]
+fn legacy_binding_requires_the_last_synced_user_or_the_existing_device_grant() {
+    for synced in [true, false] {
+        let fixture = Fixture::new();
+        let db = Database::open(fixture.private.path()).unwrap();
+        let old = json!({"server":"https://example.test","account":"team"});
+        db.set_meta("mobile_identity", &old).unwrap();
+        db.set_meta("mobile_draft", &json!({"text":"Unsaved"})).unwrap();
+        let mut expected = old.clone();
+        expected["user"] = json!("one");
+        if synced { db.set_meta("statistics_identity", &expected).unwrap(); }
+        let mut request = json!({"action":"bind","server":"https://example.test","account":"team","user":"two"});
+        assert!(fixture.call(request.clone()).is_err());
+        assert_eq!(db.meta("mobile_identity").unwrap(), Some(old));
+        request["user"] = json!("one");
+        if !synced {
+            assert!(fixture.call(request.clone()).is_err());
+            request["action"] = json!("check_binding");
+            request["legacy_refresh"] = json!(true);
+        }
+        fixture.call(request.clone()).unwrap();
+        assert_eq!(db.meta("mobile_identity").unwrap(), Some(expected));
+        request["user"] = json!("two");
+        assert!(fixture.call(request).is_err());
+        assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["draft"]["text"], "Unsaved");
+    }
 }
 
 #[test]
@@ -281,6 +325,9 @@ fn conflict_resolution_is_durable_and_duplicate_taps_do_not_queue_twice() {
     db.set_meta("conflicts", &json!([{"_id":"conflict-one","library":fixture.library}])).unwrap();
     let request = json!({"action":"resolve","id":"conflict-one","choice":"local","operation_id":"resolve-operation-one"});
     fixture.call(request.clone()).unwrap(); fixture.call(request).unwrap();
+    assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["conflicts"][0]["pending_choice"], "local");
+    let other = json!({"action":"resolve","id":"conflict-one","choice":"server","operation_id":"resolve-operation-two"});
+    assert!(fixture.call(other).unwrap_err().to_string().contains("different decision"));
     let operations = Database::open(fixture.private.path()).unwrap().pending().unwrap();
     assert_eq!(operations.len(), 1); assert_eq!(operations[0].1["kind"], "resolve");
     assert_eq!(operations[0].1["body"]["base_revision"], 1);

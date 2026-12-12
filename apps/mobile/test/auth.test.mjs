@@ -15,7 +15,7 @@ function fixture() {
  vm.createContext(context); vm.runInContext(source, context);
  return Object.assign(context, { storage, requests, actions, events, revocations, opened });
 }
-const tokens = { access_token: 'access', refresh_token: 'refresh', account: 'old', expires_in: 900, obtained_at: 0 };
+const tokens = { access_token: 'access', refresh_token: 'refresh', account: 'old', user: 'one', device: 'phone', expires_in: 900, obtained_at: 0 };
 const callback = 'com.typerelay.mobile://oauth/callback?state=expected&code=code';
 
 test('a delayed mobile sign-in cannot bind or restore credentials after sign-out', async () => {
@@ -78,7 +78,7 @@ for (const status of [200, 401]) test('same-account reconnect rejects an earlier
 });
 
 test('reconnect waits for an earlier credential write and prevents it replacing the new login', async () => {
- const f = fixture(); f.Auth.tokens = tokens; let release; const paused = new Promise(resolve => { release = resolve; }); const set = f.SecureStorage.set;
+ const f = fixture(); f.Auth.tokens = tokens; f.Auth.server = 'https://old.test'; let release; const paused = new Promise(resolve => { release = resolve; }); const set = f.SecureStorage.set;
  f.SecureStorage.set = async (key, value) => { if (key === 'tokens' && value.access_token === 'access') await paused; return set(key, value); };
  const old = f.Auth.access(); await tick(); f.requests[0]({ status: 200, data: tokens }); await tick();
  const login = f.Auth.complete(callback); await tick(); f.requests[1]({ status: 200, data: { ...tokens, access_token: 'new-access' } }); await tick();
@@ -338,4 +338,33 @@ test('Android 13 cancel button unlocks regional actions and allows EU sign-in', 
  assert.equal((await second.promise).origin, hostedServers.eu);
  cancel.click();
  await tick();
+});
+
+test('reconnect and refresh cannot switch users in the same workspace', async () => {
+ const f = fixture();
+ f.Auth.server = 'https://old.test'; f.Auth.tokens = tokens;
+ f.storage.set('server', f.Auth.server); f.storage.set('tokens', tokens);
+ const other = { ...tokens, user: 'two', access_token: 'other' };
+ const login = assert.rejects(f.Auth.complete(callback), /switching users/);
+ await tick(); f.requests[0]({ status: 200, data: other }); await login;
+ assert.equal(f.Auth.tokens, tokens); assert.equal(f.storage.get('tokens'), tokens);
+ assert.deepEqual(f.actions, []); assert.equal(f.revocations.length, 1);
+ const refresh = assert.rejects(f.Auth.access(true), /verify this device/);
+ await tick(); f.requests[1]({ status: 200, data: other }); await refresh;
+ assert.equal(f.Auth.tokens, tokens); assert.equal(f.storage.get('tokens'), tokens);
+});
+
+test('legacy mobile credentials must prove the same device before opening drafts', async () => {
+ const f = fixture();
+ f.App = { addListener: async () => {}, getLaunchUrl: async () => null }; f.SecureStorage.setKeyPrefix = async () => {};
+ f.storage.set('tokens', { ...tokens, user: undefined }); f.storage.set('server', 'https://old.test');
+ let checked = false;
+ f.Native.call = async (action, values) => {
+  assert.equal(action, 'check_binding'); assert.equal(values.user, 'one'); assert.equal(values.legacy_refresh, true);
+  assert.equal(f.Auth.tokens, null); checked = true;
+ };
+ const pending = f.Auth.initialize(async () => {}); await tick();
+ assert.equal(f.Auth.tokens, null); assert.equal(checked, false);
+ f.requests[0]({ status: 200, data: tokens }); await pending;
+ assert.equal(checked, true); assert.equal(f.storage.get('tokens').user, 'one'); assert.equal(f.Auth.tokens.user, 'one');
 });

@@ -28,10 +28,17 @@ export class Auth {
   Auth.server = await SecureStorage.get('server') as string || '';
   Auth.lastServer = await SecureStorage.get('lastServer') as string || Auth.server;
   const tokens = await SecureStorage.get('tokens') as Tokens | null;
-  if (tokens && !Preview.enabled) {
-   try { await Native.call('check_binding', { server: Auth.server, account: tokens.account }); Auth.tokens = tokens; }
-   catch (error) { Auth.onError(error); }
-  } else Auth.tokens = tokens;
+  if (tokens) {
+   try {
+    // An older install can prove its identity with its existing device's refresh grant.
+    const version = Auth.version;
+    const current = tokens.user ? tokens : await Auth.renew(tokens, version);
+    if (!Preview.enabled) await Native.call('check_binding', { server: Auth.server, account: current.account, user: current.user, legacy_refresh: !tokens.user });
+    Auth.assert(version);
+    if (current !== tokens) await Auth.save(current, version);
+    else Auth.tokens = tokens;
+   } catch (error) { Auth.onError(error); }
+  }
   const handle = Auth.handle = async (url: string) => {
    if (!Auth.isCallback(url) || Auth.completed.has(url)) return;
    const attempt = Auth.androidAttempt;
@@ -112,13 +119,15 @@ export class Auth {
    const current = await SecureStorage.get('pending') as Pending | null;
    Auth.assert(version);
    if (current?.state !== pending.state) throw new Error('Sign-in expired or state mismatch. Sign in again.');
-   const previousServer = Auth.server; const previousTokens = Auth.tokens;
+   const previousServer = Auth.server; const previousTokens = Auth.tokens || await SecureStorage.get('tokens') as Tokens | null; Auth.assert(version);
    try {
+    if (!tokens.user) throw new Error('Update the server to verify your mobile account.');
+    if (Auth.tokens && (pending.server !== Auth.server || tokens.account !== Auth.tokens.account || tokens.user !== Auth.tokens.user)) throw new Error('Sign out before switching users or accounts.');
     await SecureStorage.set('server', pending.server); Auth.assert(version);
     await SecureStorage.set('tokens', tokens as any); Auth.assert(version);
     await SecureStorage.remove('pending'); Auth.assert(version);
     // Persist credentials before pinning the native database to a first account.
-    await Native.call('bind', { server: pending.server, account: tokens.account, ...(Preview.enabled ? { access_token: tokens.access_token } : {}) }); Auth.assert(version);
+    await Native.call('bind', { server: pending.server, account: tokens.account, user: tokens.user, ...(Preview.enabled ? { access_token: tokens.access_token } : {}) }); Auth.assert(version);
     Auth.tokens = tokens; Auth.server = pending.server; Auth.refresh = null; return ++Auth.version;
    } catch (error) {
     if (version === Auth.version) {
@@ -134,11 +143,16 @@ export class Auth {
  static async tokenRequest(server: string, body: Record<string,string>, version = Auth.version) { const result = await (Preview.enabled ? Preview.request('/oauth/token', 'POST', body) : CapacitorHttp.post({ url: `${server}/oauth/token`, headers: { 'Content-Type': 'application/json' }, data: body, disableRedirects: true })); if (version !== Auth.version && result.status === 200 && body.grant_type === 'authorization_code') await Auth.revoke(server, result.data as Tokens).catch(() => undefined); Auth.assert(version); if (result.status !== 200) { if (result.status === 401 && body.grant_type === 'refresh_token') await Auth.write(version, () => Native.call('suspend')); throw new Error(result.data?.error || 'Sign-in failed'); } return { ...result.data, obtained_at: Date.now() } as Tokens; }
  static async save(tokens: Tokens, version = Auth.version) { await Auth.write(version, async () => { await SecureStorage.set('tokens', tokens as any); Auth.assert(version); Auth.tokens = tokens; }); }
 
+ static async renew(previous: Tokens, version: number) {
+  const tokens = await Auth.tokenRequest(Auth.server, { grant_type: 'refresh_token', client_id: Auth.client, refresh_token: previous.refresh_token }, version);
+  if (!tokens.user || (previous.user && previous.user !== tokens.user) || previous.account !== tokens.account || !previous.device || previous.device !== tokens.device) throw new Error('Could not verify this device. Sign in again with the original account.');
+  return tokens;
+ }
  static async access(force = false) {
   const version = Auth.version;
   if (!Auth.tokens) throw new Error('Sign in first');
   if (!force && Date.now() < Auth.tokens.obtained_at + (Auth.tokens.expires_in - 60) * 1000) return Auth.tokens.access_token;
-  if (!Auth.refresh) Auth.refresh = Auth.tokenRequest(Auth.server, { grant_type: 'refresh_token', client_id: Auth.client, refresh_token: Auth.tokens.refresh_token }, version).then(async tokens => { await Auth.save(tokens, version); return tokens; }).finally(() => { if (version === Auth.version) Auth.refresh = null; });
+  if (!Auth.refresh) Auth.refresh = Auth.renew(Auth.tokens, version).then(async tokens => { await Auth.save(tokens, version); return tokens; }).finally(() => { if (version === Auth.version) Auth.refresh = null; });
   return (await Auth.refresh).access_token;
  }
  static async request(path: string, method: string, data?: unknown) {
