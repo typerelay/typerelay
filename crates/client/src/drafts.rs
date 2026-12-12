@@ -50,8 +50,8 @@ impl Draft {
 impl Database {
     pub fn restore_draft_identity(&self, root: &Path, identity: &Value) -> Result<()> {
         if identity.is_null() {
-            // Old account-only drafts have no verified owner. Offer them only as local drafts after disconnect.
-            self.connection.execute("UPDATE tui_drafts SET identity='null' WHERE json_type(identity)='object' AND json_type(identity,'$.user') IS NULL AND json_type(identity,'$.device') IS NULL", [])?;
+            // Account-only and device-only drafts have no verified owner. Offer them only as local drafts after disconnect.
+            self.connection.execute("UPDATE tui_drafts SET identity='null' WHERE json_type(identity)='object' AND json_type(identity,'$.user') IS NULL", [])?;
         } else if identity["user"].is_string() {
             let credentials: Value = serde_json::from_slice(&fs::read(root.join("sync/credentials.json"))?)?;
             ensure!(["server","account","user"].iter().all(|key| credentials[*key] == identity[*key]), "Connection changed. Reopen Drafts.");
@@ -128,10 +128,16 @@ mod tests {
         let alice = identity("alice","device-1");
         assert_eq!(db.drafts(&alice).unwrap()[0].entry.replace,"Private");
         assert!(db.drafts(&identity("bob","device-2")).unwrap().is_empty());
+        let old_device = identity("","expired-device");
+        db.put_draft(&old_device,&Draft::new(&file,None,entry("Offline before refresh"),None),None).unwrap();
         assert_eq!(identity("alice","device-3"),alice);
+        assert_eq!(db.drafts(&alice).unwrap().len(),1);
         fs::remove_file(root.path().join("sync/credentials.json")).unwrap();
         db.restore_draft_identity(root.path(),&Draft::identity(root.path()).unwrap()).unwrap();
-        assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace,"Unknown author");
+        let mut local: Vec<_> = db.drafts(&Value::Null).unwrap().into_iter().map(|draft| draft.entry.replace).collect();
+        local.sort();
+        assert_eq!(local,["Offline before refresh", "Unknown author"]);
+        assert!(db.drafts(&identity("bob","device-4")).unwrap().is_empty());
         assert_eq!(db.drafts(&alice).unwrap().len(),1);
     }
     #[test]
