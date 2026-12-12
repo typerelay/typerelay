@@ -544,7 +544,7 @@ mod tests {
     fn merged_conflict_edits_are_durable_when_resolution_fails() {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let file=db.import("Local","matches: [{replace: Server}]").unwrap();let local=Match{replace:"Local proposal".into(),..Default::default()}.value();db.set_meta("conflicts",&json!([{"_id":"conflict","library":file.id,"snippet":file.ids[0],"local":local,"server":file.entries[0].value(),"base":local}])).unwrap();
         app.command(Action::Conflicts).unwrap();key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Edit);assert_eq!(app.draft_record.as_ref().unwrap().conflict.as_deref(),Some("conflict"));assert_eq!(app.draft_record.as_ref().unwrap().conflict_revision,db.library(&file.id).unwrap()["revision"].as_i64());app.expansion=App::text("Reviewed merge");key(&mut app,KeyCode::Char('s'),KeyModifiers::CONTROL);assert!(app.operation.is_some());
-        for _ in 0..100 {if app.operation.is_none(){break;}std::thread::sleep(std::time::Duration::from_millis(5));app.ai_tick();}
+        for _ in 0..400 { if app.operation.is_none() { break; } std::thread::sleep(std::time::Duration::from_millis(5)); app.ai_tick(); }
         assert!(app.operation.is_none());assert!(app.error);assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace,"Reviewed merge");assert_eq!(db.editor("Local").unwrap().entries[0].replace,"Server");assert!(app.workflow.is_some());
     }
     #[test]

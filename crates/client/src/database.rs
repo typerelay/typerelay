@@ -475,7 +475,7 @@ impl Database {
             flush(&mut edits)
         };
         // A move releases its source trigger. An edit saved just before Trash releases it
-        // only after the Trash operation. Keep later appends behind any waiting append.
+        // only after the Trash operation. Only visible appends constrain the final order.
         while !changes.is_empty() {
             let pending = changes.values().flatten().filter_map(|change| change["id"].as_str().map(str::to_owned)).collect::<std::collections::BTreeSet<_>>();
             let mut waiting = std::collections::BTreeMap::new();
@@ -485,8 +485,9 @@ impl Database {
                 let (later,now): (Vec<_>,Vec<_>) = rows.into_iter().partition(|change| {
                     let owner = change["value"]["trigger"].as_str().and_then(|trigger| held_triggers.get(id)?.get(trigger)?.iter().find(|owner| pending.contains(*owner)));
                     let blocked = owner.is_some_and(|owner| change["id"] != *owner);
-                    if change["base_revision"].is_null() { defer_additions |= blocked; }
-                    blocked || defer_additions
+                    if !change["base_revision"].is_null() || change["id"].as_str().is_some_and(|id| snippet_trash.contains_key(id)) { return blocked; }
+                    defer_additions |= blocked;
+                    defer_additions
                 });
                 if !later.is_empty() { waiting.insert(id,later); }
                 if now.is_empty() { continue; }
@@ -2716,6 +2717,34 @@ mod tests {
             db.apply_pull(&response, &identity).unwrap();
             assert_eq!(db.recovery().unwrap(), rows);
         }
+    }
+
+    #[test]
+    fn reconnect_releases_a_trashed_moves_trigger_before_an_earlier_creation() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let (identity, mut response) = disconnected(&db);
+        let mut destination = response["libraries"][0].clone();
+        destination["_id"] = json!("destination");
+        destination["name"] = json!("Other");
+        destination["records"] = json!([]);
+        response["libraries"].as_array_mut().unwrap().push(destination);
+        response["accessible"] = json!(["source","destination"]);
+        db.apply(&response,None).unwrap();
+        db.connection.execute("UPDATE libraries SET synced=0",[]).unwrap();
+        let mut detached = identity.clone();
+        detached["libraries"] = response["accessible"].clone();
+        db.set_meta("detached",&json!([detached])).unwrap();
+        db.edit(&db.editor("Other").unwrap(),None,Some(Fixture::entry("temp","First"))).unwrap();
+        db.edit_move(&db.editor("Source").unwrap(),0,Fixture::entry("one","One"),"destination").unwrap();
+        let remaining = db.edit(&db.editor("Other").unwrap(),Some(1),None).unwrap();
+        let saved = db.edit(&remaining,Some(0),Some(Fixture::entry("one","First"))).unwrap();
+        db.apply_pull(&response,&identity).unwrap();
+        let pending = db.pending().unwrap();
+        assert_eq!(pending.len(),3);
+        assert_eq!(pending[0].1["body"]["action"],"move");
+        assert_eq!(pending[1].1["body"]["action"],"trash");
+        assert_eq!(pending[2].1["body"]["changes"][0]["id"],saved.ids[0]);
+        assert_eq!(db.editor("Other").unwrap().ids,saved.ids);
     }
 
     #[test]
