@@ -65,6 +65,19 @@ test('v2 receipts bind the request to its route and target, including body-only 
 	}
 });
 
+test('legacy v2 receipts never treat library settings as creation or guess an import format or group route', () => {
+	const id = new mongoose.Types.ObjectId().toString();
+	const settings = { name: 'Team', base_revision: 2, shared: false, editable: false, members: [], groups: [] };
+	const matches = (route, body, result) => Libraries.legacyReceipt({ route: '/api/v2/' + route, params: { id } }, body, { fingerprint: Support.hash(JSON.stringify(body)), result });
+	assert.equal(matches('libraries', settings, { library_id: id }), false);
+	assert.equal(matches('libraries/:id', settings, { library_id: id }), true);
+	assert.equal(matches('libraries/:id', { name: 'Team' }, { library_id: id }), false);
+	assert.equal(matches('trash/action', { deleted: true, base_revision: 2 }, { library_id: id, affected: [{ id }] }), false);
+	assert.equal(matches('import/:format', {}, { import_summary: {} }), false);
+	assert.equal(matches('team/groups', {}, { group: { _id: id } }), false);
+	assert.equal(matches('team/groups/:id', {}, { group: { _id: id } }), false);
+});
+
 test('editing legacy snippets updates sort order while unchanged saves and retries preserve timestamps', async () => {
 	let { library } = await Fixture.create(Fixture.owner);
 	await Snippet.updateMany({ library: library._id }, { $unset: { createdAt: 1, updatedAt: 1 } }, { timestamps: false });

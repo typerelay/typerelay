@@ -111,7 +111,7 @@ POST /api/v2/snippets/batch accepts operation_id, action (move or trash), source
 A value is allowed only for a single edit-and-move; it uses the existing abbreviation/content validation.
 Both libraries must be active, in the same account, and editable by the actor. Moved snippets inherit destination permissions.
 The transaction preserves IDs and relative order, appends to the destination, updates both library revisions/change events, and rejects the whole batch on stale selection or duplicates.
-Replies include libraries and item-level Pug updates; receipts retain IDs only.
+Replies include libraries and item-level Pug updates. Reuse an operation ID only for the same HTTP method, route, target and payload. If an older receipt cannot identify the original operation, such as the import format or group creation versus editing, the server returns 409. Check the current state before submitting a new operation.
 
 Desktop bearer requests require `X-TypeRelay-Sync-Protocol: 6`. Older clients receive 426 before reads/writes; browser session routes remain v2.
 Sync responses use protocol 6 and include content-free source departure IDs plus asset metadata, filtered to readable libraries. Stale source edits cannot recreate moved records. Image bytes use separate authenticated, hash-addressed transfers and never appear in library JSON.

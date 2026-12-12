@@ -490,18 +490,17 @@ export class Libraries {
 		const payload = route === '/api/v2/snippets/:id/personal-abbreviation' ? { ...body, snippet: params.id } : body;
 		if (result.api_scope || prior.fingerprint !== Support.hash(JSON.stringify(payload))) return false;
 		switch (route) {
-			case '/api/v2/libraries': return !!result.library_id && !result.conflicts && !result.resolved && !result.affected;
-			case '/api/v2/libraries/:id': return !!result.library_id && Support.equal(result.library_id, params.id) && !result.conflicts && !result.resolved && !!result.affected === (body.deleted === true);
+			case '/api/v2/libraries': return body.base_revision === undefined && !!result.library_id && !result.conflicts && !result.resolved && !result.affected;
+			case '/api/v2/libraries/:id': return Number.isInteger(body.base_revision) && !body.target && !!result.library_id && Support.equal(result.library_id, params.id) && !result.conflicts && !result.resolved && !!result.affected === (body.deleted === true);
 			case '/api/v2/libraries/:id/snippets': return Support.equal(result.library_id, params.id) && !!result.conflicts && !result.resolved;
 			case '/api/v2/snippets/:id/personal-abbreviation': return result.personal_snippet === params.id;
 			case '/api/v2/conflicts/:id': return result.resolved === params.id;
 			case '/api/v2/team/members/:id': return result.member === params.id;
-			case '/api/v2/team/groups/:id': return result.deleted === params.id || (!!result.group && Support.equal(result.group._id, params.id));
-			case '/api/v2/team/groups': return !!result.group;
+			case '/api/v2/team/groups/:id': return result.deleted === params.id;
+			// A legacy group upsert or import lacks the route or format needed to prove a match.
 			case '/api/v2/team/accept': return !!result.account;
-			case '/api/v2/import/:format': return !!result.import_summary;
 			case '/api/v2/snippets/batch': return !!result.moved;
-			case '/api/v2/trash/action': return !!result.affected && !!(result.library_id || result.purged);
+			case '/api/v2/trash/action': return !!body.target && !!body.action && !body.deleted && result.affected?.[0]?.id === body.target.id && !!(result.library_id || result.purged);
 			case '/api/v2/trash/empty': return !!result.affected && !result.library_id && !result.purged;
 			default: return false;
 		}
