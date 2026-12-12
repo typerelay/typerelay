@@ -106,9 +106,7 @@ export class Team {
 	static async accept(ctx, token, session) {
 		const user = await User.findById(ctx.user).session(session).read('primary').lean();
 		Support.assert(user && !user.deletion?.requested_at, 'Account deletion requested', 409);
-		const hash = Support.hash(Support.text(token, 256));
-		const now = new Date();
-		const ticket = await Ticket.findOneAndDelete({ $or: [{ hash }, { 'data.previous_links': { $elemMatch: { hash, expires: { $gt: now } } } }], kind: 'invite', email: user.email, expires: { $gt: now } }, { session }).lean();
+		const ticket = await Ticket.findOneAndDelete(Auth.invitationFilter(user.email, token), { session }).lean();
 		Support.assert(ticket, 'Invitation invalid, expired, or for another email');
 		const account = await Account.findById(ticket.account).session(session).read('primary').lean();
 		AccountAccess.assert(account);
@@ -140,8 +138,11 @@ export class Team {
 		Support.assert(Support.admin(ctx), 'Admin required', 403);
 		Billing.assertTeam(ctx);
 		if (id) Support.assert(await Group.exists({ _id: Support.id(id), account: ctx.account }).session(session).read('primary'), 'Group not found', 404);
-		if (body.deleted) await Group.deleteOne({ _id: id, account: ctx.account }, { session });
-		else {
+		if (body.deleted) {
+			Support.assert(id, 'Group ID required');
+			await Group.deleteOne({ _id: id, account: ctx.account }, { session });
+			await Library.updateMany({ account: ctx.account, groups: id }, { $pull: { groups: id }, $inc: { revision: 1 } }, { session });
+		} else {
 			Support.assert(Array.isArray(body.users) && body.users.length <= 1000, 'Invalid group members');
 			const users = [...new Set(body.users.map(Support.id))];
 			Support.assert(await Member.countDocuments({ account: ctx.account, user: { $in: users } }).session(session).read('primary') === users.length, 'Member not in account');

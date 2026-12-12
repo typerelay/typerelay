@@ -229,6 +229,28 @@ test('an incomplete or canceled checkout retains the unexpired no-card trial unt
 	assert.equal(Billing.entitlements(account).trial, false);
 });
 
+test('subscription controls follow the billed plan while limits reflect access overrides', t => {
+	Fixture.env(t, 'us');
+	const usage = { libraries: 0, snippets: 0, machines: 0, people: 1, invitations: 0 };
+	const render = (plan, override) => {
+		const account = { plan, billing: plan === 'free' ? {} : { status: 'active', stripe_subscription_id: 'sub_paid', seat_quantity: 2 }, admin_override: { plan: override } };
+		const locals = Billing.locals(account, { role: 'owner' }, usage);
+		assert.equal(locals.entitlements.plan, override);
+		assert.equal(locals.plan, plan);
+		assert.equal(locals.trialAvailable, false);
+		return pug.renderFile('views/ajax/subscription.pug', locals) + pug.renderFile('views/ajax/trial-button.pug', locals);
+	};
+	const paid = render('pro', 'free');
+	assert.match(paid, /data-billing-portal/);
+	assert.match(paid, /data-billing-change[^>]*data-plan="pro"/);
+	assert.match(paid, /Access set by administrator<\/th><td>Free/);
+	assert.doesNotMatch(paid, /data-(checkout-plan|billing-checkout|start-trial)|Upgrade to Pro/);
+	const free = render('free', 'team');
+	assert.match(free, /data-checkout-plan="pro"/);
+	assert.match(free, /Access set by administrator<\/th><td>Team/);
+	assert.doesNotMatch(free, /data-(billing-change|billing-portal|start-trial)/);
+});
+
 test('unpaid subscriptions retain their identity and recover through the billing portal', async t => {
 	Fixture.env(t, 'us');
 	const account = Fixture.account(t, { status: 'unpaid', stripe_subscription_id: 'sub_unpaid' });

@@ -240,7 +240,8 @@ export class AdminAccounts {
 				await Models.IntegrationToken.deleteMany({ grant: { $in: grants.map(grant => grant._id) } }, { session });
 				for (const name of ['Member', 'Passkey', 'Device', 'Integration', 'PersonalAbbreviation', 'Conflict', 'Operation', 'UsageEvent', 'StatisticsPreference', 'AiSetting', 'AiUsage', 'AiRequest', 'SsoLog', 'ApiAudit', 'SignupNotification']) await Models[name].deleteMany({ user: userId }, { session });
 				const sourceField = 'sources_by_user.' + String(userId);
-				await Models.SnippetAsset.updateMany({ [sourceField]: { $exists: true } }, { $unset: { [sourceField]: '' } }, { session });
+				await Models.SnippetAsset.updateMany({ $or: [{ [sourceField]: { $exists: true } }, { staged_by: userId }] }, { $unset: { [sourceField]: '' }, $pull: { staged_by: userId } }, { session });
+				for (const model of [Models.Library, Models.Snippet]) await model.updateMany({ trashed_by: String(userId) }, { $unset: { trashed_by: '' } }, { session });
 				await Models.OAuthClient.updateMany({ created_by: userId }, { $unset: { created_by: '' } }, { session });
 				await Models.Ticket.deleteMany({ $or: [{ email: user.email }, { 'data.user': { $in: [user._id, String(user._id)] } }] }, { session });
 				await Models.MigrationBackup.deleteMany({ $or: [{ 'payload.user': { $in: [user._id, String(user._id)] } }, { 'payload.creator': { $in: [user._id, String(user._id)] } }, { source_collection: 'users', 'payload._id': { $in: [user._id, String(user._id)] } }] }, { session });

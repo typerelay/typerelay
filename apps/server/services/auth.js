@@ -80,13 +80,21 @@ export class Auth {
 		}
 		throw failure;
 	}
+	static invitationToken(path) { return typeof path === 'string' && /^\/\?invite=([a-zA-Z0-9_-]{16,256})$/.exec(path)?.[1]; }
+	static invitationFilter(email, token) {
+		const hash = Support.hash(Support.text(token, 256));
+		const now = new Date();
+		return { $or: [{ hash }, { 'data.previous_links': { $elemMatch: { hash, expires: { $gt: now } } } }], kind: 'invite', email, expires: { $gt: now } };
+	}
 	static async login(email, name, options = {}) {
 		email = Support.text(email, 254).toLowerCase();
 		Support.assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Enter a valid email');
 		const token = Support.token();
 		const origin = options.origin || Auth.origin;
 		if (options.account) { await AccountAccess.acquire(options.account); AccountAccess.assert(await Account.findById(options.account).lean()); }
-		const continuation = options.return_to ? Auth.continuation(options.return_to) : undefined;
+		let continuation = options.return_to ? Auth.continuation(options.return_to) : undefined;
+		const invitation = Auth.invitationToken(continuation);
+		if (invitation && (options.account || !await Ticket.exists(Auth.invitationFilter(email, invitation)))) continuation = undefined;
 		const data = { ...(name ? { name: Support.text(name) } : {}), ...(options.account ? { account: String(options.account) } : {}), ...(continuation ? { return_to: continuation } : {}), ...(Auth.adsEnabled() ? { acquisition: Auth.attribution(options.acquisition) } : {}), origin };
 		await mongoose.connection.transaction(async session => {
 			if (options.account) await AccountAccess.fence(options.account, session);
@@ -96,7 +104,7 @@ export class Auth {
 		await AdminSettings.send(name ? 'signup' : 'login', email, { url: origin + '/auth/callback?token=' + token, name: data.name });
 	}
 	static continuation(value) {
-		if (Auth.recoveryPath(value)) return value;
+		if (Auth.recoveryPath(value) || Auth.invitationToken(value)) return value;
 		if (typeof value === 'string' && /^\/account\/delete(?:\?user=[a-f0-9]{24})?$/.test(value)) return value;
 		Support.assert(typeof value === 'string' && (value.startsWith('/oauth/authorize?') || value.startsWith('/integrations/authorize?')), 'Invalid sign-in continuation');
 		const url = new URL(value, Auth.origin);
@@ -250,7 +258,7 @@ export class Auth {
 			}
 			await Device.updateOne({ _id: device._id }, { $set: { access: Support.hash(access), access_expires: new Date(Date.now() + 900000), refresh: Support.hash(refresh), refresh_expires: new Date(Date.now() + 90 * 86400000) }, $max: { last_active: new Date() } }, { session });
 		});
-		return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 900, account: String(device.account), device: String(device._id), ...(device.oauth_client === 'typerelay-mobile' ? { user: String(device.user) } : {}) };
+		return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 900, account: String(device.account), device: String(device._id), ...(device.oauth_client === 'typerelay-browser' ? {} : { user: String(device.user) }) };
 	}
 	static async bearer(token) {
 		const device = await Device.findOne({ access: Support.hash(token), access_expires: { $gt: new Date() }, revoked: false }).lean();

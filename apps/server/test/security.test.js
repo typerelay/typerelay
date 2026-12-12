@@ -800,6 +800,33 @@ test('team additions and invitations recheck permissions after the initial reque
 	assert.equal(await User.exists({ email }), null);
 });
 
+test('a magic link opened in a fresh browser retains only an active invitation for that recipient', async () => {
+	const email = randomUUID() + '@example.test';
+	const user = await User.create({ email, name: 'Former member' });
+	const target = await Account.create({ name: 'Return here' });
+	const token = Support.token();
+	const destination = '/?invite=' + token;
+	await Ticket.create({ hash: Support.hash(token), kind: 'invite', account: target._id, email, expires: new Date(Date.now() + 60000) });
+	const requester = Object.assign(new Browser(), { ip: `198.51.100.${Fixture.nextClient++}` });
+	await requester.page(destination);
+	await requester.json('/auth/login', 'POST', { email: email.toUpperCase() });
+	const link = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === email));
+	const receiver = Object.assign(new Browser(), { ip: `198.51.100.${Fixture.nextClient++}` });
+	const callback = await receiver.call(link.pathname + link.search);
+	assert.equal(callback.status, 302);
+	assert.equal(callback.headers.get('location'), destination);
+	const response = await receiver.call(destination);
+	assert.equal(response.status, 200);
+	assert.match(await response.text(), /id="team-invite-form"/);
+	assert.equal(await Member.exists({ user: user._id }), null);
+	const other = randomUUID() + '@example.test';
+	await Auth.login(other, null, { return_to: destination });
+	assert.equal((await Ticket.findOne({ kind: 'login', email: other }).lean()).data.return_to, undefined);
+	await Ticket.updateOne({ hash: Support.hash(token) }, { $set: { expires: new Date(0) } });
+	await Auth.login(email, null, { return_to: destination });
+	assert.equal((await Ticket.findOne({ kind: 'login', email }).lean()).data.return_to, undefined);
+});
+
 test('an authenticated user without any remaining workspace can confirm an invitation exactly once', async () => {
 	const { browser, user, email } = await Fixture.account();
 	await Member.deleteMany({ user: user._id });

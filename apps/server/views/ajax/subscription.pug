@@ -32,6 +32,10 @@
 					tr
 						th Plan
 						td= isTrialing ? 'Pro trial' : plans[plan].name
+					if account.admin_override && account.admin_override.plan
+						tr
+							th Access set by administrator
+							td= plans[entitlements.plan].name
 					tr
 						th Active libraries
 						td= `${usage.libraries} / ${entitlements.limits.libraries || 'Unlimited'}`

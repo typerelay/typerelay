@@ -122,7 +122,12 @@ export class Server {
 		const { auth: authLimit, token: tokenLimit, sso: ssoLimit } = ApiRateLimit.authLimiters();
 		Security.mount(app, authLimit, ssoLimit);
 		await PublicApi.mount(app, authLimit, tokenLimit);
-		app.post('/auth/login', authLimit, async (req, res) => { await Auth.login(req.body.email, null, { origin: req.boundAccount ? Server.requestOrigin(req) : Auth.origin, account: req.boundAccount, return_to: req.session.return_to && (req.session.return_to.startsWith('/oauth/authorize?') || req.session.return_to.startsWith('/integrations/authorize?') || req.session.return_to.startsWith('/account/delete') || Auth.recoveryPath(req.session.return_to)) ? req.session.return_to : undefined }); res.json({ message: 'Check your email for a sign-in link.' }); });
+		app.post('/auth/login', authLimit, async (req, res) => {
+			const path = req.session.return_to;
+			const return_to = path && (path.startsWith('/oauth/authorize?') || path.startsWith('/integrations/authorize?') || path.startsWith('/account/delete') || Auth.recoveryPath(path) || Auth.invitationToken(path)) ? path : undefined;
+			await Auth.login(req.body.email, null, { origin: req.boundAccount ? Server.requestOrigin(req) : Auth.origin, account: req.boundAccount, return_to });
+			res.json({ message: 'Check your email for a sign-in link.' });
+		});
 		app.get('/auth/callback', async (req, res) => {
 			res.set('Referrer-Policy', 'no-referrer');
 			const login = await Auth.consume(req.query.token, true, { origin: Server.requestOrigin(req), account: req.boundAccount });

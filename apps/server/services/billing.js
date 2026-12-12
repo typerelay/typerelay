@@ -65,7 +65,6 @@ export class Billing {
 		result.limits = { ...result.limits };
 		for (const key of ['people', 'snippets', 'libraries', 'machines']) if (Number.isSafeInteger(override?.limits?.[key]) && override.limits[key] >= 0) result.limits[key] = override.limits[key];
 		result.admin_override = Boolean(override?.plan || Object.values(override?.limits || {}).some(value => value !== null && value !== undefined));
-		result.machine_override = override?.limits?.machines != null;
 		return result;
 	}
 	static baseEntitlements(account, now = new Date()) {
@@ -187,12 +186,11 @@ export class Billing {
 	}
 
 	static async assertDevice(ctx, device, session = null) {
-		if (device.client_type === 'browser') return;
-		if (!ctx.entitlements.limits.machines) return;
-		if (ctx.entitlements.machine_override) return;
-		const primary = await Support.transactionRead(Device.findOne({ account: ctx.account, user: ctx.user, revoked: false, client_type: { $ne: 'browser' } }).sort({ createdAt: 1, _id: 1 }).select('_id').session(session || null).lean(), session);
-		if (!primary || String(primary._id) === String(device._id || device)) return;
-		throw Billing.error(403, 'Free allows one connected machine', 'plan_limit', { resource: 'machines', limit: 1, upgrade_url: '/#settings-subscription' });
+		const limit = ctx.entitlements.limits.machines;
+		if (device.client_type === 'browser' || !limit) return;
+		const allowed = await Support.transactionRead(Device.find({ account: ctx.account, user: ctx.user, revoked: false, client_type: { $ne: 'browser' } }).sort({ createdAt: 1, _id: 1 }).limit(limit).select('_id').session(session || null).lean(), session);
+		if (allowed.some(row => Support.equal(row._id, device._id || device))) return;
+		throw Billing.error(403, `Account allows ${limit} connected machine${limit === 1 ? '' : 's'}`, 'plan_limit', { resource: 'machines', limit, upgrade_url: '/#settings-subscription' });
 	}
 
 	static async assertSeatCapacity(ctx, increase = 1, session = null) {
@@ -822,12 +820,13 @@ export class Billing {
 
 	static locals(account, ctx, usage = null, now = new Date()) {
 		const entitlements = Billing.entitlements(account, now);
+		const { plan, trial } = Billing.baseEntitlements(account, now);
 		const status = account?.billing?.status || 'incomplete';
 		const needsPayment = status === 'unpaid' || (status === 'incomplete' && Boolean(account?.billing?.price_id || account?.billing?.stripe_subscription_id));
 		const currency = Billing.currency();
 		const format = new Intl.NumberFormat('en-US', { style: 'currency', currency, maximumFractionDigits: 0 });
 		const prices = Object.fromEntries(Object.entries(Billing.plans).map(([key, plan]) => [key, format.format(plan.price)]));
-		return { account, ctx, usage, entitlements, currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan: entitlements.plan, billingStatus: status, isTrialing: entitlements.trial, trialText: entitlements.trial ? Billing.trialText(account, now) : '', trialStartedAt: entitlements.trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: entitlements.trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), needsPayment, trialAvailable: Billing.enabled() && entitlements.plan === 'free' && !needsPayment && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), whiteLabelEnabled: WhiteLabel.enabled(), plans: Billing.plans };
+		return { account, ctx, usage, entitlements, currency: currency.toUpperCase(), prices, seatCapacity: Billing.seatCapacity(account, entitlements), plan, billingStatus: status, isTrialing: trial, trialText: trial ? Billing.trialText(account, now) : '', trialStartedAt: trial && account?.billing?.trial_started_at ? new Date(account.billing.trial_started_at).toISOString() : '', trialEndsAt: trial && account?.billing?.trial_ends_at ? new Date(account.billing.trial_ends_at).toISOString() : '', trialDays: Billing.trialDays(), needsPayment, trialAvailable: Billing.enabled() && plan === 'free' && entitlements.plan === 'free' && !needsPayment && !account?.billing?.trial_started_at, canManageBilling: ['owner', 'admin'].includes(ctx?.role || ''), billingEnabled: Billing.enabled(), whiteLabelEnabled: WhiteLabel.enabled(), plans: Billing.plans };
 	}
 
 	static async fragments(accountId, ctx) {
