@@ -29,12 +29,15 @@ before(async () => {
 });
 after(async () => { await TestDatabase.drop(mongoose.connection, 'typerelay_personal_test'); await mongoose.disconnect(); });
 
-test('personal abbreviation replaces only its owner’s trigger, normalizes, resets and retries without changing shared revisions', async () => {
+test('personal abbreviation replaces only its owner’s trigger, normalizes, resets and retries without changing shared revisions', async t => {
 	const { contexts: [owner, editor], library, id } = await Fixture.setup();
 	const before = await Snippet.findOne({ id }).lean();
 	const operation = randomUUID();
+	const hydrate = t.mock.method(Libraries, 'hydrate');
 	await Fixture.set(editor, id, ';tww', 0, {}, operation);
 	await Fixture.set(editor, id, ';tww', 0, {}, operation);
+	assert.equal(hydrate.mock.callCount(), 0);
+	hydrate.mock.restore();
 	assert.equal((await Libraries.get(editor, library._id)).snippets.find(row => row.id === id).effective_trigger, 'tww');
 	assert.equal((await Libraries.get(owner, library._id)).snippets.find(row => row.id === id).effective_trigger, 'tw');
 	assert.deepEqual(await Snippet.findOne({ id }).lean(), before);

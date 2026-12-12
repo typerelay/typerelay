@@ -36,22 +36,28 @@ export class Libraries {
 		}
 		const triggers = new Set(selected.map(snippet => snippet.effective_trigger).filter(Boolean));
 		if (!triggers.size) return libraries;
+		const counts = await Libraries.triggerCounts(ctx, session, triggers, personal);
+		for (const snippet of selected) snippet.abbreviation_collision = triggers.has(snippet.effective_trigger) && counts.get(snippet.effective_trigger) > 1;
+		return libraries;
+	}
+	static async triggerCounts(ctx, session, triggers, personal, exclude = null) {
 		const visible = (await Support.transactionRead(Library.find({ account: ctx.account, state: 'active' }).session(session).lean(), session)).filter(library => Support.access(ctx, library).read);
 		const shared = new Set(visible.filter(library => library.shared).map(library => String(library._id)));
-		const ids = overrides.filter(row => triggers.has(row.trigger)).map(row => row.snippet);
+		const ids = [...personal.values()].filter(row => triggers.has(row.trigger)).map(row => row.snippet);
 		const filter = { library: { $in: visible.map(library => library._id) }, state: 'active', $or: [{ trigger: { $in: [...triggers] } }, { id: { $in: ids } }] };
 		const counts = new Map();
 		for (const row of await Support.transactionRead(Snippet.find(filter).select('id library trigger').session(session).lean(), session)) {
+			if (row.id === exclude) continue;
 			const effective = (shared.has(String(row.library)) ? personal.get(row.id)?.trigger : null) ?? row.trigger;
 			counts.set(effective, (counts.get(effective) || 0) + 1);
 		}
-		for (const snippet of selected) snippet.abbreviation_collision = triggers.has(snippet.effective_trigger) && counts.get(snippet.effective_trigger) > 1;
-		return libraries;
+		return counts;
 	}
 	static async personal(ctx, id, body, session) {
 		const snippet = await Snippet.findOne({ account: ctx.account, id, state: 'active' }).session(session).read('primary').lean();
 		Support.assert(snippet, 'Snippet not found', 404);
-		const library = await Libraries.get(ctx, String(snippet.library), session);
+		const library = await Libraries.raw(ctx, String(snippet.library), session);
+		Support.assert(library.state === 'active', 'Library not found', 404);
 		Support.assert(library.shared && Support.access(ctx, library).edit, 'Shared-library editing permission required', 403);
 		Support.assert(body.trigger === null || typeof body.trigger === 'string', 'Invalid abbreviation');
 		Support.assert(Number.isSafeInteger(body.base_revision) && body.base_revision >= 0, 'Invalid personal revision');
@@ -63,9 +69,12 @@ export class Libraries {
 		if (body.base_revision !== current.revision) {
 			await PersonalAbbreviation.updateOne(filter, { $setOnInsert: { trigger: current.trigger }, $inc: { revision: 1 }, $push: { conflicts: { id: body.operation_id, trigger, base_revision: body.base_revision } } }, { upsert: true, session });
 		} else {
-			const libraries = await Libraries.list(ctx, session);
 			const effective = trigger ?? snippet.trigger;
-			Support.assert(!effective || !libraries.some(item => item.snippets.some(row => row.id !== id && row.effective_trigger === effective)), 'Duplicate personal abbreviation; choose another abbreviation', 409);
+			if (effective) {
+				const overrides = await Support.transactionRead(PersonalAbbreviation.find({ account: ctx.account, user: ctx.user }).select('snippet trigger -_id').session(session).lean(), session);
+				const counts = await Libraries.triggerCounts(ctx, session, new Set([effective]), new Map(overrides.map(row => [row.snippet, row])), id);
+				Support.assert(!counts.has(effective), 'Duplicate personal abbreviation; choose another abbreviation', 409);
+			}
 			await PersonalAbbreviation.updateOne(filter, { $set: { trigger, revision: current.revision + 1, conflicts: current.conflicts.filter(conflict => conflict.id !== body.conflict) } }, { upsert: true, session });
 		}
 		await Support.change(ctx.account, library._id, 'personal_abbreviation', session);
