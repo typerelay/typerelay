@@ -571,14 +571,26 @@ export class Billing {
 		const [first, last] = schedule.phases || [];
 		const key = schedule.metadata?.typerelay_change;
 		const request = scheduled.request;
-		const original = request?.phases?.[0];
-		if (request && (!original || request.subscription !== account.billing.stripe_subscription_id)) return 'external';
+		const [original, renewal] = request?.phases || [];
+		// Legacy schedules predate request keys. A missing local receipt must not turn a keyed conflict into a legacy release.
+		if (!request && key) return 'external';
+		if (request && (!original || !renewal || request.subscription !== account.billing.stripe_subscription_id)) return 'external';
 		const matches = (phase, price, quantity) => phase?.items?.length === 1 && (phase.items[0].price?.id || phase.items[0].price) === price && Number(phase.items[0].quantity ?? 1) === Number(quantity);
-		if (original && (first?.start_date !== original.start_date || !matches(first, original.items[0].price, original.items[0].quantity))) return 'external';
-		// A draft has never been configured. A key on a single phase means someone removed the renewal.
-		if (schedule.phases?.length === 1 && !key && scheduled.pending && (original || matches(first, account.billing.price_id, account.billing.seat_quantity))) return 'draft';
-		if (schedule.phases?.length !== 2 || (request && key !== request.key) || (original && first.end_date !== original.end_date)) return 'external';
-		if (last?.metadata?.catalog !== Billing.catalogName || last.metadata.account_id !== String(account._id) || !last.start_date || (scheduled.effective_at && last.start_date !== +scheduled.effective_at / 1000)) return 'external';
+		const trialEnd = phase => phase.trial ? phase.end_date : phase.trial_end ?? null;
+		if (!first || (original && (first.start_date !== original.start_date || first.end_date !== original.end_date || trialEnd(first) !== trialEnd(original) || !matches(first, original.items[0].price, original.items[0].quantity)))) return 'external';
+		// An untouched draft still has Stripe's default proration policy and no request key.
+		if (schedule.phases.length === 1 && !key && scheduled.pending && ['create_prorations', 'none'].includes(first.proration_behavior) && first.end_date === +scheduled.effective_at / 1000 && (original || matches(first, account.billing.price_id, account.billing.seat_quantity))) return 'draft';
+		if (schedule.phases.length !== 2 || !last || (request && key !== request.key) || first.end_date !== last.start_date) return 'external';
+		if (first.proration_behavior !== (original?.proration_behavior ?? 'none') || last.proration_behavior !== (renewal?.proration_behavior ?? 'none') || trialEnd(last) !== (renewal?.trial_end ?? null)) return 'external';
+		if (last.metadata?.catalog !== Billing.catalogName || last.metadata.account_id !== String(account._id) || !last.start_date || (scheduled.effective_at && last.start_date !== +scheduled.effective_at / 1000)) return 'external';
+		if (renewal && Object.entries(renewal.metadata).some(([field, value]) => last.metadata[field] !== value)) return 'external';
+		// Stripe returns an end date for the one-month duration, clamped to the last day of the next month.
+		const end = new Date(last.start_date * 1000);
+		const day = end.getUTCDate();
+		end.setUTCMonth(end.getUTCMonth() + 2, 0);
+		end.setUTCDate(Math.min(day, end.getUTCDate()));
+		if (last.duration && (last.duration.interval !== 'month' || last.duration.interval_count !== 1)) return 'external';
+		if ((!last.duration || last.end_date != null) && last.end_date !== +end / 1000) return 'external';
 		return matches(last, scheduled.price_id, scheduled.seat_quantity) ? 'configured' : 'external';
 	}
 

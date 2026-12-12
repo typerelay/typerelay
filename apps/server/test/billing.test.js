@@ -584,7 +584,7 @@ test('an applied renewal change releases its Stripe schedule and clears local pe
 	const account = await Account.create({ name: 'Applied renewal', plan: 'team', billing: { stripe_customer_id: 'cus_renew', stripe_subscription_id: 'sub_renew', status: 'active', seat_quantity: 5, scheduled_change: { plan: 'pro', seat_quantity: 2, schedule_id: 'sched_renew' } } });
 	const subscription = { id: 'sub_renew', customer: 'cus_renew', status: 'active', schedule: 'sched_renew', metadata: Billing.metadata(account, 'pro'), items: { data: [{ id: 'si_renew', price: { id: 'price_pro' }, quantity: 2 }] } };
 	let released;
-	const schedule = { id: 'sched_renew', customer: subscription.customer, subscription: subscription.id, status: 'active', end_behavior: 'release', current_phase: { start_date: 200 }, phases: [{ start_date: 100 }, { start_date: 200, metadata: subscription.metadata, items: [{ price: 'price_pro', quantity: 2 }] }] };
+	const schedule = { id: 'sched_renew', customer: subscription.customer, subscription: subscription.id, status: 'active', end_behavior: 'release', current_phase: { start_date: 200 }, phases: [{ start_date: 100, end_date: 200, proration_behavior: 'none' }, { start_date: 200, end_date: 200 + 31 * 86400, proration_behavior: 'none', metadata: subscription.metadata, items: [{ price: 'price_pro', quantity: 2 }] }] };
 	const stripe = { subscriptionSchedules: { retrieve: async () => schedule, release: async id => { released = id; assert.equal((await Billing.account(account._id)).billing.seat_quantity, 2); } } };
 	await Billing.applySubscription(await Billing.account(account._id, null, true), subscription, { stripe });
 	assert.equal(released, 'sched_renew');
@@ -863,7 +863,7 @@ test('already-applied legacy schedules are released while future changes remain 
 	t.mock.method(Date, 'now', () => 250000);
 	const account = await Account.create({ name: 'Orphaned schedule', plan: 'pro', billing: { stripe_customer_id: 'cus_orphan', stripe_subscription_id: 'sub_orphan', status: 'active', seat_quantity: 3 } });
 	const subscription = { id: 'sub_orphan', customer: 'cus_orphan', status: 'active', schedule: 'sched_orphan', metadata: Billing.metadata(account, 'pro'), items: { data: [{ id: 'si_orphan', price: { id: 'price_pro' }, quantity: 3, current_period_start: 200, current_period_end: 300 }] } };
-	const schedule = { id: 'sched_orphan', subscription: subscription.id, customer: 'cus_orphan', status: 'active', end_behavior: 'release', current_phase: { start_date: 100 }, phases: [{ start_date: 100 }, { start_date: 200, metadata: Billing.metadata(account, 'pro'), items: [{ price: 'price_pro', quantity: 3 }] }] };
+	const schedule = { id: 'sched_orphan', subscription: subscription.id, customer: 'cus_orphan', status: 'active', end_behavior: 'release', current_phase: { start_date: 100 }, phases: [{ start_date: 100, end_date: 200, proration_behavior: 'none' }, { start_date: 200, end_date: 200 + 31 * 86400, proration_behavior: 'none', metadata: Billing.metadata(account, 'pro'), items: [{ price: 'price_pro', quantity: 3 }] }] };
 	const released = [];
 	const schedules = new StripeSchedule(subscription, 'sched_next');
 	const retrieve = schedules.retrieve.bind(schedules);
