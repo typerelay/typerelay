@@ -55,6 +55,14 @@ export class PublicApi {
 			for (const item of items) {
 				const record = current.get(item.snippet);
 				item.server = record && Support.equal(record.library, item.library) ? Libraries.entry(record) : null;
+				// Older desktop migrations sent a YAML match instead of a content envelope.
+				if (typeof item.base?.replace === 'string' && !item.base.content) {
+					try { item.base = Libraries.value(item.base); }
+					catch (error) {
+						if (!(error.status >= 400 && error.status < 500)) throw error;
+						item.base = { content: { version: 1, type: 'plain_text', text: item.base.replace } };
+					}
+				}
 				item.base_revision = revisions.get(String(item.library));
 			}
 			return { items, next_cursor: rows.length > limit ? String(items.at(-1)._id) : null };

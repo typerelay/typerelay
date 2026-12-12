@@ -129,7 +129,7 @@ test('conflict review returns current server content and its library revision, i
 	const content = { version: 1, type: 'plain_text', text: 'Current' };
 	await mongoose.models.Snippet.create({ account, library: library._id, id: snippet, revision: 4, content, state: 'active' });
 	const conflict = await mongoose.models.Conflict.create({ account, user: creator, library: library._id, moved: true, snippet, local: null, base: null, server: { library: new mongoose.Types.ObjectId(), content: { ...content, text: 'Obsolete' } } });
-	const missing = await mongoose.models.Conflict.create({ account, user: creator, library: library._id, snippet: randomUUID(), local: { content }, base: null, server: { content } });
+	const missing = await mongoose.models.Conflict.create({ account, user: creator, library: library._id, snippet: randomUUID(), local: { content }, base: { trigger: 'old', replace: 'Previous', type: 'plain_text', language: 'plain_text' }, server: { content } });
 	const first = await ApiFixture.request('/conflicts?limit=1');
 	assert.equal(first.status, 200);
 	const [review] = first.value.items;
@@ -142,6 +142,7 @@ test('conflict review returns current server content and its library revision, i
 	const last = await ApiFixture.request('/conflicts?cursor=' + first.value.next_cursor);
 	assert.equal(last.value.items[0].id, missing.id);
 	assert.equal(last.value.items[0].server, null);
+	assert.deepEqual(last.value.items[0].base, { trigger: 'old', title: '', content: { version: 1, type: 'plain_text', text: 'Previous' } });
 	const validate = new Ajv({ strict: false }).compile(ApiSchema.response({ id: 'list_conflicts' }));
 	for (const page of [first, last]) assert.ok(validate(page.value), JSON.stringify(validate.errors));
 	const resolution = { operation_id: randomUUID(), base_library: review.library, base_revision: review.base_revision, choice: 'server' };
