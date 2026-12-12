@@ -839,18 +839,32 @@ test('two offline clients retain templates and conflicts; protocol 4 is rejected
 		assert.equal(response.status,200,JSON.stringify(result));
 		return result.library;
 	};
-	const oldDownload=()=>fetch(Fixture.origin+'/api/v2/sync?cursor='+oldCursor,{headers:oldHeaders});
+	// Check compatibility against the exact revision from the mutation, including the restore between the two trash actions.
+	const oldDownload = async expected => {
+		const url = Fixture.origin + '/api/v2/sync?cursor=' + oldCursor;
+		for (let attempt = 0; attempt < 10; attempt++) {
+			const response = await fetch(url, { headers: { ...oldHeaders, 'X-TypeRelay-Tab-Actions': '1' } });
+			assert.equal(response.status, 200);
+			const current = (await response.json()).libraries.find(row => row._id === library._id);
+			if (current?.revision === expected.revision) return fetch(url, { headers: oldHeaders });
+			await new Promise(resolve => setTimeout(resolve, 25));
+		}
+		assert.fail('Sync did not return library revision ' + expected.revision);
+	};
 	const snippetTarget={type:'snippet',id:body.snippets[0].id,library:library._id,revision:(await Libraries.get(ctx,library._id)).snippets[0].revision};
 	const trashed=await trashAction(snippetTarget,'trash');
-	const afterSnippetTrash=await oldDownload();
+	assert.equal(trashed.records[0].state, 'trashed');
+	const afterSnippetTrash=await oldDownload(trashed);
 	assert.equal(afterSnippetTrash.status,200);
 	const archived=(await afterSnippetTrash.json()).libraries.find(row=>row._id===library._id).records[0];
 	assert.equal(archived.state,'trashed');
 	assert.equal(archived.content.text,stored.text);
 	const restored=await trashAction({...snippetTarget,revision:trashed.records[0].revision},'restore',{...oldHeaders,'X-TypeRelay-Tab-Actions':'1'});
-	assert.equal((await oldDownload()).status,412);
-	await trashAction({type:'library',id:library._id,library:library._id,revision:restored.revision},'trash');
-	const afterLibraryTrash=await oldDownload();
+	assert.equal(restored.records[0].state, 'active');
+	assert.equal((await oldDownload(restored)).status,412);
+	const trashedLibrary=await trashAction({type:'library',id:library._id,library:library._id,revision:restored.revision},'trash');
+	assert.equal(trashedLibrary.state, 'trashed');
+	const afterLibraryTrash=await oldDownload(trashedLibrary);
 	assert.equal(afterLibraryTrash.status,200);
 	const archivedLibrary=(await afterLibraryTrash.json()).libraries.find(row=>row._id===library._id);
 	assert.equal(archivedLibrary.state,'trashed');
