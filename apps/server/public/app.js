@@ -39,7 +39,10 @@ class TypeRelay {
 		this.trialCountdown = new TrialCountdown(this);
 		this.emailConfirmation = new EmailConfirmation(this);
 		document.querySelectorAll('.library').forEach(node => this.libraries.set(node.dataset.id, JSON.parse(node.dataset.record)));
-		document.addEventListener('input', event => { if ((['trigger', 'personal-trigger'].includes(event.target.id) || event.target.hasAttribute('data-import-trigger')) && !event.isComposing) Abbreviation.field(event.target); });
+		document.addEventListener('input', event => {
+			if (event.target.id === 'yaml') document.querySelector('#preview-result').textContent = '';
+			if ((['trigger', 'personal-trigger'].includes(event.target.id) || event.target.hasAttribute('data-import-trigger')) && !event.isComposing) Abbreviation.field(event.target);
+		});
 		document.addEventListener('compositionend', event => { if (event.target.id === 'trigger') Abbreviation.field(event.target); });
 		document.addEventListener('submit', event => this.onSubmit(event));
 		document.addEventListener('invalid', event => {
@@ -73,16 +76,24 @@ class TypeRelay {
 			if (event.target.id === 'yaml-file') {
 				const input = event.target, file = input.files[0], yaml = document.querySelector('#yaml'), version = this.formVersion;
 				const current = () => input.isConnected && input.files[0] === file && version === this.formVersion;
+				const preview = document.querySelector('#preview'), save = document.querySelector('#record-form button[type=submit]');
+				document.querySelector('#preview-result').textContent = '';
+				preview.disabled = save.disabled = !!file;
 				yaml.value = '';
 				yaml.readOnly = !!file;
 				if (!file) return;
 				try { const source = await file.text(); if (current()) yaml.value = source; }
 				catch (error) { if (current()) this.toast(error.message, 'error'); }
-				finally { if (current()) yaml.readOnly = false; }
+				finally { if (current()) yaml.readOnly = preview.disabled = save.disabled = false; }
 			}
 			if (event.target.hasAttribute('data-white-label-file') && event.target.files[0]) await this.whiteLabelUpload(event.target).catch(error => this.toast(error.message, 'error'));
 		});
-		document.querySelector('#form-modal')?.addEventListener('hide.bs.modal', event => { if (this.submitting) event.preventDefault(); });
+		document.querySelector('#form-modal')?.addEventListener('hide.bs.modal', event => {
+			if (this.submitting) return event.preventDefault();
+			if (event.target.dataset.preserveEditor === 'true') return;
+			this.formVersion = (this.formVersion || 0) + 1;
+			this.importSource = null;
+		});
 		document.querySelector('#form-modal')?.addEventListener('hidden.bs.modal', () => {
 			const modal = document.querySelector('#form-modal');
 			if (modal.dataset.preserveEditor === 'true') { delete modal.dataset.preserveEditor; return; }
@@ -827,8 +838,14 @@ class TypeRelay {
 			return bootstrap.Modal.getInstance(document.querySelector('#form-modal')).hide();
 		}
 		if (button.id === 'preview') {
-			const preview = await this.request('import/preview', 'POST', { yaml: document.querySelector('#yaml').value });
-			document.querySelector('#preview-result').textContent = 'Valid: ' + preview.matches.length + ' snippets';
+			const field = document.querySelector('#yaml'), yaml = field.value, input = document.querySelector('#yaml-file'), file = input.files[0], version = this.formVersion;
+			if (field.readOnly) return;
+			const current = () => field.isConnected && !field.readOnly && field.value === yaml && input.files[0] === file && this.formVersion === version;
+			try {
+				const preview = await this.request('import/preview', 'POST', { yaml });
+				if (current()) document.querySelector('#preview-result').textContent = 'Valid: ' + preview.matches.length + ' snippets';
+			} catch (error) { if (current()) throw error; }
+			return;
 		}
 		if (data.role || data.removeMember) {
 			if (data.removeMember && !await this.confirm('Remove team access?')) return;

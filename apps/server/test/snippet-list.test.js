@@ -534,3 +534,20 @@ test('a refresh failure after saving cannot reject the completed write', async t
 	assert.equal(notice.icon, 'warning');
 	assert.match(notice.message, /Saved/);
 });
+
+test('YAML validation results stay with the reviewed file, text and form', async t => {
+	const { client, document } = await SyncFixture.create(t);
+	const editor = document.querySelector('#editor');
+	editor.innerHTML = pug.renderFile('./views/ajax/form.pug', { kind: 'library', library: null });
+	const field = document.querySelector('#yaml'), input = document.querySelector('#yaml-file'), target = document.querySelector('#preview');
+	Object.defineProperty(input, 'files', { writable: true, value: [] });
+	for (const change of [() => { field.value = 'new'; }, () => { input.files = [{}]; }, () => { editor.replaceChildren(); }]) {
+		const deferred = Promise.withResolvers();
+		client.request = () => deferred.promise;
+		const pending = client.onClick({ target });
+		change();
+		deferred.resolve({ matches: [{}] });
+		await pending;
+		assert.ok(!document.querySelector('#preview-result')?.textContent);
+	}
+});
