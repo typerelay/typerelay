@@ -183,6 +183,7 @@ h1, h2, h3, p { margin: 0; }
 .mobile-select-menu button[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-dark); font-weight: 700; }
 
 .mobile-flow { padding: 0 !important; }
+#rich-image-modal { --bs-modal-margin: max(1rem, var(--app-inset-top), var(--app-inset-bottom), var(--app-inset-left), var(--app-inset-right)); }
 .mobile-flow .modal-dialog { width: min(100%, 48rem); height: 100dvh; max-width: none; margin: 0 auto; }
 .mobile-flow .modal-content { height: 100dvh; border: 0; border-radius: 0; background: var(--bg); overflow: hidden; }
 #editor-content, #detail-content { height: 100%; min-height: 0; }

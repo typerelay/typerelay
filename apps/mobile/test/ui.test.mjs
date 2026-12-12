@@ -212,7 +212,7 @@ test('saving a mobile rich snippet caches the image and preserves the same URL i
   const prefix = '🌲 ' + url + '\n\n[Original](' + url + ') ';
   const markdown = prefix + '![Tree](' + url + ')';
   const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
-  const save = source.slice(source.indexOf(' static save ='), source.indexOf(' static async use('));
+  const save = source.slice(source.indexOf(' static async persistDraft('), source.indexOf(' static async use('));
   const calls = [];
   dom.window.ImageSources = (await import('../../server/browser/image-sources.js')).ImageSources;
   dom.window.TemplateRuntime = { call: async (operation, input) => {
@@ -222,7 +222,7 @@ test('saving a mobile rich snippet caches the image and preserves the same URL i
   } };
   dom.window.Native = { call: async (action, request) => { if (action === 'save') calls.push(request.entry.replace); } };
   dom.window.Modal = { getInstance: () => null };
-  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return { value: id === "snippet-type" ? "rich_text" : "" }; } static async persistDraft() {} static async load() {} static switchScreen() {} static toast() {} static async sync() {} ' + save + '}'));
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return { value: id === "snippet-type" ? "rich_text" : "" }; } static draftJob = Promise.resolve(); static async load() {} static switchScreen() {} static toast() {} static async sync() {} ' + save + '}'));
   const app = dom.window.MobileApp;
   app.template = { content: async () => ({}) };
   app.richView = { pending: [], content: () => markdown, editor: { commands: { setContent() {} } } };
@@ -479,5 +479,88 @@ test('mobile sync uses its returned snapshot, reloads on failure and ignores sta
   pending.shift().resolve(state(6)); await assert.rejects(failure, /Offline/);
   assert.equal(app.$('sync-status').textContent, '6 pending · Sync unavailable');
   assert.deepEqual(applied, [1, 3, 5, 6]);
+ } finally { dom.window.close(); }
+});
+
+test('discard and delete clear the draft after queued writes and suppress late captures', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const method = (start, end) => source.slice(source.indexOf(' static ' + start), source.indexOf(' static ' + end));
+ const methods = method('scheduleDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrashCount') + method('async discardDraft', 'async finishEditorClose');
+ for (const action of ['discard', 'delete']) {
+  const dom = new JSDOM('<div id="form-modal"><div id="editor-content"></div></div>', { runScripts: 'outside-only' });
+  try {
+   const writes = []; const gate = Promise.withResolvers();
+   dom.window.Native = { call: async (kind, request) => {
+    if (kind === 'delete') return;
+    assert.equal(kind, 'draft'); writes.push(request.draft?.fields.replace ?? null);
+    if (writes.length === 1) await gate.promise;
+   } };
+   dom.window.Modal = { getInstance: () => ({ hide() {} }) };
+   dom.window.Swal = { fire: async () => ({ isConfirmed: true }) };
+   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static editing = { record_revision: 1 }; static editorDirty = true; static $(id) { return document.getElementById(id); } static input() { return { value: this.text }; } static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
+   const app = dom.window.MobileApp;
+   app.text = 'first'; const first = app.persistDraft();
+   app.text = 'second'; const second = app.persistDraft();
+   app.scheduleDraft();
+   const clear = action === 'discard' ? app.discardDraft(true) : app.deleteSnippet({ permissions: { edit: true } }, { revision: 1 }, true);
+   await new Promise(resolve => setImmediate(resolve));
+   assert.deepEqual(writes, ['first']);
+   app.text = 'late'; app.scheduleDraft(); await app.persistDraft();
+   gate.resolve(); await Promise.all([first, second, clear]);
+   assert.deepEqual(writes, ['first', 'second', null]); assert.equal(app.editing, null); assert.equal(app.editorDirty, false);
+  } finally { dom.window.close(); }
+ }
+});
+
+test('the mobile Image dialog preserves the editor on insert and cancellation', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const library = { _id: 'one', name: 'Mine', permissions: { edit: true } };
+ const snippet = { id: 'hello', revision: 2, content: { type: 'rich_text', markdown: 'Unsaved text' } };
+ const edit = pug.renderFile(fileURLToPath(new URL('../views/ajax/edit.pug', import.meta.url)), { library, libraries: [library], snippet });
+ const dom = new JSDOM(shell, { runScripts: 'outside-only' });
+ try {
+  const { document, Event } = dom.window;
+  document.getElementById('editor-content').innerHTML = edit;
+  const editor = document.getElementById('form-modal'); editor.classList.add('show');
+  const image = document.getElementById('rich-image-modal');
+  const form = document.getElementById('rich-image-form');
+  assert.ok(document.querySelector('[data-rich-command="image"]')); assert.ok(image.contains(form));
+  const modal = node => ({ show() { node.classList.add('show'); }, hide() { node.dispatchEvent(new Event('hide.bs.modal')); node.classList.remove('show'); node.dispatchEvent(new Event('hidden.bs.modal')); } });
+  dom.window.Modal = { getInstance: modal, getOrCreateInstance: modal };
+  const inserted = [];
+  const { RichEditor } = await import('../../server/browser/rich-editor.js');
+  dom.window.RichEditor = class {
+   constructor(field, host, toolbar, options) { this.options = options; }
+   editor = { commands: { focus() {} }, chain: () => ({ focus() { return this; }, setImage(data) { inserted.push(data); return this; }, run() {} }) };
+  };
+  dom.window.RichEditor.prototype.image = dom.window.eval('({' + RichEditor.prototype.image.toString() + '}).image');
+  const configure = source.slice(source.indexOf(' static configureEditor()'), source.indexOf(' static async remoteImage('));
+  const hidden = source.split('\n').find(line => line.includes("MobileApp.$('form-modal').addEventListener('hidden.bs.modal'"));
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static template = { attach() {} }; static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } static async hydrateImages() {} static async remoteImage() { return { id: "photo" }; } ' + configure + '}') + '\n' + hidden);
+  const app = dom.window.MobileApp;
+  app.configureEditor();
+  const view = app.richView;
+  const insert = view.image(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(editor.classList.contains('show'), false); assert.equal(image.classList.contains('show'), true);
+  assert.equal(editor.dataset.preserveEditor, undefined);
+  document.getElementById('rich-image-url').value = 'https://example.test/photo.png';
+  document.getElementById('rich-image-alt').value = 'Photo';
+  form.requestSubmit(); await insert;
+  assert.equal(inserted.length, 1); assert.equal(inserted[0].src, 'typerelay-asset:photo'); assert.equal(inserted[0].alt, 'Photo');
+  const pending = Promise.withResolvers();
+  app.remoteImage = () => pending.promise;
+  const cancel = view.image(); await new Promise(resolve => setImmediate(resolve));
+  document.getElementById('rich-image-url').value = 'https://example.test/stale.png';
+  form.requestSubmit(); modal(image).hide(); await cancel;
+  assert.equal(inserted.length, 1); assert.equal(editor.classList.contains('show'), true);
+  const upload = view.image(); await new Promise(resolve => setImmediate(resolve));
+  pending.resolve({ id: 'stale' }); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(image.classList.contains('show'), true);
+  dom.window.Native = { call: async (action, data) => { assert.equal(action, 'asset_import'); assert.equal(data.base64, 'AQID'); return { id: 'local' }; } };
+  Object.defineProperty(document.getElementById('rich-image-file'), 'files', { value: [{ size: 3, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }] });
+  form.requestSubmit(); await upload;
+  assert.equal(inserted.length, 2); assert.equal(inserted[1].src, 'typerelay-asset:local');
+  assert.equal(document.getElementById('replace').value, 'Unsaved text'); assert.equal(app.richView, view);
  } finally { dom.window.close(); }
 });

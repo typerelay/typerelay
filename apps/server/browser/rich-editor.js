@@ -99,7 +99,45 @@ export class RichEditor {
 		this.refresh();
 	}
 	async link() { const previous = this.editor.getAttributes('link').href || ''; const result = await Swal.fire({ title: previous ? 'Edit link' : 'Add link', input: 'url', inputLabel: 'URL', inputValue: previous, showCancelButton: true, target: document.querySelector('#form-modal') }); if (!result.isConfirmed) return; const href = String(result.value || '').trim(); if (href) this.editor.chain().focus().extendMarkRange('link').setLink({ href }).run(); else this.editor.chain().focus().extendMarkRange('link').unsetLink().run(); }
-	async image() { const modalElement = document.querySelector('#rich-image-modal'); const form = document.querySelector('#rich-image-form'); form.reset(); document.querySelector('#rich-image-width').value = '640'; const editorModal = document.querySelector('#form-modal'); const restore = editorModal.classList.contains('show'); if (restore) { editorModal.dataset.preserveEditor = 'true'; await new Promise(resolve => { editorModal.addEventListener('hidden.bs.modal', resolve, { once: true }); bootstrap.Modal.getInstance(editorModal).hide(); }); } const modal = bootstrap.Modal.getOrCreateInstance(modalElement); const result = await new Promise(resolve => { const finish = value => { form.removeEventListener('submit', submit); modalElement.removeEventListener('hidden.bs.modal', cancel); resolve(value); }; const cancel = () => finish(null); const submit = async event => { event.preventDefault(); const button = event.submitter; if (button) button.disabled = true; try { const file = document.querySelector('#rich-image-file').files[0]; const url = document.querySelector('#rich-image-url').value.trim(); if (!file && !url) throw new Error('Choose a file or enter a remote URL'); const asset = file ? await this.options.upload(file) : await this.options.remote(url); finish({ asset, alt: document.querySelector('#rich-image-alt').value, title: document.querySelector('#rich-image-title').value, placement: document.querySelector('#rich-image-placement').value, width: Number(document.querySelector('#rich-image-width').value) }); modal.hide(); } catch (error) { this.options.onError?.(error); } finally { if (button) button.disabled = false; } }; form.addEventListener('submit', submit); modalElement.addEventListener('hidden.bs.modal', cancel, { once: true }); modal.show(); }); if (restore) bootstrap.Modal.getOrCreateInstance(editorModal).show(); if (!result) { this.editor.commands.focus(); return; } const source = `typerelay-asset:${result.asset.id}`; if (result.placement === 'inline' && result.width === 640) this.editor.chain().focus().setImage({ src: source, alt: result.alt, title: result.title }).run(); else { const image = document.querySelector('#rich-image-html-template').content.firstElementChild.cloneNode(); image.src = source; image.alt = result.alt; image.title = result.title; image.width = result.width; image.dataset.placement = result.placement; this.editor.chain().focus().insertContent({ type: 'rawHtml', attrs: { html: image.outerHTML } }).run(); } }
+	async image() {
+		const Modal = this.options.Modal || bootstrap.Modal;
+		const modalElement = document.querySelector('#rich-image-modal');
+		const form = document.querySelector('#rich-image-form');
+		const editorModal = document.querySelector('#form-modal');
+		const restore = editorModal.classList.contains('show');
+		form.reset();
+		if (restore) {
+			editorModal.dataset.preserveEditor = 'true';
+			await new Promise(resolve => { editorModal.addEventListener('hidden.bs.modal', resolve, { once: true }); Modal.getInstance(editorModal).hide(); });
+		}
+		const modal = Modal.getOrCreateInstance(modalElement);
+		const button = form.querySelector('[type="submit"]');
+		let result = null;
+		await new Promise(resolve => {
+			let active = true;
+			const submit = async event => {
+				event.preventDefault();
+				if (button.disabled) return;
+				button.disabled = true;
+				try {
+					const file = document.querySelector('#rich-image-file').files[0];
+					const url = document.querySelector('#rich-image-url').value.trim();
+					if (!file && !url) throw new Error('Choose a file or enter a remote URL');
+					const asset = file ? await this.options.upload(file) : await this.options.remote(url);
+					if (!active) return;
+					result = { asset, alt: document.querySelector('#rich-image-alt').value, title: document.querySelector('#rich-image-title').value, placement: document.querySelector('#rich-image-placement').value, width: Number(document.querySelector('#rich-image-width').value) };
+					modal.hide();
+				} catch (error) { if (active) { button.disabled = false; this.options.onError?.(error); } }
+			};
+			form.addEventListener('submit', submit);
+			modalElement.addEventListener('hide.bs.modal', () => { active = false; form.removeEventListener('submit', submit); }, { once: true });
+			modalElement.addEventListener('hidden.bs.modal', () => { button.disabled = false; resolve(); }, { once: true });
+			modal.show();
+		});
+		if (restore) Modal.getOrCreateInstance(editorModal).show();
+		if (!result) { this.editor.commands.focus(); return; }
+		const source = `typerelay-asset:${result.asset.id}`; if (result.placement === 'inline' && result.width === 640) this.editor.chain().focus().setImage({ src: source, alt: result.alt, title: result.title }).run(); else { const image = document.querySelector('#rich-image-html-template').content.firstElementChild.cloneNode(); image.src = source; image.alt = result.alt; image.title = result.title; image.width = result.width; image.dataset.placement = result.placement; this.editor.chain().focus().insertContent({ type: 'rawHtml', attrs: { html: image.outerHTML } }).run(); }
+	}
 	async refreshImage() { const source = String(this.editor.getAttributes('image').src || ''); if (!source.startsWith('typerelay-asset:')) throw new Error('Select a cached remote image first'); const asset = await this.options.refresh(source.slice(16)); this.editor.chain().focus().updateAttributes('image', { src: `typerelay-asset:${asset.id}` }).run(); }
 	async html() { const previous = this.editor.isActive('rawHtml') ? this.editor.getAttributes('rawHtml').html : ''; const result = await Swal.fire({ title: previous ? 'Edit raw HTML' : 'Insert raw HTML', input: 'textarea', inputLabel: 'HTML is preserved and sanitized when rendered', inputValue: previous, showCancelButton: true, confirmButtonText: 'Apply', target: document.querySelector('#form-modal'), preConfirm: async value => { try { await RichTextRuntime.render({ markdown: String(value || '') }, {}, true); return String(value || ''); } catch (error) { Swal.showValidationMessage(error.message); return false; } } }); if (!result.isConfirmed) return; if (previous) this.editor.chain().focus().updateAttributes('rawHtml', { html: String(result.value || '') }).run(); else this.editor.chain().focus().insertContent({ type: 'rawHtml', attrs: { html: String(result.value || '') } }).run(); }
 	prepareMarkdown(source) {
