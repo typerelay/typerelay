@@ -580,15 +580,6 @@ impl App {
     }
     fn handle_inner(&mut self, event: Event) -> Result<()> {
         if self.workflow.is_some() { return self.workflow_event(event); }
-        if matches!(&event, Event::Key(key) if key.kind!=KeyEventKind::Release && key.modifiers.contains(KeyModifiers::CONTROL) && key.code==KeyCode::Char('p')) { self.workflow=Some(if self.draft_gate||self.screen==Screen::Edit||self.effective_screen()==Screen::Edit{Workflow::editor_commands()}else{Workflow::commands()}); return Ok(()); }
-
-        if let Some(dialog)=&mut self.ai_dialog {if dialog.event(event).is_some(){self.ai_dialog=None;}return Ok(());}
-        if matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.code==KeyCode::Esc)&&self.writing.is_some(){self.cancel_writing();return Ok(());}
-        if matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('g')) {
-            if self.screen==Screen::Edit{return self.write_action(0);}
-            if self.screen==Screen::Settings{self.ai_dialog=Some(crate::ai_dialog::Dialog::new(self.settings.config_dir().to_path_buf()));return Ok(());}
-        }
-        if self.screen==Screen::Edit&&matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('z')){return self.write_action(1);}
         if let Some(dialog)=&mut self.template_dialog {
             if let Some(outcome)=dialog.event(event) { match outcome {
                 crate::template_dialog::Outcome::Cancel=>(),
@@ -610,10 +601,19 @@ impl App {
                 },
 				crate::template_dialog::Outcome::Copy{rendered,values}=>{
 					if let Some((name,revision))=&self.fill_base{let current=self.store.open(name)?;anyhow::ensure!(current.revision==*revision,"Library changed; reopen the template before copying");}
-					if let Some(content)=self.rich_fill.take(){let(result,payload)=typerelay_client::panel::Panel::rich_payload(&self.store.directory,&content,values,false)?;typerelay_client::clipboard::PasteJob::copy_payload(payload)?;self.record_copy(result.characters);self.message(Self::copy_status(true,false,result.enter_actions,result.tab_actions),false);}else{let characters=rendered.text.chars().count();typerelay_client::clipboard::PasteJob::copy_text(rendered.text)?;self.record_copy(characters);self.message(Self::copy_status(false,rendered.cursor.is_some(),rendered.enter_actions,rendered.tab_actions),false);}
+					if let Some(content)=&self.rich_fill{let(result,payload)=typerelay_client::panel::Panel::rich_payload(&self.store.directory,content,values,false)?;typerelay_client::clipboard::PasteJob::copy_payload(payload)?;self.record_copy(result.characters);self.message(Self::copy_status(true,false,result.enter_actions,result.tab_actions),false);}else{let characters=rendered.text.chars().count();typerelay_client::clipboard::PasteJob::copy_text(rendered.text)?;self.record_copy(characters);self.message(Self::copy_status(false,rendered.cursor.is_some(),rendered.enter_actions,rendered.tab_actions),false);}
 				}
 			} self.template_dialog=None; self.fill_base=None;self.rich_fill=None; } return Ok(());
         }
+        if matches!(&event, Event::Key(key) if key.kind!=KeyEventKind::Release && key.modifiers.contains(KeyModifiers::CONTROL) && key.code==KeyCode::Char('p')) { self.workflow=Some(if self.draft_gate||self.screen==Screen::Edit||self.effective_screen()==Screen::Edit{Workflow::editor_commands()}else{Workflow::commands()}); return Ok(()); }
+
+        if let Some(dialog)=&mut self.ai_dialog {if dialog.event(event).is_some(){self.ai_dialog=None;}return Ok(());}
+        if matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.code==KeyCode::Esc)&&self.writing.is_some(){self.cancel_writing();return Ok(());}
+        if matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('g')) {
+            if self.screen==Screen::Edit{return self.write_action(0);}
+            if self.screen==Screen::Settings{self.ai_dialog=Some(crate::ai_dialog::Dialog::new(self.settings.config_dir().to_path_buf()));return Ok(());}
+        }
+        if self.screen==Screen::Edit&&matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('z')){return self.write_action(1);}
         if let Event::Key(key) = event {
             if key.kind == KeyEventKind::Release { return Ok(()); }
             if self.screen == Screen::Move {
@@ -1430,6 +1430,39 @@ mod tests {
         assert_eq!(App::value(&app.search), "needle");
         assert_eq!(App::value(&app.global_search), "");
     }
+    #[test]
+    fn undo_in_fill_dialog_only_changes_the_answer() {
+        let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
+        app.file = Some(app.store.create("Templates").unwrap()); app.screen = Screen::Browse;
+        app.edit(true).unwrap();
+        app.expansion.insert_str("Hello {{name}}");
+        Fixture::key(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+        app.handle(Event::Paste("Alice".into()));
+        Fixture::key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(App::value(&app.expansion), "Hello {{name}}");
+        app.handle(Event::Paste("Bob".into()));
+        let dialog = app.template_dialog.as_mut().unwrap();
+        let result = dialog.event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(matches!(result, Some(crate::template_dialog::Outcome::Copy { rendered, .. }) if rendered.text=="Hello Bob"));
+    }
+
+    #[test]
+    fn invalid_link_keeps_rich_copy_mode_for_retry() {
+        let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
+        app.file = Some(app.store.create("Templates").unwrap()); app.screen = Screen::Browse;
+        app.edit(true).unwrap(); app.rich = true;
+        app.expansion = App::text("[Profile]({{url}})");
+        app.variables.insert("url".into(), typerelay_core::template::Variable { default:"https://example.test".into(), ..Default::default() });
+        Fixture::key(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+        assert!(app.rich_fill.is_some(), "{}", app.status);
+        app.handle(Event::Paste("oops".into()));
+        for _ in 0..2 {
+            Fixture::key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(app.status.contains("Template link values"), "{}", app.status);
+            assert!(app.template_dialog.is_some() && app.rich_fill.is_some());
+        }
+    }
+
     #[test]
     fn global_search_f10_opens_the_existing_fill_dialog() {
         let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());

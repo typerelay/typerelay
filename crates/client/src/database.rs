@@ -373,6 +373,10 @@ impl Database {
                 continue;
             };
             let base_library: Value = serde_json::from_str(&base_library)?;
+            // Offline creations in Trash have no server operation to replay after the pull.
+            self.connection.execute("UPDATE snippets SET data=json_set(data,'$.local_trash',json('true'))
+                WHERE library=?1 AND json_extract(data,'$.state')='trashed' AND julianday(json_extract(data,'$.expires_at'))>julianday('now')
+                AND NOT EXISTS(SELECT 1 FROM base_snippets WHERE base_snippets.id=snippets.id)", [id])?;
 			let mut statement=self.connection.prepare("SELECT data FROM base_snippets WHERE library=?1")?;
 			let bases=statement.query_map([id],|row|row.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?.into_iter().map(|text|serde_json::from_str::<Value>(&text)).collect::<std::result::Result<Vec<_>,_>>()?;
             for base in &bases {
@@ -1062,6 +1066,24 @@ impl Database {
         }
         Ok(())
     }
+    // Only for moves about to be discarded. The server pull can already have replaced
+    // the local copy, so take the last edited content from the queue, not the projection.
+    fn fold_cancelled_move_edits(pending: &mut [(i64, Value)], cancelled: impl Fn(&str) -> bool) {
+        let mut edits = std::collections::BTreeMap::new();
+        for (_, operation) in pending.iter_mut().rev() {
+            if operation["kind"] == "edit" && operation["library"].as_str().is_some_and(&cancelled) {
+                for change in operation["body"]["changes"].as_array().into_iter().flatten() {
+                    if let Some(id) = change["id"].as_str() && change["value"].is_object() {
+                        edits.entry(id.to_owned()).or_insert_with(|| change["value"].clone());
+                    }
+                }
+            } else if operation["kind"] == "batch" && operation["body"]["destination_library"].as_str().is_some_and(&cancelled) {
+                for item in operation["body"]["items"].as_array_mut().into_iter().flatten() {
+                    if let Some(value) = item["id"].as_str().and_then(|id| edits.remove(id)) { item["value"] = value; }
+                }
+            }
+        }
+    }
     fn cancel_enrollment(&self, library: &str, reason: &str) -> Result<Vec<String>> {
         // The temporary ID never became a server library. Keep its current local records and pending edits.
         self.connection.execute("UPDATE libraries SET synced=0,version=version+1 WHERE id=?1", [library])?;
@@ -1069,7 +1091,9 @@ impl Database {
         self.connection.execute("UPDATE libraries SET data=json_set(data,'$.state','trashed','$.expires_at',COALESCE(json_extract(data,'$.expires_at'),?2)) WHERE id=?1 AND json_extract(data,'$.state') IN ('trashed','purge_pending')", params![library,expires])?;
         self.connection.execute("UPDATE snippets SET data=json_set(data,'$.state','trashed','$.expires_at',COALESCE(json_extract(data,'$.expires_at'),?2)) WHERE library=?1 AND json_extract(data,'$.state') IN ('trashed','purge_pending')", params![library,expires])?;
         let mut recovered = Vec::new();
-        for (seq, pending) in self.pending()? {
+        let mut operations = self.pending()?;
+        Self::fold_cancelled_move_edits(&mut operations, |id| id == library);
+        for (seq, pending) in operations {
             if pending["kind"] == "create" { continue; }
             if pending["library"] != library && pending["body"]["destination_library"] != library && pending["source"] != library && pending["destination"] != library { continue; }
             // A cross-library move needs review because the other library retains its server baseline.
@@ -1456,14 +1480,23 @@ impl Database {
         }
         if admission_failed && tombstoned.is_empty() && purged.is_empty() && response["accessible"].is_null() { return Ok(Vec::new()); }
         let mut pending = self.pending()?;
+        // A mixed batch may be cancelled by one tombstone before the destination is removed.
+        if !purged.is_empty() { Self::fold_cancelled_move_edits(&mut pending, |id| purged.contains(id)); }
         self.remove_tombstoned_operations(&tombstoned, &mut pending)?;
         if !purged.is_empty() {
+            let mut recovered = Vec::new();
             for (seq, operation) in &mut pending {
                 if Self::operation_mentions_library(operation, |id| purged.contains(id)) {
+                    if operation["kind"] == "batch" && operation["library"].as_str().is_some_and(|id| !purged.contains(id))
+                        && let Some(items) = operation["body"]["items"].as_array_mut() {
+                        items.retain(|item| item["value"].is_object());
+                        recovered.extend(self.recover_operation(operation, "Move destination was permanently removed")?);
+                    }
                     self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
                     *operation = Value::Null;
                 }
             }
+            if !recovered.is_empty() { self.write_last_failure("Move destination was permanently removed. Check Recovery for your edits.", &recovered)?; }
             pending.retain(|(_, operation)| !operation.is_null());
         }
         if let Some(accessible) = response["accessible"].as_array() {
@@ -2421,6 +2454,100 @@ mod tests {
         db.set_meta("detached",&json!([detached])).unwrap();
         db.set_meta("statistics_identity",&identity).unwrap();
         (identity,response)
+    }
+
+    #[test]
+    fn purged_move_destination_keeps_only_surviving_edits() {
+        for (edit_again, remove_source) in [(false, false), (true, false), (true, true)] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let (identity, mut response) = disconnected(&db);
+            db.apply_pull(&response, &identity).unwrap();
+            db.apply(&json!({"library":{"_id":"destination","name":"Other","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]}}), None).unwrap();
+            let source = db.editor("Source").unwrap();
+            db.edit_move(&source, 0, Fixture::entry("one", "Edited on move"), "destination").unwrap();
+            if edit_again { db.edit(&db.editor("Other").unwrap(), Some(0), Some(Fixture::entry("one", "Latest"))).unwrap(); }
+            response["purged"] = json!(["destination"]);
+            if remove_source {
+                response["libraries"][0]["records"] = json!([]);
+                response["tombstones"] = json!([{"library":"source","id":source.ids[0],"revision":2}]);
+            }
+            db.apply_pull(&response, &identity).unwrap();
+            assert!(!db.has_pending().unwrap());
+            let rows = db.recovery().unwrap();
+            if remove_source { assert!(rows.is_empty()); continue; }
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["library"], "source");
+            assert_eq!(rows[0]["data"]["item"]["value"]["content"]["text"], if edit_again { "Latest" } else { "Edited on move" });
+            assert_eq!(db.editor("Source").unwrap().entries[0].replace, "One");
+            db.apply_pull(&response, &identity).unwrap();
+            assert_eq!(db.recovery().unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn cancelled_bulk_move_keeps_later_edits_only_for_surviving_items() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let (identity, mut response) = disconnected(&db);
+        let mut removed = response["libraries"][0]["records"][0].clone();
+        removed["id"] = json!("removed"); removed["trigger"] = json!("other"); removed["position"] = json!(1);
+        response["libraries"][0]["records"].as_array_mut().unwrap().push(removed);
+        db.apply_pull(&response, &identity).unwrap();
+        db.apply(&json!({"library":{"_id":"destination","name":"Other","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]}}), None).unwrap();
+        let source = db.editor("Source").unwrap();
+        db.batch(&source.id, Some("destination"), &db.batch_items(&source, &source.ids).unwrap()).unwrap();
+        db.edit(&db.editor("Other").unwrap(), Some(0), Some(Fixture::entry("one", "Keep edit"))).unwrap();
+        response["libraries"][0]["records"].as_array_mut().unwrap().pop();
+        response["purged"] = json!(["destination"]);
+        response["tombstones"] = json!([{"library":"source","id":"removed","revision":2}]);
+        db.apply_pull(&response, &identity).unwrap();
+        assert!(!db.has_pending().unwrap());
+        let rows = db.recovery().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["snippet"], source.ids[0]);
+        assert_eq!(rows[0]["data"]["item"]["value"]["content"]["text"], "Keep edit");
+    }
+
+    #[test]
+    fn rejected_enrollment_recovers_the_latest_edit_of_an_inbound_move() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let (identity, response) = disconnected(&db);
+        db.apply_pull(&response, &identity).unwrap();
+        let file = db.create("Local").unwrap();
+        db.enroll_id(&file.id).unwrap();
+        let source = db.editor("Source").unwrap();
+        db.edit_move(&source, 0, Fixture::entry("one", "First"), &file.id).unwrap();
+        for text in ["Second", "Third"] {
+            db.edit(&db.editor_id(&file.id).unwrap(), Some(0), Some(Fixture::entry("one", text))).unwrap();
+        }
+        db.apply_pull(&response, &identity).unwrap();
+        let (seq, op) = db.next_pending().unwrap().unwrap();
+        assert_eq!(op["kind"], "create");
+        db.record_failed_operation(&op, "Too many libraries").unwrap();
+        db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq]).unwrap();
+        db.apply_pull(&response, &identity).unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.editor("Source").unwrap().entries[0].replace, "One");
+        assert_eq!(db.recovery().unwrap()[0]["data"]["item"]["value"]["content"]["text"], "Third");
+    }
+
+    #[test]
+    fn reconnect_preserves_never_uploaded_trash_until_restore() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let (identity, response) = disconnected(&db);
+        let file = db.edit(&db.editor("Source").unwrap(), None, Some(Fixture::entry("two","Not uploaded"))).unwrap();
+        db.edit(&file, Some(1), None).unwrap();
+        let before = db.trash().unwrap();
+        assert_eq!(before.len(), 1);
+        db.apply_pull(&response, &identity).unwrap();
+        db.apply_pull(&response, &identity).unwrap();
+        assert_eq!(db.trash().unwrap(), before);
+        assert!(!db.has_pending().unwrap());
+        db.trash_action(&before[0], "restore").unwrap();
+        let changes = db.pending().unwrap();
+        assert_eq!(changes.len(), 1);
+        let change = &changes[0].1["body"]["changes"][0];
+        assert!(change["base_revision"].is_null());
+        assert_eq!(change["value"]["content"]["text"], "Not uploaded");
     }
 
     #[test]
