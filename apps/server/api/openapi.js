@@ -44,7 +44,7 @@ export class ApiSchema {
 		if (operation.id === 'list_conflicts') return page({ type: 'object', properties: { id: string, library: string, snippet: string, base_revision: revision, local: { ...value, type: ['object', 'null'] }, base: { ...value, type: ['object', 'null'] }, server: { ...snippet, type: ['object', 'null'] } } });
 		if (operation.id === 'list_devices') return page({ type: 'object', properties: { id: string, name: string, createdAt: { type: 'string', format: 'date-time' } } });
 		if (operation.id === 'preview_import') return { type: 'object', properties: { entries: { type: 'array', items: { type: 'object', properties: { key: string, name: string, title: string, trigger: { type: ['string', 'null'] }, original_trigger: { type: ['string', 'null'] }, content: value.properties.content, warnings: { type: 'array', items: string }, error: string } } }, warnings: { type: 'array', items: string } } };
-		return { type: 'object', properties: { library, libraries: { type: 'array', items: library }, conflicts: { type: 'array', items: string }, moved: { type: 'array', items: string }, trashed: { type: 'array', items: string }, purged: { type: 'array', items: string }, found: { type: 'boolean' } }, additionalProperties: true };
+		return { type: 'object', properties: { library, libraries: { type: 'array', items: library }, conflicts: { type: 'array', items: string }, conflict_snippets: { type: 'array', items: string, description: 'Snippet IDs requiring conflict review in this upload.' }, moved: { type: 'array', items: string }, trashed: { type: 'array', items: string }, purged: { type: 'array', items: string }, found: { type: 'boolean' } }, additionalProperties: true };
 	}
 	static specification() {
 		const paths = {};

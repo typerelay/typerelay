@@ -351,3 +351,11 @@ test('MCP delegation enforces its secret and audience and follows grant revocati
 	await Integration.updateOne({ _id: ctx.credential }, { $set: { revoked: true } });
 	await assert.rejects(Auth.integration('Bearer ' + bridge.access_token), /revoked/);
 });
+
+test('the write response documents snippet IDs separately from conflict IDs', () => {
+	const response = ApiSchema.response({ id: 'update_snippet' });
+	assert.equal(response.properties.conflict_snippets.items.type, 'string');
+	const validate = new Ajv({ strict: false }).compile(response);
+	assert.ok(validate({ conflicts: ['conflict-id'], conflict_snippets: ['snippet-id'] }));
+	assert.equal(validate({ conflicts: ['conflict-id'], conflict_snippets: [123] }), false);
+});
