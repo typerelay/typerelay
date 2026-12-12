@@ -301,7 +301,8 @@ test('expiry releases a stalled Android launch and removes its dismissal listene
 });
 
 
-test('Android 13 cancel button unlocks regional actions and allows EU sign-in', { timeout: 3000 }, async t => {
+// The watchdog includes cold Pug and JSDOM startup during parallel builds.
+test('Android 13 cancel button unlocks regional actions and allows EU sign-in', { timeout: 10000 }, async t => {
  const require = createRequire(new URL('../../server/package.json', import.meta.url));
  const shell = require('pug').renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
  const dom = new (require('jsdom').JSDOM)(shell, { runScripts: 'outside-only' });
