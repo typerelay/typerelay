@@ -126,7 +126,6 @@ impl App {
         Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?.into_iter().next().context("No recoverable snippet")
     }
     pub(super) fn current_library(&self) -> Result<(String,String)> { if self.screen==Screen::Files {self.file_state.selected().and_then(|i|i.checked_sub(1)).and_then(|i|self.files.get(i)).map(|file|(file.id.clone(),file.name.clone()))}else{self.file.as_ref().map(|file|(file.id.clone(),file.name.clone()))}.context("Select a library first") }
-    pub(super) fn current_name(&self) -> Result<String> { Ok(self.current_library()?.1) }
     fn recovery_has_assets(row: &Value) -> bool { Self::recovered_entry(row).is_ok_and(|entry|entry.value()["content"]["assets"].as_array().is_some_and(|assets|!assets.is_empty())) }
     pub(super) fn cancel_operation(&mut self) { if let Some((cancelled,_))=&self.operation { cancelled.store(true,std::sync::atomic::Ordering::SeqCst); } }
     pub(super) fn operation_tick(&mut self) -> bool {
@@ -142,7 +141,7 @@ impl App {
         self.check_identity()?;
         anyhow::ensure!(self.operation.is_none(),"An operation is running; use Cancel operation in Commands (esc)");
         let root=self.settings.config_dir().to_path_buf();let expected=self.identity.clone();let directory=self.store.directory.clone();let cancelled=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let signal=cancelled.clone();let(sender,receiver)=std::sync::mpsc::channel();
-        std::thread::spawn(move||{let result=(||{let identity=Draft::identity(&root)?;let sync=Sync::new(root,directory.clone())?;match action {Action::Connect=>sync.connect_cancellable(context["server"].as_str().context("Server URL required")?,true,false,&signal)?,Action::Disconnect=>sync.disconnect()?,Action::Enroll=>sync.enroll(context["name"].as_str().context("Library required")?)?,Action::Conflicts|Action::MergeConflict=>sync.resolve_conflict_as(Some(&expected),context["id"].as_str().context("Conflict required")?,context["library"].as_str().context("Conflict library required")?,context["base_revision"].as_i64().context("Review the conflict again before submitting")?,context["choice"].as_str().context("Choice required")?,context.get("value").cloned())?,_=>anyhow::bail!("Unsupported operation")};if let Some(draft)=context.get("draft"){let draft:Draft=serde_json::from_value(draft.clone())?;Database::open(&directory)?.discard_draft(&identity,&draft)?;}Ok(format!("{} complete",action.label()))})();let _=sender.send(result);});
+        std::thread::spawn(move||{let result=(||{let identity=Draft::identity(&root)?;let sync=Sync::new(root,directory.clone())?;match action {Action::Connect=>sync.connect_cancellable(context["server"].as_str().context("Server URL required")?,true,false,&signal)?,Action::Disconnect=>sync.disconnect()?,Action::Enroll=>sync.enroll_id(context["id"].as_str().context("Library required")?)?,Action::Conflicts|Action::MergeConflict=>sync.resolve_conflict_as(Some(&expected),context["id"].as_str().context("Conflict required")?,context["library"].as_str().context("Conflict library required")?,context["base_revision"].as_i64().context("Review the conflict again before submitting")?,context["choice"].as_str().context("Choice required")?,context.get("value").cloned())?,_=>anyhow::bail!("Unsupported operation")};if let Some(draft)=context.get("draft"){let draft:Draft=serde_json::from_value(draft.clone())?;Database::open(&directory)?.discard_draft(&identity,&draft)?;}Ok(format!("{} complete",action.label()))})();let _=sender.send(result);});
         self.operation=Some((cancelled,receiver));self.workflow=None;if matches!(action,Action::Connect|Action::Disconnect|Action::MergeConflict){self.screen=Screen::Files;}self.message("Operation running · ctrl+p, esc cancels browser authentication · terminal remains responsive",false);Ok(())
     }
     pub(super) fn command(&mut self, action: Action) -> Result<()> {
@@ -166,7 +165,7 @@ impl App {
                 }
                 else { let mut view=Workflow::new(Mode::Confirm,"Disconnect this device? Local libraries are retained.");view.context=json!({"disconnect":true});self.workflow=Some(view); }
             },
-            Action::Enroll=>{let name=self.current_name()?;self.start_operation(action,json!({"name":name}))?;},
+            Action::Enroll=>{let(id,_)=self.current_library()?;self.start_operation(action,json!({"id":id}))?;},
             Action::ImportYaml|Action::ImportBundle=>self.workflow=Some(Workflow::form(action,&[("Source path",String::new()),("New library name",String::new())],Value::Null)),
             Action::ImportEspanso=>self.workflow=Some(Workflow::form(action,&[("Espanso source path",String::new()),("New YAML destination path",String::new())],Value::Null)),
             Action::Export=>{let(id,name)=self.current_library()?;self.workflow=Some(Workflow::form(action,&[("Destination path (.yml or .typerelay.zip)",String::new())],json!({"id":id,"name":name})));},
@@ -286,7 +285,7 @@ impl App {
                         KeyCode::Char('c')=>{typerelay_client::clipboard::PasteJob::copy_text(serde_json::to_string_pretty(&row["data"])?)?;if Self::recovery_has_assets(&row) {self.message("Recovery copied without images; export a .typerelay.zip bundle to preserve them",true);}else{Database::open(&self.store.directory)?.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.message("Recovery copied; d explicitly dismisses",false);}},
                         KeyCode::Char('e')=>{let label=if Self::recovery_has_assets(&row) {"New .typerelay.zip path (preserves images)"}else{"New JSON export path"};self.workflow=Some(Workflow::form(Action::DraftExport,&[(label,String::new())],json!({"recovery":row})));},
                         KeyCode::Char('r')|KeyCode::Enter=>{
-                            self.ensure_idle()?;let entry=Self::recovered_entry(&row)?;let file=Database::open(&self.store.directory)?.editor(&self.current_name()?)?;let mut draft=Draft::new(&file,None,entry,None);draft.origin_library=row["library"].as_str().unwrap_or(&file.id).into();draft.origin_snippet=row["snippet"].as_str().map(str::to_owned);let db=Database::open(&self.store.directory)?;db.put_draft(&self.identity,&draft,None)?;db.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.draft_gate=true;self.resume_draft(draft)?;
+                            self.ensure_idle()?;let entry=Self::recovered_entry(&row)?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(&self.current_library()?.0)?;let mut draft=Draft::new(&file,None,entry,None);draft.origin_library=row["library"].as_str().unwrap_or(&file.id).into();draft.origin_snippet=row["snippet"].as_str().map(str::to_owned);db.put_draft(&self.identity,&draft,None)?;db.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.draft_gate=true;self.resume_draft(draft)?;
                         },
                         KeyCode::Char('d')=>{let mut view=Workflow::new(Mode::Confirm,"Dismiss preserved recovery? y confirms · esc cancels");view.context=json!({"recovery":row["id"]});self.workflow=Some(view);},_=>(),
                     }
@@ -469,6 +468,32 @@ mod tests {
         let target=tempfile::tempdir().unwrap();assert!(Database::open(target.path()).unwrap().import_bundle("Restored",&bundle).unwrap().entries.len()==1);assert!(Database::open(target.path()).unwrap().asset(&id).unwrap().is_some());
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert!(db.recovery().unwrap().is_empty());
     }
+    #[test]
+    fn enrollment_and_recovery_follow_the_selected_id_after_name_reuse() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sync")).unwrap();
+        std::fs::write(root.path().join("sync/credentials.json"), json!({"server":"https://one.invalid","account":"one","access_token":"a","refresh_token":"r"}).to_string()).unwrap();
+        let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let original = db.import("Alpha","matches: [{trigger: a, replace: Original}]").unwrap();
+        app.file = Some(original.clone());
+        app.screen = Screen::Browse;
+        db.connection.execute("UPDATE libraries SET name='Renamed' WHERE id=?1",[&original.id]).unwrap();
+        let other = db.import("Alpha","matches: [{trigger: b, replace: Other}]").unwrap();
+        app.command(Action::Enroll).unwrap();
+        app.operation.take().unwrap().1.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        let (_, operation) = db.next_pending().unwrap().unwrap();
+        assert_eq!(operation["library"], original.id);
+        assert_eq!(operation["body"]["name"], "Renamed");
+        assert!(!db.synced(&other.id).unwrap());
+
+        db.recover(&original.id, None, &original.entries[0].value(), "Rejected").unwrap();
+        app.show_recovery().unwrap();
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.error, "{}", app.status);
+        assert_eq!(app.draft_record.unwrap().file.id, original.id);
+    }
+
     #[test]
     fn export_form_keeps_original_library_after_rename_and_name_reuse() {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let original=db.import("Alpha","matches: [{trigger: a, replace: Original}]").unwrap();app.file=Some(original.clone());app.screen=Screen::Browse;
