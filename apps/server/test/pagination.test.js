@@ -29,3 +29,11 @@ test('Trash cursors distinguish library and snippet IDs even across a page bound
 	assert.equal(last.next_cursor, null);
 	assert.deepEqual(await page(id), last);
 });
+
+test('API and MCP search include rich text bodies alongside plain text', async t => {
+	const rich = Libraries.entry({ id: 'rich', content: { type: 'rich_text', version: 2, markdown: '**Needle**', variables: {}, assets: [] } }, '<strong>Needle</strong>');
+	const plain = Libraries.entry({ id: 'plain', content: { type: 'plain_text', version: 1, text: 'needle' } });
+	t.mock.method(Libraries, 'list', async () => [{ name: 'Library', snippets: [rich, plain] }]);
+	const result = await PublicApi.run('search_snippets', {}, {}, {}, { q: 'needle' });
+	assert.deepEqual(result.items.map(item => item.id), ['plain', 'rich']);
+});

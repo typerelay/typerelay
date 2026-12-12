@@ -135,6 +135,8 @@ test('library trash and restore are ordered by revision, so delayed deletions ne
 		await client.apply({ library: { ...client.libraries.get('one'), deleted: true } });
 		assert.equal(document.querySelector('[data-id="one"]'), null);
 		await client.apply(at(5, false));
+		assert.equal(document.querySelector('[data-id="one"]'), null, 'a delayed response is not a grant');
+		await client.apply(at(5, false), true);
 		assert.ok(document.querySelector('[data-id="one"]'), 'access re-granted at the same revision shows the library again');
 		assert.equal(client.tombstones.has('one'), false);
 	} finally { dom.window.close(); }
@@ -604,4 +606,43 @@ test('device rows arrive together and a stale response cannot restore a revoked 
 	pending.resolve([]);
 	await slow;
 	assert.ok(document.querySelector('[data-device="one"]'));
+});
+
+test('a late detail response cannot reverse an access sweep, but a new manifest can', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	let access = false;
+	const detail = { library, html: pug.renderFile('./views/ajax/library.pug', { library }) };
+	client.request = async path => path.startsWith('sync?') ? { cursor: access ? 2 : 1, accessible: access ? ['one'] : [], libraries: access ? [library] : [], conflicts: [] } : detail;
+	await client.poll();
+	await client.apply(detail);
+	await client.apply({ ...detail, library: { ...library, revision: 2 } });
+	assert.equal(client.libraries.has('one'), false);
+	assert.equal(document.querySelector('[data-id="one"]'), null);
+	access = true;
+	await client.poll();
+	assert.equal(client.libraries.get('one'), library);
+	assert.ok(document.querySelector('[data-id="one"]'));
+});
+
+test('editor refresh keeps AI results from other libraries intact', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	client.selected = library._id;
+	document.querySelector('#editor').innerHTML = pug.renderFile('./views/ajax/editor.pug', { library });
+	document.body.insertAdjacentHTML('beforeend', pug.renderFile('./views/ajax/ai-search-results.pug', { results: [{ id: 'other', library: 'two', title: 'Result' }] }));
+	const result = document.querySelector('[data-ai-result]');
+	await client.apply({ library: { ...library, revision: 2 }, fragments: [], html: pug.renderFile('./views/ajax/library.pug', { library }) });
+	assert.ok(result.isConnected);
+});
+
+test('copy checks library state even when the template revision has not changed', async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	client.selected = library._id;
+	library.snippets.push({ id: 'template', revision: 1, content: { type: 'template' } });
+	const target = document.createElement('button');
+	target.dataset.copySnippet = 'template';
+	client.templateFill = { open: async (_content, verify) => verify() };
+	client.request = async () => ({ library: { ...library, state: 'trashed', deleted: true } });
+	await assert.rejects(client.onClick({ target }), /Snippet changed/);
+	client.request = async () => ({ library });
+	await client.onClick({ target });
 });

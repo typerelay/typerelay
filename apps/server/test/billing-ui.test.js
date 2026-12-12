@@ -158,3 +158,17 @@ test('an externally edited subscription schedule refreshes billing with a warnin
 		assert.deepEqual(notices, [[result.warning, 'warning']]);
 	} finally { dom.window.close(); }
 });
+
+test('billing change reports cancellation and pending status without announcing success', async () => {
+	const { dom, client, document } = await Fixture.open('pro', 2);
+	try {
+		const form = document.querySelector('#subscription-seats-form');
+		const messages = [];
+		client.toast = message => messages.push(message);
+		for (const result of [{ canceled: true }, { scheduled_change: { pending: true } }, { scheduled_change: { pending: false } }]) {
+			client.request = async () => result;
+			await client.onSubmit({ target: form, submitter: form.querySelector('[type="submit"]'), preventDefault() {} });
+		}
+		assert.deepEqual(messages, ['Change canceled', 'Change pending', 'Change scheduled']);
+	} finally { dom.window.close(); }
+});

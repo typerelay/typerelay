@@ -14,7 +14,7 @@ import { RateLimitSupport } from './rate_limit_support.js';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import formidable from 'formidable';
-import { mongoose, User, Account, Member, Device, Conflict, Ticket, Operation, Snippet, PersonalAbbreviation } from './model/index.js';
+import { mongoose, User, Account, Member, Device, Conflict, Ticket, Snippet, PersonalAbbreviation } from './model/index.js';
 import { Auth } from './services/auth.js';
 import { Support, Yaml } from './services/support.js';
 import { Libraries } from './services/libraries.js';
@@ -301,7 +301,7 @@ export class Server {
 		app.post('/api/v2/white-label/assets/:kind', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Server.whiteLabelAssetUpload(req, res); });
 		app.delete('/api/v2/white-label/assets/:kind', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.deleteAsset(req.ctx.account, req.params.kind, req.body?.url)); });
 		app.get('/api/v2/operations/:id', async (req, res) => {
-			const receipt = await Operation.findOne({ account: req.ctx.account, user: req.ctx.user, operation: req.params.id }).lean();
+			const receipt = await Libraries.operation(req.ctx, req.params.id);
 			const result = receipt ? { found: true, ...await Libraries.receipt(req.ctx, receipt.result) } : { found: false };
 			Libraries.assertTabCompatibility(req.ctx, result);
 			res.json(result);

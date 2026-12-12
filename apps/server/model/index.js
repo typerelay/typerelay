@@ -107,7 +107,7 @@ const signupNotificationSchema = new mongoose.Schema({ account: { type: objectid
 signupNotificationSchema.index({ status: 1, next_attempt_at: 1 });
 const SignupNotification = mongoose.model('SignupNotification', signupNotificationSchema);
 const lifecycle = { state: { type: String, enum: ['active', 'trashed', 'purged'], default: 'active' }, trashed_at: Date, trashed_by: String, expires_at: Date, purge_sequence: Number };
-const Library = mongoose.model('Library', new mongoose.Schema({ account: objectid, creator: objectid, name: String, shared: Boolean, editable: Boolean, members: [objectid], groups: [objectid], audience_version: Number, purge_readers: [objectid], revision: Number, ...lifecycle }, { 'read': 'secondaryPreferred' }));
+const Library = mongoose.model('Library', new mongoose.Schema({ account: objectid, creator: objectid, name: String, shared: Boolean, editable: Boolean, members: [objectid], groups: [objectid], audience_version: Number, engine_bytes: Number, purge_readers: [objectid], revision: Number, ...lifecycle }, { 'read': 'secondaryPreferred' }));
 const snippetSchema = new mongoose.Schema({ account: objectid, library: objectid, id: String, title: String, trigger: String, content: mixed, position: Number, revision: Number, ...lifecycle }, { timestamps: true, 'read': 'secondaryPreferred' });
 snippetSchema.index({ library: 1, id: 1 }, { unique: true });
 snippetSchema.index({ account: 1, id: 1 }, { unique: true });

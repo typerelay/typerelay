@@ -24,6 +24,8 @@ The creator and account owners/admins can always read, edit and manage a shared 
 
 Setting a library to shared without assigning members or groups makes it available only to its creator and account owners/admins. Unassigned members cannot see it.
 
+Resolve open conflicts before you give someone new edit access. This also applies when you add a group member or promote a member to admin. A conflict can contain a private draft. You can still grant read access if the change gives nobody new edit access.
+
 ## Move and copy content
 
 Click anywhere in a snippet’s checkbox column to select it, then choose **Move** or **Trash**. Shift-click the checkbox column to select a range. **Select all** applies to the visible library. A moved snippet keeps its identity and revision history but immediately inherits the destination library’s visibility and edit permissions. Both source and destination must be editable by you.

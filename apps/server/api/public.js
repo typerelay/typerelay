@@ -7,7 +7,7 @@ import { Security } from '../services/security.js';
 import { Support, Yaml } from '../services/support.js';
 import { Libraries } from '../services/libraries.js';
 import { Team } from '../services/team.js';
-import { mongoose, Integration, IntegrationToken, ApiAudit, Member, Account, Library, Snippet, Device, Conflict, Operation, OAuthClient } from '../model/index.js';
+import { mongoose, Integration, IntegrationToken, ApiAudit, Member, Account, Library, Snippet, Device, Conflict, OAuthClient } from '../model/index.js';
 import { operations } from './catalog.js';
 import { Billing } from '../services/billing.js';
 import { ApiRateLimit } from '../rate_limit.js';
@@ -212,7 +212,7 @@ export class PublicApi {
 			case 'batch_snippets': return Libraries.batch(ctx, body, session);
 			case 'search_snippets': {
 				const text = Support.text(query.q, 200).toLowerCase();
-				const items = (await Libraries.list(ctx)).flatMap(library => library.snippets.filter(snippet => [snippet.effective_trigger, snippet.trigger, snippet.title, snippet.content.text].some(value => value?.toLowerCase().includes(text))).map(snippet => ({ ...snippet, library_name: library.name })));
+				const items = (await Libraries.list(ctx)).flatMap(library => library.snippets.filter(snippet => [snippet.effective_trigger, snippet.trigger, snippet.title, snippet.replace ?? snippet.content.markdown ?? snippet.content.text].some(value => value?.toLowerCase().includes(text))).map(snippet => ({ ...snippet, library_name: library.name })));
 				return PublicApi.page(items, query);
 			}
 			case 'get_asset_metadata': return Assets.get(ctx, id);
@@ -229,7 +229,7 @@ export class PublicApi {
 			case 'empty_trash': return Libraries.empty(ctx, body.targets, session);
 			case 'list_conflicts': return PublicApi.conflicts(ctx, query);
 			case 'resolve_conflict': return Libraries.resolve(ctx, id, body, session);
-			case 'get_operation': { const prior = await Operation.findOne({ account: ctx.account, user: ctx.user, operation: id, ...Libraries.live() }).lean(); if (prior) Auth.requireScope(ctx, prior.result.api_scope || 'internal:receipt'); return prior ? { found: true, ...await Libraries.receipt(ctx, prior.result) } : { found: false }; }
+			case 'get_operation': { const prior = await Libraries.operation(ctx, id); if (prior) Auth.requireScope(ctx, prior.result.api_scope || 'internal:receipt'); return prior ? { found: true, ...await Libraries.receipt(ctx, prior.result) } : { found: false }; }
 			case 'get_team': return Team.list(ctx);
 			case 'create_group': return Team.group(ctx, null, body, session);
 			case 'update_group': return Team.group(ctx, id, body, session);

@@ -33,7 +33,7 @@ class TypeRelay {
 		this.avatarPicker();
 		document.addEventListener('error', event => { if (event.target.matches?.('.avatar-image')) event.target.hidden = true; }, true);
 		this.ai = new AiClient({ local: false, request: (path, method, body) => this.request('ai' + path, method, body), identity: () => location.origin + ':' + this.account + ':' + document.querySelector('#workspace')?.dataset.user, notify: (message, icon) => this.toast(message, icon), manage: () => { bootstrap.Modal.getOrCreateInstance(document.querySelector('#settings')).show(); this.settingsTab('ai'); } });
-		this.ai.bindSearch(document.querySelector('[data-ai-search]'), async () => ({}), async result => { await this.open(result.library); const snippet = this.libraries.get(result.library)?.snippets.find(item => item.id === result.id); if (!snippet || snippet.revision !== result.revision) throw Error('This snippet changed. Search again.'); bootstrap.Modal.getOrCreateInstance(document.querySelector('#search-modal')).hide(); const node = document.querySelector('[data-snippet="' + CSS.escape(result.id) + '"]'); node?.focus(); node?.scrollIntoView({ block: 'center' }); });
+		this.ai.bindSearch(document.querySelector('[data-ai-search]'), async () => ({}), async result => { await this.open(result.library); const snippet = this.libraries.get(result.library)?.snippets.find(item => item.id === result.id); if (!snippet || snippet.revision !== result.revision) throw Error('This snippet changed. Search again.'); bootstrap.Modal.getOrCreateInstance(document.querySelector('#search-modal')).hide(); const node = document.querySelector('#snippets [data-snippet="' + CSS.escape(result.id) + '"]'); node?.focus(); node?.scrollIntoView({ block: 'center' }); });
 		this.statistics = new Statistics(this);
 		this.templateEditor = new TemplateEditor(this); this.templateFill = new TemplateFill(this);
 		this.trialCountdown = new TrialCountdown(this);
@@ -204,7 +204,7 @@ class TypeRelay {
 			if (snippet.personal === current && (snippet.effective_trigger ?? snippet.trigger) === trigger && !!snippet.abbreviation_collision === collision) continue;
 			Object.assign(snippet, { personal: current, effective_trigger: trigger, abbreviation_collision: collision });
 			if (this.selected !== library._id) continue;
-			const node = document.querySelector('[data-snippet="' + snippet.id + '"]');
+			const node = document.querySelector('#snippets [data-snippet="' + snippet.id + '"]');
 			if (node) this.updateAbbreviation(node, snippet);
 		}
 	}
@@ -230,7 +230,7 @@ class TypeRelay {
 		node.querySelector('[data-collision]').hidden = !snippet.abbreviation_collision;
 		node.querySelector('[data-personal-conflict]').hidden = !snippet.personal?.conflicts?.length;
 	}
-	async apply(result) {
+	async apply(result, accessConfirmed = false) {
 		if (result.personal_abbreviations) this.applyPersonal(result.personal_abbreviations, result.personal_sequence);
 		if (result.purged) for (const id of result.purged) {
 			const previous = this.libraries.get(id);
@@ -241,9 +241,10 @@ class TypeRelay {
 		const prior = this.libraries.get(library._id);
 		// Trash and restore both bump the revision, so order every update, deletions included, by revision.
 		if (prior && prior.revision > library.revision) return;
-		// An equal-revision active view is a re-grant after the inaccessibility sweep; only deletions repeat at an equal revision.
+		// Only a fresh access manifest can reverse a revocation. An older request can return the same or a newer revision.
 		const tombstone = this.tombstones.get(library._id);
-		if (library.deleted ? tombstone >= library.revision : tombstone > library.revision) return;
+		if (!library.deleted && this.revoked?.has(library._id) && !accessConfirmed) return;
+		if (tombstone > library.revision || (tombstone === library.revision && (library.deleted || !accessConfirmed))) return;
 		this.libraries.set(library._id, library);
 		if (library.deleted) {
 			this.tombstones.set(library._id, library.revision);
@@ -256,6 +257,7 @@ class TypeRelay {
 			if (this.selected === library._id) { document.querySelector('[data-editor]')?.remove(); this.selected = null; }
 			return;
 		}
+		this.revoked?.delete(library._id);
 		this.tombstones.delete(library._id);
 		const html = result.html || await this.request('fragments/library/' + library._id, 'GET', null, true);
 		if (this.tombstones.get(library._id) >= library.revision || this.libraries.get(library._id)?.revision > library.revision) return;
@@ -265,20 +267,20 @@ class TypeRelay {
 			document.querySelector('[data-library-settings]').hidden = !library.permissions.manage;
 			document.querySelector('[data-add-snippet]').hidden = !library.permissions.edit;
 			const ids = new Set(library.snippets.map(snippet => snippet.id));
-			document.querySelectorAll('[data-snippet]').forEach(node => { if (!ids.has(node.dataset.snippet)) node.remove(); });
+			document.querySelectorAll('#snippets [data-snippet]').forEach(node => { if (!ids.has(node.dataset.snippet)) node.remove(); });
 			let before = null;
 			const previous = new Map(prior?.snippets?.map(row => [row.id, row]));
 			const fragments = new Map(result.fragments.map(fragment => [fragment.id, fragment]));
 			for (const snippet of [...library.snippets].reverse()) {
 				const fragment = fragments.get(snippet.id);
 				if (!fragment) continue;
-				const node = document.querySelector('[data-snippet="' + fragment.id + '"]');
-				if (!node || Number(node.dataset.revision) < fragment.revision || prior?.permissions.edit !== library.permissions.edit || prior?.shared !== library.shared) this.update('[data-snippet="' + fragment.id + '"]', '#snippets', fragment.html, before);
+				const node = document.querySelector('#snippets [data-snippet="' + fragment.id + '"]');
+				if (!node || Number(node.dataset.revision) < fragment.revision || prior?.permissions.edit !== library.permissions.edit || prior?.shared !== library.shared) this.update('#snippets [data-snippet="' + fragment.id + '"]', '#snippets', fragment.html, before);
 				else {
 					const old = previous.get(snippet.id);
 					if (old?.abbreviation_collision !== snippet.abbreviation_collision || old?.effective_trigger !== snippet.effective_trigger || old?.personal?.revision !== snippet.personal?.revision) this.updateAbbreviation(node, snippet);
 				}
-				before = document.querySelector('[data-snippet="' + fragment.id + '"]');
+				before = document.querySelector('#snippets [data-snippet="' + fragment.id + '"]');
 			}
 		}
 		this.keepNewerOverrides(prior, library);
@@ -433,7 +435,7 @@ class TypeRelay {
 		const html = result.html;
 		if (version !== this.openVersion) return;
 		const current = this.libraries.get(id);
-		if (this.tombstones.get(id) >= result.library.revision || current?.revision > result.library.revision || (current !== initial && current?.revision === result.library.revision && !this.samePermissions(current, result.library))) throw new Error('Library changed. Open it again.');
+		if (this.revoked?.has(id) || this.tombstones.get(id) >= result.library.revision || current?.revision > result.library.revision || (current !== initial && current?.revision === result.library.revision && !this.samePermissions(current, result.library))) throw new Error('Library changed. Open it again.');
 		if (this.selected !== id) { this.selectedSnippets.clear(); this.selectionAnchor = null; }
 		this.selected = id;
 		this.libraries.set(id, result.library);
@@ -604,7 +606,7 @@ class TypeRelay {
 				const checkout = form.hasAttribute('data-billing-checkout');
 				const result = await this.request(checkout ? 'billing/checkout' : 'billing/change', 'POST', { plan: form.dataset.plan, seats: Number(data.get('seats')), ...(!checkout ? { version: form.dataset.version } : {}) });
 				if (result.url) location.assign(result.url);
-				else { this.applyBilling(result); this.toast('Change scheduled'); }
+				else { this.applyBilling(result); this.toast(result.canceled ? 'Change canceled' : result.scheduled_change?.pending ? 'Change pending' : result.scheduled_change ? 'Change scheduled' : 'Billing updated'); }
 				return;
 			}
 			if (form.id === 'white-label-domain-form') { await this.whiteLabelRequest('white-label/domain', 'PUT', { hostname: data.get('hostname'), version: form.dataset.version }); this.toast('Domain saved'); return; }
@@ -815,7 +817,7 @@ class TypeRelay {
 		}
 		const data = button.dataset;
 		const library = this.libraries.get(this.selected);
-		if (button.dataset.copySnippet) { const library = this.libraries.get(this.selected); const entry = library.snippets.find(item => item.id === button.dataset.copySnippet); if (['template', 'rich_text'].includes(entry.content.type)) return this.templateFill.open(entry.content, async () => { const current = await this.request('library-view/' + library._id); if (!current.library.snippets.some(item => item.id === entry.id && item.revision === entry.revision)) throw new Error('Snippet changed; reopen it before copying.'); }, (text, characters) => this.statistics.record(library, entry, text, characters)); await navigator.clipboard.writeText(entry.replace); this.statistics.record(library, entry, entry.replace); return this.toast('Copied'); }
+		if (button.dataset.copySnippet) { const library = this.libraries.get(this.selected); const entry = library.snippets.find(item => item.id === button.dataset.copySnippet); if (['template', 'rich_text'].includes(entry.content.type)) return this.templateFill.open(entry.content, async () => { const current = await this.request('library-view/' + library._id); if (current.library.state !== 'active' || this.revoked?.has(library._id) || !current.library.snippets.some(item => item.id === entry.id && item.revision === entry.revision)) throw new Error('Snippet changed; reopen it before copying.'); }, (text, characters) => this.statistics.record(library, entry, text, characters)); await navigator.clipboard.writeText(entry.replace); this.statistics.record(library, entry, entry.replace); return this.toast('Copied'); }
 		if (button.dataset.importPage) { const controls = button.closest('[data-import-pagination]'); this.renderImportPage(Number(controls.dataset.page) + (button.dataset.importPage === 'next' ? 1 : -1)); return; }
 		if (button.dataset.importFormat) { this.importSource = null; this.importFormat = button.dataset.importFormat; return this.form('import', { format: this.importFormat }, async () => {
 			if (!this.importSource || document.querySelector('#import-file').files[0] !== this.importSource.file) throw new Error('Preview the selected file before importing.');
@@ -919,13 +921,16 @@ class TypeRelay {
 		const atStart = new Map(this.libraries);
 		const result = await this.request('sync?cursor=' + this.cursor);
 		const accessible = new Set(result.accessible);
-		for (const [id, prior] of atStart) if (!accessible.has(id) && this.libraries.get(id) === prior) await this.apply({ library: { ...prior, deleted: true } });
+		for (const [id, prior] of atStart) if (!accessible.has(id) && this.libraries.get(id) === prior) {
+			(this.revoked ??= new Set()).add(id);
+			await this.apply({ library: { ...prior, deleted: true } });
+		}
 		for (const library of result.libraries) {
 			if (library.state !== "active") { await this.apply({ library }); continue; }
 			const prior = this.libraries.get(library._id);
 			if (prior && (prior.revision > library.revision || (prior.revision === library.revision && this.samePermissions(prior, library)))) continue;
 			const detail = await this.request('library-view/' + library._id);
-			await this.apply(detail);
+			await this.apply(detail, accessible.has(library._id));
 		}
 		const conflicts = new Set(result.conflicts.map(conflict => conflict._id));
 		document.querySelectorAll('[data-conflict]').forEach(node => { if (!conflicts.has(node.dataset.conflict)) node.remove(); });

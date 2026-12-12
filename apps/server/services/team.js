@@ -1,3 +1,4 @@
+import { Libraries } from './libraries.js';
 import { createHmac } from 'node:crypto';
 import { AdminSettings } from './admin_settings.js';
 import { AccountAccess } from './account_access.js';
@@ -129,6 +130,7 @@ export class Team {
 			Billing.assertTeam(ctx);
 			Support.assert(['admin', 'member'].includes(body.role) && ctx.role === 'owner', 'Only owners appoint admins', 403);
 			await Member.updateOne({ _id: target._id }, { $set: { role: body.role } }, { session });
+			if (target.role !== body.role && body.role === 'admin') await Libraries.checkReaders(ctx, session, null, { users: [String(target.user)], role: target.role });
 			if (target.role !== body.role) await Team.changeAudience(ctx.account, null, session);
 		} else {
 			await Member.deleteOne({ _id: target._id }, { session });
@@ -165,7 +167,12 @@ export class Team {
 			const previous = id && await Support.transactionRead(Group.findOne(filter).select('users').lean(), session);
 			const group = await Group.findOneAndUpdate(filter, { $set: { name: Support.text(body.name), users }, $inc: { revision: 1 } }, { upsert: !id, returnDocument: 'after', session }).lean();
 			Support.assert(group, changed, 409);
-			if (previous && previous.users.map(String).sort().join() !== users.sort().join()) await Team.changeAudience(ctx.account, [id], session);
+			if (previous) {
+				const prior = new Set(previous.users.map(String));
+				const added = users.filter(user => !prior.has(user));
+				if (added.length) await Libraries.checkReaders(ctx, session, null, { users: added, group: id });
+				if (added.length || prior.size !== users.length) await Team.changeAudience(ctx.account, [id], session);
+			}
 			await Support.change(ctx.account, null, 'membership', session);
 			return { group };
 		}

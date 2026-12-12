@@ -67,6 +67,7 @@ test('public operation lookup ignores expired receipts and preserves scope check
 	});
 	const receipt = t.mock.method(Libraries, 'receipt', async (actor, stored) => { assert.equal(stored, result); return { revision: 1 }; });
 	const lookup = () => PublicApi.run('get_operation', ctx, { id: 'operation' });
+	assert.equal(await Libraries.operation(ctx, 'operation'), null);
 	assert.deepEqual(await lookup(), { found: false });
 	expires = new Date(Date.now() + 60000);
 	await assert.rejects(lookup(), { status: 403, message: 'Required scope: content:write' });

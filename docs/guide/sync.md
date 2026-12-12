@@ -18,7 +18,7 @@ The trigger prefix, panel shortcut and launch-at-login setting are local to each
 
 Downloaded libraries receive an available local name when their server name is already in use. Existing local libraries are retained.
 
-A synchronized library can hold up to 1 MiB of serialized snippet data. If an import or move exceeds this limit, split the snippets between libraries. Resolve pending conflicts before moving a snippet to a library with additional editors.
+Each library can hold up to 1 MiB of snippet data. Each person can sync up to 256 active libraries and 8 MiB in total, including shared libraries. If a change would put someone over a limit, TypeRelay leaves the libraries unchanged. Split an oversized library or reduce the number of libraries you share with that person. Resolve pending conflicts before moving a snippet to a library with additional editors.
 
 ## Connect a machine
 
@@ -101,6 +101,8 @@ Different snippet IDs merge independently. If the same snippet changed from an o
 - keep the current server version; or
 - edit and save a merged version.
 
+If you saved several versions while offline, check **Needs review** for the latest local text. A conflict in one snippet does not stop independent edits to other snippets from syncing.
+
 If the library changes or the snippet moves while you review a conflict, reopen it to see the latest version before saving. Desktop and terminal editors also check the library and version you reviewed. You can save an older terminal merge draft as a new snippet.
 
 Review conflicts in **Desktop Settings → Sync → Needs review**. It shows the base, local and server records and lets you keep either side or edit a merged record. You need current edit access to resolve a conflict. Other libraries and non-conflicting changes continue to sync.
@@ -119,7 +121,7 @@ Use the account’s **Connected devices** settings to revoke a machine remotely,
 typerelay disconnect
 ```
 
-Local disconnect revokes the current device, removes its credentials, marks synchronized libraries as local and preserves snippets and their last server baselines. Pending changes are moved to recovery. When the same user reconnects to the same account and server, TypeRelay merges independent edits by snippet ID. If two people changed the same snippet, review the conflict. Offline library Trash and restore actions sync when the server version still matches. If someone changed the library, review its current state before trying again.
+Local disconnect revokes the current device, removes its credentials, marks synchronized libraries as local and preserves snippets and their last server baselines. Pending changes are moved to recovery. When the same user reconnects to the same account and server, TypeRelay merges independent edits by snippet ID. If two people changed the same snippet, review the conflict. Offline Trash and restore actions for snippets and libraries sync when the server version still matches. If you edited a snippet before moving it to Trash, restoring it brings back the edited text. If someone changed the library, review its current state before trying again.
 
 Libraries from another user, account or server remain local. TypeRelay also keeps older libraries locally when it cannot verify who disconnected them. To review older terminal drafts that have no saved owner, open **Drafts** while disconnected. Changing only the server URL never redirects existing credentials.
 
