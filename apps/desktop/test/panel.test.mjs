@@ -435,7 +435,7 @@ test('library sync enrolls only selected local libraries and updates their exist
   f.panel.settings=()=>{throw Error('No settings reload allowed');};f.panel.render=()=>{throw Error('No surrounding render allowed');};const before=f.calls.length;const request=button.onclick();
   assert.equal(button.disabled,true);assert.equal(button.textContent,'Syncing…');await f.callbacks['sync-notice']({payload:{running:false}});assert.equal(button.disabled,true);
   enrolled();await request;
-  const calls=f.calls.slice(before);assert.deepEqual(JSON.parse(JSON.stringify(calls.find(call=>call.name==='enroll').args)),{names:['Local']});assert.equal(calls.filter(call=>call.name==='sync_now').length,1);assert.ok(!calls.some(call=>['initialize','set_settings_view'].includes(call.name)));
+  const calls=f.calls.slice(before);assert.deepEqual(JSON.parse(JSON.stringify(calls.find(call=>call.name==='enroll').args)),{ids:['local']});assert.equal(calls.filter(call=>call.name==='sync_now').length,1);assert.ok(!calls.some(call=>['initialize','set_settings_view'].includes(call.name)));
   assert.deepEqual([...container.children],nodes);assert.equal(nodes[1].querySelector('.library-sync-state').textContent,'Synced');assert.equal(input.checked,false);assert.equal(input.disabled,true);assert.equal(nodes[2].querySelector('.library-sync-state').textContent,'Local only');assert.equal(container.scrollTop,30);assert.equal(document.activeElement,button);assert.equal(button.disabled,false);
  }finally{f.dom.window.close();}
 });

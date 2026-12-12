@@ -971,8 +971,11 @@ impl Database {
     }
 
     pub fn enroll(&self, name: &str) -> Result<()> {
+        self.enroll_id(&self.editor(name)?.id)
+    }
+    pub fn enroll_id(&self, id: &str) -> Result<()> {
         let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
-        let file = self.editor(name)?;
+        let file = self.editor_id(id).context("Selected library is no longer available")?;
 		ensure!(!self.pending_merge(&file.id)?,"Library merge is pending");
         ensure!(!self.synced(&file.id)?, "Library already enrolled");
         self.connection.execute("UPDATE snippets SET data=json_set(data,'$.local_trash',json('true')) WHERE library=?1 AND json_extract(data,'$.state')='trashed'", [&file.id])?;
@@ -989,7 +992,7 @@ impl Database {
             let urls = Self::new_asset_sources(&urls, &Value::Null);
             if !urls.is_empty() { sources.insert(id, json!(urls)); }
         }
-        let mut body = json!({"operation_id":Uuid::new_v4().to_string(),"name":name,"snippets":records});
+        let mut body = json!({"operation_id":Uuid::new_v4().to_string(),"name":file.name,"snippets":records});
         if !sources.is_empty() { body["library_asset_sources"] = Value::Object(sources); }
         self.queue(&json!({"kind":"create","library":file.id,"keeps_local_trash":true,"body":body}))?;
         self.connection.execute("UPDATE libraries SET data=json_set(data,'$.revision',1),synced=1,version=version+?2 WHERE id=?1", params![file.id,revised])?;
@@ -1236,6 +1239,23 @@ impl Database {
             let records = statement.query_map([&id], |row|row.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
             for record in records { self.put_record(&id, &serde_json::from_str(&record)?)?; }
         }
+        // Validate the whole projection once on the normal path. If it is too large,
+        // retry against the same baseline and omit only the changes that do not fit.
+        if pending.is_empty() { return self.validated_snapshot().map(|_| ()); }
+        self.connection.execute_batch("SAVEPOINT pending_overlay")?;
+        if let Err(error) = self.project_pending(&pending, false) {
+            if !error.is::<SnapshotLimit>() { return Err(error); }
+            self.connection.execute_batch("ROLLBACK TO pending_overlay")?;
+            self.validated_snapshot()?;
+            self.project_pending(&pending, true)?;
+        }
+        self.connection.execute_batch("RELEASE pending_overlay")?;
+        Ok(())
+    }
+    fn trigger_claimed(records: &[Value], id: &Value, trigger: &Value) -> bool {
+        trigger.as_str().is_some_and(|trigger| !trigger.is_empty() && records.iter().any(|row| row["state"] == "active" && row["id"] != *id && row["trigger"] == trigger))
+    }
+    fn project_pending(&self, pending: &[(i64, Value)], check_limits: bool) -> Result<()> {
         for (seq, operation) in pending {
 			if matches!(operation["kind"].as_str(),Some("merge_local"|"merge_synced"|"personal")){continue;}
             let id = operation["library"].as_str().context("Missing operation library")?;
@@ -1246,7 +1266,7 @@ impl Database {
             let permission = if operation["kind"] == "trash" && (operation["body"]["action"] == "purge" || operation["body"]["target"]["type"] == "library") { "manage" } else { "edit" };
             if operation["kind"] == "batch" && (library["state"] != "active" || library["permissions"][permission] != true) { continue; }
             if library["permissions"][permission] != true {
-                self.recover_operation(&operation, "Edit permission was removed")?;
+                self.recover_operation(operation, "Edit permission was removed")?;
                 self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; continue;
             }
             if operation["kind"] == "create" {
@@ -1276,16 +1296,23 @@ impl Database {
             if operation["kind"] == "trash" {
                 let target = &operation["body"]["target"];
                 let whole = target["type"] == "library";
-                let mut record = if whole { library.clone() } else { self.records(id)?.into_iter().find(|record| record["id"] == target["id"]).unwrap_or(Value::Null) };
-                if record.is_null() || record["state"] == "purged" { continue; }
+                let mut record = if whole { library.clone() } else {
+                    let records = self.records(id)?;
+                    let Some(record) = records.iter().find(|record| record["id"] == target["id"]) else { continue; };
+                    if operation["body"]["action"] == "restore" && Self::trigger_claimed(&records, &record["id"], &record["trigger"]) { continue; }
+                    record.clone()
+                };
+                if record["state"] == "purged" { continue; }
                 let action = operation["body"]["action"].as_str().unwrap_or("");
                 if action == "trash" && record["state"] == "active" { Self::mark_trash(&mut record, false); }
                 else if action == "restore" && record["state"] == "trashed" && !Self::expired(&record) { record["state"] = json!("active"); record["expires_at"] = Value::Null; }
                 else if action == "purge" && record["state"] == "trashed" { record["state"] = json!("purge_pending"); }
                 else { continue; }
                 record["revision"] = json!(target["revision"].as_i64().unwrap_or(0)+1);
+                if check_limits && action == "restore" { self.connection.execute_batch("SAVEPOINT projected_change")?; }
                 if whole { library = record; } else { self.put_record(id, &record)?; library["revision"] = json!(library["revision"].as_i64().unwrap_or(0)+1); }
                 self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1", params![id,library.to_string()])?;
+                if check_limits && action == "restore" { self.check_projected_change()?; }
             }
             if operation["kind"] == "edit" {
                 for change in operation["body"]["changes"].as_array().context("Missing changes")? {
@@ -1301,18 +1328,27 @@ impl Database {
                     }
                     // A newer server row can claim the offline trigger before upload. Keep the
                     // edit queued for conflict handling without making the projection invalid.
-                    if let Some(trigger) = change["value"]["trigger"].as_str().filter(|trigger| !trigger.is_empty())
-                        && records.iter().any(|row| row["state"] == "active" && row["id"] != change["id"] && row["trigger"] == trigger) { continue; }
+                    if Self::trigger_claimed(&records, &change["id"], &change["value"]["trigger"]) { continue; }
                     let mut record = old.unwrap_or(json!({"id":change["id"],"position":self.records(id)?.iter().filter_map(|entry|entry["position"].as_i64()).max().unwrap_or(-1)+1}));
                     record["revision"] = json!(change["base_revision"].as_i64().unwrap_or(0)+1);
                     if change["value"].is_null() { Self::mark_trash(&mut record, false); }
                     else { record["state"] = json!("active"); record["trigger"] = change["value"]["trigger"].clone(); record["content"] = change["value"]["content"].clone(); record["title"] = change["value"]["title"].clone(); }
+                    if check_limits { self.connection.execute_batch("SAVEPOINT projected_change")?; }
                     self.put_record(id, &record)?;
+                    if check_limits { self.check_projected_change()?; }
                 }
                 library["revision"] = json!(library["revision"].as_i64().unwrap_or(1)+1);
                 self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1", params![id,library.to_string()])?;
             }
         }
+        self.validated_snapshot().map(|_| ())
+    }
+    fn check_projected_change(&self) -> Result<()> {
+        if let Err(error) = self.validated_snapshot() {
+            if !error.is::<SnapshotLimit>() { return Err(error); }
+            self.connection.execute_batch("ROLLBACK TO projected_change")?;
+        }
+        self.connection.execute_batch("RELEASE projected_change")?;
         Ok(())
     }
     fn apply_snippet_tombstone(&self, library: &str, id: &str, revision: &Value) -> Result<()> {
@@ -1551,8 +1587,13 @@ impl Database {
         } }
         self.apply_library_asset_sources(response)?;
         self.overlay(pending, reset_projections)?;
-        self.validated_snapshot()?;
-        if let Some(conflicts) = response.get("conflicts") && conflicts.as_array().is_some_and(|rows| rows.is_empty() || rows[0].is_object()) { self.set_meta("conflicts", conflicts)?; }
+        // Only sync returns the complete list. Write responses report conflicts for that operation.
+        if ack.is_none() && response["protocol"] == 6 && response["conflicts"].is_array() {
+            self.set_meta("conflicts", &response["conflicts"])?;
+        } else if let Some(resolved) = response["resolved"].as_str() && let Some(Value::Array(mut rows)) = self.meta("conflicts")? {
+            rows.retain(|row| row["_id"] != resolved);
+            self.set_meta("conflicts", &Value::Array(rows))?;
+        }
         if let Some(cursor) = response.get("cursor") { self.set_meta("cursor", cursor)?; }
         Ok(())
     }
@@ -1584,7 +1625,6 @@ impl Database {
         self.accept_library(remote)?;
         if !changes.is_empty() { self.queue(&json!({"kind":"edit","library":id,"body":{"operation_id":Uuid::new_v4().to_string(),"base_revision":remote["revision"],"changes":changes}}))?; }
         self.overlay(self.pending()?, Default::default())?;
-        self.validated_snapshot()?;
         self.set_meta("legacy_pending", &Value::Null)?;
         transaction.commit()?;
         Ok(())
@@ -1923,6 +1963,76 @@ mod tests {
         assert_eq!(db.personal(id).unwrap()["revision"],0);
         assert_eq!(db.snapshot().unwrap().len(),1);
     }
+    #[test]
+    fn restore_with_a_reused_trigger_stays_queued_without_overwriting_the_server_record() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let row = |id: &str, state: &str| json!({"id":id,"trigger":"brb","content":{"version":1,"type":"plain_text","text":id},"revision":1,"state":state});
+        let mut response = json!({"protocol":6,"cursor":1,"libraries":[{"_id":"shared","name":"Shared","revision":1,"state":"active","permissions":{"read":true,"edit":true},"records":[row("old","trashed")]}]});
+        db.apply(&response, None).unwrap();
+        db.trash_action(&json!({"type":"snippet","library":"shared","id":"old","revision":1}), "restore").unwrap();
+        let pending = db.pending().unwrap();
+        response["cursor"] = json!(2);
+        response["libraries"][0]["revision"] = json!(2);
+        response["libraries"][0]["records"].as_array_mut().unwrap().push(row("new", "active"));
+        db.apply_pull(&response, &Value::Null).unwrap();
+        assert_eq!(db.pending().unwrap(), pending);
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(2)));
+        assert_eq!(db.record("shared", "old").unwrap().unwrap()["state"], "trashed");
+        assert_eq!(db.editor("Shared").unwrap().ids, ["new"]);
+        db.record_failed_operation(&pending[0].1, "Trigger taken").unwrap();
+        assert_eq!(db.recovery().unwrap()[0]["data"]["body"]["target"]["id"], "old");
+    }
+
+    #[test]
+    fn combined_growth_keeps_only_fitting_projections_and_preserves_the_edit_for_recovery() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let row = |id: &str, size: usize| json!({"id":id,"trigger":id,"content":{"version":1,"type":"plain_text","text":"x".repeat(size)},"revision":1,"state":"active"});
+        let records = (0..16).map(|i| row(&format!("s{i}"), 980 * 1024 / 16)).collect::<Vec<_>>();
+        let mut response = json!({"protocol":6,"cursor":1,"libraries":[{"_id":"shared","name":"Shared","revision":1,"state":"active","permissions":{"read":true,"edit":true},"records":records}]});
+        db.apply(&response, None).unwrap();
+        let text = "l".repeat(40 * 1024);
+        let file = db.edit(&db.editor("Shared").unwrap(), None, Some(Fixture::entry("local", &text))).unwrap();
+        db.edit(&file, None, Some(Fixture::entry("small", "Keep this"))).unwrap();
+        let pending = db.pending().unwrap();
+        response["cursor"] = json!(2);
+        response["libraries"][0]["revision"] = json!(2);
+        response["libraries"][0]["records"].as_array_mut().unwrap().push(row("remote", 40 * 1024));
+        db.apply_pull(&response, &Value::Null).unwrap();
+        assert_eq!(db.pending().unwrap(), pending);
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(2)));
+        let file = db.editor("Shared").unwrap();
+        assert!(file.entries.iter().any(|entry| entry.trigger == "remote"));
+        assert!(file.entries.iter().any(|entry| entry.trigger == "small"));
+        assert!(!file.entries.iter().any(|entry| entry.trigger == "local"));
+        db.record_failed_operation(&pending[0].1, "Too large").unwrap();
+        assert_eq!(db.recovery().unwrap()[0]["data"]["value"]["content"]["text"], text);
+
+        response["cursor"] = json!(3);
+        response["libraries"][0]["records"].as_array_mut().unwrap().push(row("oversize", 40 * 1024));
+        assert!(db.apply_pull(&response, &Value::Null).unwrap_err().is::<SnapshotLimit>());
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(2)));
+        assert_eq!(db.pending().unwrap(), pending);
+    }
+
+    #[test]
+    fn write_receipts_preserve_unrelated_conflicts_until_the_next_pull() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let conflicts = json!([{"_id":"one","library":"shared"},{"_id":"two","library":"shared"}]);
+        let remote = json!({"_id":"shared","name":"Shared","revision":1,"state":"active","permissions":{"read":true,"edit":true},"records":[]});
+        db.apply(&json!({"protocol":6,"libraries":[remote],"conflicts":conflicts}), None).unwrap();
+        db.edit(&db.editor("Shared").unwrap(), None, Some(Fixture::entry("other", "Written"))).unwrap();
+        let (seq, operation) = db.next_pending().unwrap().unwrap();
+        db.apply(&json!({"library":remote,"conflicts":[]}), Some((seq,&operation))).unwrap();
+        assert_eq!(db.meta("conflicts").unwrap(), Some(conflicts));
+        db.apply(&json!({"library":remote,"conflicts":[],"resolved":"one"}), None).unwrap();
+        assert_eq!(db.meta("conflicts").unwrap(), Some(json!([{"_id":"two","library":"shared"}])));
+        db.apply(&json!({"protocol":6,"libraries":[],"conflicts":[]}), None).unwrap();
+        assert_eq!(db.meta("conflicts").unwrap(), Some(json!([])));
+    }
+
     #[test]
     fn incoming_trigger_does_not_block_upload_of_a_pending_edit_in_the_same_library() {
         let fixture = Fixture::new(); let db = fixture.db();
@@ -2942,6 +3052,20 @@ mod tests {
         assert_eq!(db.latest_recovery_failure().unwrap(), (Some("A selected snippet was permanently removed".into()), Some("A selected snippet was permanently removed; the bulk action was cancelled".into()), true));
         db.dismiss_recovery(rows[0]["id"].as_str().unwrap()).unwrap();
         assert_eq!(db.meta("last_failure").unwrap(), None);
+    }
+
+    #[test]
+    fn enrollment_never_substitutes_a_replacement_with_the_same_name() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let selected = db.create("Alpha").unwrap();
+        for (revision, action) in [(1,"trash"), (2,"purge")] {
+            db.trash_action(&json!({"type":"library","id":selected.id,"library":selected.id,"revision":revision}), action).unwrap();
+        }
+        let replacement = db.create("Alpha").unwrap();
+        assert!(db.enroll_id(&selected.id).is_err());
+        assert!(!db.synced(&replacement.id).unwrap());
+        assert!(!db.has_pending().unwrap());
     }
 
     #[test]

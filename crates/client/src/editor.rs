@@ -17,7 +17,7 @@ impl Paths {
     }
 
     pub fn atomic_write(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
-        let parent = path.parent().context("Missing parent directory")?;
+        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         if !new && let Ok(metadata) = fs::metadata(path) { temporary.as_file().set_permissions(metadata.permissions())?; }

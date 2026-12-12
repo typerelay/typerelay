@@ -557,7 +557,7 @@ async fn dismiss_recovery(app:tauri::AppHandle,id:String)->std::result::Result<(
 #[tauri::command]
 async fn resolve_conflict(app:tauri::AppHandle,id:String,base_library:String,base_revision:i64,choice:String,value:Option<Value>)->std::result::Result<(),String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||Sync::new(root.clone(),root.join("snippets")).and_then(|sync|sync.resolve_conflict_as(None,&id,&base_library,base_revision,&choice,value)).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
 #[tauri::command]
-async fn enroll(app:tauri::AppHandle,names:Vec<String>)->std::result::Result<(),String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||->Result<()>{let sync=Sync::new(root.clone(),root.join("snippets"))?;for name in names{sync.enroll(&name)?;}Ok(())}).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())}
+async fn enroll(app:tauri::AppHandle,ids:Vec<String>)->std::result::Result<(),String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||->Result<()>{let sync=Sync::new(root.clone(),root.join("snippets"))?;for id in ids{sync.enroll_id(&id)?;}Ok(())}).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())}
 #[tauri::command]
 fn open_accessibility_settings()->std::result::Result<(),String>{platform::open_accessibility_settings().map_err(|e|e.to_string())}
 #[tauri::command]

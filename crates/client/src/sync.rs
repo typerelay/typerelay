@@ -210,8 +210,12 @@ impl Sync {
     pub fn enroll(&self, name: &str) -> Result<()> {
         let _lock = self.lock()?;
         self.credentials()?;
-        Database::open(&self.directory)?.enroll(name)?;
-        Ok(())
+        Database::open(&self.directory)?.enroll(name)
+    }
+    pub fn enroll_id(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        self.credentials()?;
+        Database::open(&self.directory)?.enroll_id(id)
     }
 	pub fn resolve_conflict_as(&self, expected: Option<&Value>, id: &str, library: &str, revision: i64, choice: &str, value: Option<Value>) -> Result<()> {
         ensure!(["local","server","merged"].contains(&choice), "Choose a conflict resolution");
@@ -247,7 +251,7 @@ impl Sync {
                 transaction.commit()?;
                 db.apply(&receipt, None)?;
             }
-        } else if pending["enroll"] == true && !db.synced(&file.id)? { db.enroll(name)?; }
+        } else if pending["enroll"] == true && !db.synced(&file.id)? { db.enroll_id(&file.id)?; }
         db.set_meta("legacy_pending", &Value::Null)?;
         Ok(())
     }
@@ -831,7 +835,7 @@ mod tests {
         let sync = Sync::new(root.path().into(),directory.clone()).unwrap();
         let db = Database::open(&directory).unwrap();
         sync.secret(&Credentials { server:"http://127.0.0.1:9".into(),user:Some("alice".into()),account:Some("team".into()),device:None,access_token:"offline".into(),refresh_token:String::new() }).unwrap();
-        db.apply(&json!({"libraries":[{"_id":"new","name":"Current","revision":7,"state":"active","permissions":{"read":true,"edit":true},"records":[]}],"conflicts":[{"_id":"conflict","library":"new","snippet":"one"}]}),None).unwrap();
+        db.apply(&json!({"protocol":6,"libraries":[{"_id":"new","name":"Current","revision":7,"state":"active","permissions":{"read":true,"edit":true},"records":[]}],"conflicts":[{"_id":"conflict","library":"new","snippet":"one"}]}),None).unwrap();
         for (library,revision) in [("new",6),("old",7)] {
             assert!(sync.resolve_conflict_as(None,"conflict",library,revision,"local",None).unwrap_err().to_string().contains("Library changed"));
         }
