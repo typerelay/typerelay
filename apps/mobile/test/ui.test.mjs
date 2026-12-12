@@ -72,7 +72,7 @@ test('body-mounted SweetAlert toasts and dialogs use all four safe-area insets',
 
 async function detailFixture() {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
- const methods = source.slice(source.indexOf(' static reconcile('), source.indexOf(' static searchTimer')) + source.slice(source.indexOf(' static findDetail('), source.indexOf(' static showSettings('));
+ const methods = source.slice(source.indexOf(' static reconcile('), source.indexOf(' static searchTimer')) + source.slice(source.indexOf(' static switchScreen('), source.indexOf(' static configureEditor(')) + source.slice(source.indexOf(' static findDetail('), source.indexOf(' static showSettings('));
  const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
  const dom = new JSDOM(shell, { runScripts: 'outside-only' });
  const { document, Event } = dom.window;
@@ -82,10 +82,10 @@ async function detailFixture() {
   hide() { node.dispatchEvent(new Event('hide.bs.modal')); node.classList.remove('show'); node.dispatchEvent(new Event('hidden.bs.modal')); },
  });
  const Auth = { version: 1, tokens: {}, assert(version) { assert.equal(version, Auth.version); } };
- const templates = Object.fromEntries(['fill', 'review'].map(name => [name, pug.compileFile(fileURLToPath(new URL('../views/ajax/' + name + '.pug', import.meta.url)))]));
- Object.assign(dom.window, { ...templates, Auth, Modal: { getInstance: modal, getOrCreateInstance: modal }, Preview: {}, TemplateRuntime, Items: { update() {} }, SwipeRows: { bind() {} }, libraryFilter: () => '<button></button>', row: () => '' });
+ const templates = Object.fromEntries(['edit', 'fill', 'review'].map(name => [name, pug.compileFile(fileURLToPath(new URL('../views/ajax/' + name + '.pug', import.meta.url)))]));
+ Object.assign(dom.window, { ...templates, Auth, Modal: { getInstance: modal, getOrCreateInstance: modal }, Preview: {}, TemplateEditor: class {}, TemplateRuntime, Items: { update() {} }, SwipeRows: { bind() {} }, libraryFilter: () => '<button></button>', row: () => '' });
  const events = source.slice(source.indexOf("  const detail = MobileApp.$('detail-modal');", source.indexOf(' static async start()')), source.indexOf("  MobileApp.$('form-modal').addEventListener('hide.bs.modal'"));
- dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static $(id) { return document.getElementById(id); } static filter() {} static fragment(html) { const template = document.createElement("template"); template.innerHTML = html; return template.content.firstElementChild; } static error(error) { throw error; } ' + methods + '}\n' + events));
+ dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static $(id) { return document.getElementById(id); } static filter() {} static configureEditor() {} static enhanceEditorSelects() {} static scheduleDraft() {} static fragment(html) { const template = document.createElement("template"); template.innerHTML = html; return template.content.firstElementChild; } static error(error) { throw error; } ' + methods + '}\n' + events));
  const app = dom.window.MobileApp;
  const [a, b] = ['one', 'two'].map(id => ({ id, title: id, trigger: id, revision: 1 }));
  const library = { _id: 'library', name: 'Personal', permissions: { read: true, edit: false }, records: [a, b] };
@@ -185,6 +185,27 @@ test('removing an open snippet lets a newer preview open after the drawer closes
   await replacement;
   assert.equal(detail.classList.contains('show'), true);
   assert.equal(document.querySelector('#insert-preview').textContent, 'Second answer');
+ } finally { dom.window.close(); }
+});
+
+for (const destination of ['settings', 'editor']) test(`navigating to the ${destination} discards a pending snippet drawer`, async () => {
+ const { dom, app, document, detail, library, a } = await detailFixture();
+ try {
+  const preview = Promise.withResolvers();
+  dom.window.Native = { call: async () => preview.promise };
+  const rendering = app.use(library, a);
+  if (destination === 'editor') {
+   library.permissions.edit = true;
+   await app.openEditor(library);
+   assert.equal(document.querySelector('#form-modal').classList.contains('show'), true);
+  } else {
+   app.switchScreen('settings');
+   assert.equal(document.querySelector('#settings-screen').hidden, false);
+  }
+  preview.resolve({ text: 'Late answer', fields: [] });
+  await rendering;
+  assert.equal(document.querySelector('#fill-form'), null);
+  assert.equal(detail.classList.contains('show'), false);
  } finally { dom.window.close(); }
 });
 
