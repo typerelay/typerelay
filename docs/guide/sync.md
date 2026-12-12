@@ -64,9 +64,13 @@ If someone adds snippets to a library while your merge is waiting to sync, TypeR
 
 Search, expansion and editing continue without a network connection. Each change and its stable operation ID are committed to SQLite together, then retried unchanged. Temporary network and server failures leave the queue intact.
 
-When a server rejects a stale or unauthorized operation, TypeRelay keeps recoverable local content in its recovery store, removes the rejected queue item and refreshes authoritative state. This includes edits rejected because a library is gone (HTTP 410) and invalid edits the server cannot accept (HTTP 400 or 422), such as rich text whose images exceed the size limit, so later changes continue to sync. If an image exceeds the server quota, the desktop client saves the affected edit in recovery and continues syncing independent edits. The TUI sync status reports the failure. Permanently purged server content cannot be restored locally. Before a detached library is reconciled after reconnecting, TypeRelay creates a SQLite backup under the local `backups` directory.
+When a server rejects a stale or unauthorized operation, TypeRelay keeps recoverable local content in its recovery store, removes the rejected queue item and refreshes authoritative state. This includes edits rejected because a library is gone (HTTP 410) and invalid edits the server cannot accept (HTTP 400 or 422), such as rich text whose images exceed the size limit, so later changes continue to sync. If an image exceeds the server quota, the desktop client saves the affected edit in recovery and continues syncing independent edits. The TUI sync status reports the failure. Permanently purged server content cannot be restored locally. Before a detached library is reconciled after reconnecting, TypeRelay creates a SQLite backup under the local `backups` directory. If reconnection fails, TypeRelay removes the backup from that attempt and keeps earlier backups.
 
 ## Recover rejected edits
+
+If you edited a snippet and moved it in one step, recovery keeps the edited version, including its images.
+
+On mobile, tap **Review recovered edits** above the snippet list. Read the reason, then choose **Restore as new snippet** and save the copy before you dismiss the recovered edit.
 
 Open **Desktop Settings → Sync → Recovered edits** to read the saved content and rejection reason. Choose **Copy** before dismissing an item. Dismiss removes that recovery record from this device. Dismissing the last recovered edit linked to a sync error clears that error, even from an older desktop tool sharing the local database. Sync errors from other operations stay visible.
 

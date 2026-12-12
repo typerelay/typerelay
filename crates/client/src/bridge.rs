@@ -43,15 +43,31 @@ impl Bridge {
             ensure!(yaml.len() <= 16 * 1048576, "Snippet file exceeds 16 MiB");
             serde_saphyr::from_str::<Document>(&yaml)?.matches
         } else { request.matches.unwrap_or_default() };
-        Self::validate(&matches)?;
+        if !request.edits.is_empty() { Self::validate(&matches)?; }
         for edit in request.edits {
             if let Some(index) = edit.index {
                 ensure!(index < matches.len(), "Snippet no longer exists");
                 if let Some(entry) = edit.entry { matches[index] = entry; } else { matches.remove(index); }
             } else if let Some(entry) = edit.entry { matches.push(entry); }
         }
-        Self::validate(&matches)?;
-        let yaml = if export { Some(Self::export(&matches)?) } else { None };
+        let yaml = if export { Some(Self::export(&matches)?) } else { Self::validate(&matches)?; None };
         Ok(Response { yaml, matches })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_validates_input_before_edits_and_result_with_or_without_export() {
+        let invalid = Match { kind: "unknown".into(), ..Default::default() };
+        for export in [false,true] {
+            let request = |matches, edits| Request { matches: Some(matches), yaml: None, export, edits };
+            assert!(Bridge::execute(request(vec![invalid.clone()],vec![])).is_err());
+            assert!(Bridge::execute(request(vec![invalid.clone()],vec![Edit { index: Some(0), entry: None }])).is_err());
+            assert!(Bridge::execute(request(vec![],vec![Edit { index: None, entry: Some(invalid.clone()) }])).is_err());
+            assert_eq!(Bridge::execute(request(vec![],vec![])).unwrap().yaml.is_some(),export);
+        }
     }
 }

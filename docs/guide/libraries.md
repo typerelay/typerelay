@@ -32,7 +32,7 @@ Use **Copy** on ordinary Text or Code snippets. Text and Rich text snippets with
 
 ## Merge libraries
 
-Use **Merge…** under Desktop Settings → Sync, or press **M** on a library in the TUI library picker. Choose a destination and confirm once. Every active source snippet is appended to the destination in its existing order; the destination keeps its name, sharing, permissions and sync status. Destination sharing applies immediately after synchronization.
+Use **Merge…** under Desktop Settings → Sync, or press **M** on a library in the TUI library picker. Choose a destination and confirm once. If either library changes before you confirm, reopen the merge and review both libraries again. Every active source snippet is appended to the destination in its existing order; the destination keeps its name, sharing, permissions and sync status. Destination sharing applies immediately after synchronization.
 
 After a successful merge, the source library moves to Trash for 30 days. Local-only libraries can merge into local-only or synchronized destinations. Synchronized libraries can merge only into another synchronized library; upload a local-only destination first. A queued merge locks source edits until it succeeds or fails, and network retries never discard the source.
 
