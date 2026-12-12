@@ -316,7 +316,8 @@ impl Mobile {
                 if let Some(choice) = row["_id"].as_str().and_then(|id| choices.get(id)) { row["pending_choice"] = json!(choice); }
             }
         }
-        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot_libraries)?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts":conflicts, "draft": db.meta("mobile_draft")?, "last_failure":db.meta("last_failure")?});
+        let (recovery, failure, _) = db.latest_recovery_failure()?;
+        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&snapshot_libraries)?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts":conflicts, "draft": db.meta("mobile_draft")?, "last_failure": failure.or(recovery)});
         transaction.commit()?;
         Ok(result)
     }
