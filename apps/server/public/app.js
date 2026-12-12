@@ -150,11 +150,13 @@ class TypeRelay {
 		const old = document.querySelector(selector);
 		const next = this.fragment(html);
 		const outerFocused = old === document.activeElement;
+		const action = old?.matches('[data-snippet]') && old.contains(document.activeElement) && document.activeElement.getAttributeNames().find(name => name.endsWith('-snippet'));
 		const focused = old?.contains(document.activeElement) ? [...old.querySelectorAll('button,input,select,textarea,a')].indexOf(document.activeElement) : -1;
 		const scroll = { x: window.scrollX, y: window.scrollY };
 		if (old) old.replaceWith(next); else document.querySelector(container).append(next);
 		if (before !== undefined) document.querySelector(container).insertBefore(next, before);
 		if (outerFocused) next.focus({ preventScroll: true });
+		else if (action) (next.querySelector('[' + action + ']:not(:disabled)') || next).focus({ preventScroll: true });
 		else if (focused >= 0) next.querySelectorAll('button,input,select,textarea,a')[focused]?.focus({ preventScroll: true });
 		if (window.scrollX !== scroll.x || window.scrollY !== scroll.y) window.scrollTo(scroll.x, scroll.y);
 	}

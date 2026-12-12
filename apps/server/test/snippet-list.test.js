@@ -385,10 +385,12 @@ test('sharing changes refresh only the affected snippet controls at unchanged sn
 	const editor = document.querySelector('[data-editor]');
 	client.selectedSnippets.add(snippet.id);
 	for (const [index, shared] of [true, false].entries()) {
+		document.querySelector(shared ? '[data-delete-snippet]' : '[data-personal-snippet]').focus();
 		const next = { ...library, revision: index + 2, shared };
 		const fragment = { id: snippet.id, revision: 1, html: pug.renderFile('./views/ajax/snippet.pug', { library: next, snippet }) };
 		await client.apply({ library: next, html: pug.renderFile('./views/ajax/library.pug', { library: next }), fragments: [fragment] });
 		assert.equal(!!document.querySelector('[data-personal-snippet]'), shared);
+		assert.equal(document.activeElement, document.querySelector(shared ? '[data-delete-snippet]' : '[data-snippet]'));
 		assert.ok(document.querySelector('[data-select-snippet]').checked);
 		assert.equal(document.querySelector('[data-editor]'), editor);
 	}
