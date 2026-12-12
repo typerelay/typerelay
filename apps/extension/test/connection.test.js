@@ -212,3 +212,17 @@ for (const change of ['removed', 'moved', 'edited', 'unchanged']) test(`popup ch
  if (result.ok) assert.equal(result.value.rendered.text, 'Private text');
  else assert.match(result.error, /snippet changed/);
 });
+
+test('unrelated tab updates and duplicate callbacks do not swallow or repeat a sign-in', async () => {
+	const fixture = await Fixture.start();
+	delete fixture.data.tokens;
+	const redirect = 'https://app.typerelay.com/oauth/browser-callback';
+	fixture.session.browserAuth = { startedAt: Date.now(), state: 'state', verifier: 'verifier', redirect };
+	fixture.update(1, { url: 'https://example.test/' });
+	fixture.update(2, { url: redirect + '?state=old&code=old' });
+	for (const id of [3, 4]) fixture.update(id, { url: redirect + '?state=state&code=code' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(fixture.requests.filter(url => url.endsWith('/oauth/token')).length, 1);
+	assert.equal(fixture.data.tokens.access_token, 'renewed');
+	assert.equal(fixture.session.browserAuth, undefined);
+});

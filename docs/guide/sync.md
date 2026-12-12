@@ -68,7 +68,9 @@ When a server rejects a stale or unauthorized operation, TypeRelay keeps recover
 
 ## Recover rejected edits
 
-If you edited a snippet and moved it in one step, recovery keeps the edited version, including its images.
+If you edit a snippet and move it in one step, Recovery keeps the edited version, including its images. Check Recovery if another device permanently deleted the destination library or the server declined to enroll it. You can recover your local edits if the original snippet still exists.
+
+If you create a snippet while disconnected and move it to Trash before reconnecting, it stays in local Trash for the rest of its 30 days.
 
 On mobile, tap **Review recovered edits** above the snippet list. Read the reason, then choose **Restore as new snippet**. TypeRelay selects the original library if you can still edit it. Otherwise, choose a destination. Check who can read that library before you save the copy. Dismiss the recovered edit after saving.
 
@@ -80,7 +82,7 @@ When you open the updated client, TypeRelay also clears linked warnings for edit
 
 In the TUI, choose **Recovery (F12)** outside the editor. Use the arrow or Page Up/Page Down keys to read the records, `r` to resume one as a draft, `c` to copy, `e` to export, `d` to dismiss a preserved record, and Esc to return.
 
-If a recovered snippet contains images, TUI JSON copy does not allow dismissal; export a `.typerelay.zip` bundle, which includes the image data, before dismissing.
+Save a resumed draft before dismissing the recovery record. If you discard the draft, the record stays in Recovery. To keep a copy with images outside TypeRelay, export a `.typerelay.zip` bundle. A JSON copy leaves out the images and does not unlock dismissal.
 
 The CLI prints the same records as JSON:
 

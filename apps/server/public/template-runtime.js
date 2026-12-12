@@ -5,7 +5,7 @@ export class TemplateRuntime {
 		return TemplateRuntime.call('template_render', { template, values, preview, now_ms: now.getTime(), offset_minutes: -now.getTimezoneOffset() });
 	}
 	static async call(name, value) {
-		TemplateRuntime.module ||= WebAssembly.instantiateStreaming(fetch('/assets/generated/template.wasm'), {}).then(result => result.instance.exports);
+		TemplateRuntime.module ||= WebAssembly.instantiateStreaming(fetch('/assets/generated/template.wasm'), {}).then(result => result.instance.exports).catch(error => { TemplateRuntime.module = undefined; throw error; });
 		const wasm = await TemplateRuntime.module;
 		const input = new TextEncoder().encode(JSON.stringify(value));
 		const pointer = wasm.template_alloc(input.length);

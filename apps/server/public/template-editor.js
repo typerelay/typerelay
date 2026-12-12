@@ -60,27 +60,65 @@ export class TemplateFill {
 		this.modal = document.querySelector('#template-fill');
 		if (!this.modal) return;
 		this.modal.addEventListener('input', () => { clearTimeout(this.timer); this.timer = setTimeout(() => this.preview(), 150); });
-		this.modal.addEventListener('hidden.bs.modal', () => { clearTimeout(this.timer); this.sequence++; this.content = null; document.querySelector('#template-fill-fields').replaceChildren(); document.querySelector('#template-fill-preview').textContent = ''; if (this.restoreEditor) { this.restoreEditor = false; bootstrap.Modal.getOrCreateInstance(document.querySelector('#form-modal')).show(); } });
-		document.querySelector('#template-fill-form').onsubmit = async event => {
-			event.preventDefault(); const button = event.submitter; if (button) button.disabled = true;
-			try { const now = new Date(); const values = this.values(); if (this.revalidate) await this.revalidate(); const result = this.rich ? await this.client.copyRich(this.content, values) : await TemplateRuntime.render(this.content, values, false, now); if (!this.rich) await navigator.clipboard.writeText(result.text); this.onCopied?.(result.text, result.characters); bootstrap.Modal.getInstance(this.modal).hide(); this.client.toast(result.cursor ? 'Copied text. Cursor positioning was omitted.' : TemplateRuntime.keyNames(result) ? 'Copied content. ' + TemplateRuntime.keyNames(result) + ' key actions were omitted.' : 'Copied'); } catch (error) { document.querySelector('#template-fill-error').textContent = error.message; } finally { if (button) button.disabled = false; }
+		const form = document.querySelector('#template-fill-form');
+		const reset = () => { clearTimeout(this.timer); this.sequence++; this.active = null; };
+		this.modal.addEventListener('hide.bs.modal', reset);
+		this.modal.addEventListener('hidden.bs.modal', () => {
+			reset();
+			document.querySelector('#template-fill-fields').replaceChildren();
+			document.querySelector('#template-fill-preview').textContent = '';
+			if (this.restoreEditor) { this.restoreEditor = false; bootstrap.Modal.getOrCreateInstance(document.querySelector('#form-modal')).show(); }
+		});
+		form.onsubmit = async event => {
+			event.preventDefault();
+			const active = this.active;
+			if (!active || active.copying) return;
+			active.copying = true;
+			if (event.submitter) event.submitter.disabled = true;
+			try { await this.copy(active, this.values(), true); }
+			catch (error) { if (active === this.active) document.querySelector('#template-fill-error').textContent = error.message; }
+			finally {
+				active.copying = false;
+				if (event.submitter && active === this.active) event.submitter.disabled = false;
+			}
 		};
 	}
+	async copy(active, values, hide) {
+		const { rich, content, revalidate, onCopied } = active;
+		const current = () => this.active === active;
+		const now = new Date();
+		if (revalidate) await revalidate();
+		if (!current()) return;
+		const result = rich ? await this.client.copyRich(content, values, current) : await TemplateRuntime.render(content, values, false, now);
+		if (!current()) return;
+		if (!rich) await navigator.clipboard.writeText(result.text);
+		if (!current()) return;
+		onCopied?.(result.text, result.characters);
+		if (hide) bootstrap.Modal.getInstance(this.modal).hide();
+		this.client.toast(result.cursor ? 'Copied text. Cursor positioning was omitted.' : TemplateRuntime.keyNames(result) ? 'Copied content. ' + TemplateRuntime.keyNames(result) + ' key actions were omitted.' : 'Copied');
+	}
 	values() { return Object.fromEntries([...document.querySelectorAll('[data-answer]:not([hidden])')].map(field => [field.dataset.answer, field.value])); }
-	async preview() { const sequence = ++this.sequence; try { const result = this.rich ? await RichTextRuntime.render(this.content, this.values(), true) : await TemplateRuntime.render(this.content, this.values(), true); if (sequence !== this.sequence) return; document.querySelector('#template-fill-preview').textContent = TemplateRuntime.preview(result); document.querySelector('#template-fill-error').textContent = ''; } catch (error) { if (sequence === this.sequence) document.querySelector('#template-fill-error').textContent = error.message; } }
+	async preview() { if (!this.active) return; const { rich, content } = this.active; const sequence = ++this.sequence; try { const result = rich ? await RichTextRuntime.render(content, this.values(), true) : await TemplateRuntime.render(content, this.values(), true); if (sequence !== this.sequence) return; document.querySelector('#template-fill-preview').textContent = TemplateRuntime.preview(result); document.querySelector('#template-fill-error').textContent = ''; } catch (error) { if (sequence === this.sequence) document.querySelector('#template-fill-error').textContent = error.message; } }
 	async open(content, revalidate = null, onCopied = null) {
-		this.rich = content.type === 'rich_text';
-		const source = this.rich ? { ...content, markdown: content.markdown || '' } : { text: content.text, variables: content.variables || {} };
-		const result = this.rich ? await RichTextRuntime.render(source, {}, true) : await TemplateRuntime.render(source, {}, true);
-		this.content = this.rich ? source : result.template; this.revalidate = revalidate; this.onCopied = onCopied;
-		if (!result.fields.length) { if (revalidate) await revalidate(); const filled = this.rich ? await this.client.copyRich(source) : await TemplateRuntime.render(source); if (!this.rich) await navigator.clipboard.writeText(filled.text); onCopied?.(filled.text, filled.characters); this.client.toast(filled.cursor ? 'Copied text. Cursor positioning was omitted.' : TemplateRuntime.keyNames(filled) ? 'Copied content. ' + TemplateRuntime.keyNames(filled) + ' key actions were omitted.' : 'Copied'); return; }
+		clearTimeout(this.timer);
+		this.sequence++;
+		const rich = content.type === 'rich_text';
+		const source = rich ? { ...content, markdown: content.markdown || '' } : { text: content.text, variables: content.variables || {} };
+		const active = this.active = { rich, content: source, revalidate, onCopied };
+		const result = rich ? await RichTextRuntime.render(source, {}, true) : await TemplateRuntime.render(source, {}, true);
+		if (active !== this.active) return;
+		if (!result.fields.length) return this.copy(active, {}, false);
+		if (!rich) active.content = result.template;
+		document.querySelector('#template-fill-form [type="submit"]').disabled = false;
+		document.querySelector('#template-fill-error').textContent = '';
 		const container = document.querySelector('#template-fill-fields'); container.replaceChildren();
 		for (const name of result.fields) {
-			const field = (this.rich ? result.variables : result.template.variables)[name]; const row = document.querySelector('#template-fill-field').content.firstElementChild.cloneNode(true); const control = row.querySelector(field.multiline ? 'textarea' : 'input'); row.querySelector('input').hidden = field.multiline; row.querySelector('textarea').hidden = !field.multiline; control.dataset.answer = name; control.id = 'answer-' + name; control.value = field.default; control.required = field.required; row.querySelector('label').textContent = field.label + (field.required ? ' *' : ''); row.querySelector('label').htmlFor = control.id; container.append(row);
+			const field = (rich ? result.variables : result.template.variables)[name]; const row = document.querySelector('#template-fill-field').content.firstElementChild.cloneNode(true); const control = row.querySelector(field.multiline ? 'textarea' : 'input'); row.querySelector('input').hidden = field.multiline; row.querySelector('textarea').hidden = !field.multiline; control.dataset.answer = name; control.id = 'answer-' + name; control.value = field.default; control.required = field.required; row.querySelector('label').textContent = field.label + (field.required ? ' *' : ''); row.querySelector('label').htmlFor = control.id; container.append(row);
 		}
 		document.querySelector('#template-fill-actions').textContent = result.cursor ? 'Copy includes text only. Cursor positioning is omitted.' : TemplateRuntime.keyNames(result) ? 'Copy omits ' + TemplateRuntime.keyNames(result) + ' key actions.' : '';
 		const editor = document.querySelector('#form-modal'); this.restoreEditor = editor.classList.contains('show');
 		if (this.restoreEditor) await new Promise(resolve => { editor.addEventListener('hidden.bs.modal', resolve, { once: true }); bootstrap.Modal.getInstance(editor).hide(); });
+		if (this.active !== active) return;
 		bootstrap.Modal.getOrCreateInstance(this.modal).show(); await this.preview();
 	}
 }

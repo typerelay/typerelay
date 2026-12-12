@@ -447,7 +447,18 @@ class TypeRelay {
 	async snippetValue(fields) { const type = fields.get('type') || 'plain_text'; const text = fields.get('replace'); const dynamic = type !== 'code' && (type === 'rich_text' || Object.keys(this.templateEditor.variables || {}).length || /(^|[^\\])\{\{/.test(text)); const template = dynamic && text ? await this.templateEditor.content() : { variables: this.templateEditor.variables || {} }; if (type === 'rich_text') return { trigger: fields.get('trigger') || null, title: fields.get('title') || '', content: { version: 2, type, markdown: this.richView?.content() || text, variables: template?.variables || {} } }; const storedType = type === 'plain_text' && dynamic ? 'template' : type; return { trigger: fields.get('trigger') || null, title: fields.get('title') || '', content: { version: 1, type: storedType, text, ...(storedType === 'template' ? { variables: template.variables } : {}), ...(type === 'code' ? { language: fields.get('language') || 'plain_text' } : {}) } }; }
 	async assetFile(file) { const response = await fetch('/api/v2/assets', { method: 'POST', headers: { 'Content-Type': file.type, 'X-CSRF-Token': document.querySelector('meta[name=csrf-token]').content, 'X-Account-Id': this.account || '', 'X-TypeRelay-Personal-Abbreviations': '1' }, body: file }); if (!response.ok) throw new Error((await response.json()).error); return response.json(); }
 	async richAssets(content) { const first = await RichTextRuntime.render(content, {}, true); const assets = {}; for (const id of first.assets) { const response = await fetch('/api/v2/assets/' + id, { headers: { 'X-Account-Id': this.account || '' } }); if (!response.ok) throw new Error('Could not load rich-text image'); const blob = await response.blob(); assets[id] = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob); }); } return assets; }
-	async copyRich(content, values = {}) { const assets = await this.richAssets(content); const rendered = await RichTextRuntime.render(content, values, false, new Date(), assets); try { await navigator.clipboard.write([new ClipboardItem({ 'text/plain': new Blob([rendered.text], { type: 'text/plain' }), 'text/html': new Blob([rendered.html], { type: 'text/html' }) })]); } catch { await navigator.clipboard.writeText(rendered.text); this.toast('This browser copied the plain-text fallback'); } return rendered; }
+	async copyRich(content, values, current) {
+		const assets = await this.richAssets(content);
+		const rendered = await RichTextRuntime.render(content, values, false, new Date(), assets);
+		if (!current()) return;
+		try { await navigator.clipboard.write([new ClipboardItem({ 'text/plain': new Blob([rendered.text], { type: 'text/plain' }), 'text/html': new Blob([rendered.html], { type: 'text/html' }) })]); }
+		catch {
+			if (!current()) return;
+			await navigator.clipboard.writeText(rendered.text);
+			if (current()) this.toast('This browser copied the plain-text fallback');
+		}
+		return rendered;
+	}
 	async codeEditor() {
 		this.templateEditor.attach();
 		const version = this.codeVersion = (this.codeVersion || 0) + 1;
@@ -523,6 +534,12 @@ class TypeRelay {
 		document.querySelector('#form-fields').replaceChildren(template.content);
 		document.querySelector('#record-form button[type="submit"]').disabled = ['snippetslab', 'import'].includes(kind) || (kind === 'move' && !document.querySelector('#destination-library option'));
 		document.querySelector('#record-form button[type="submit"]').textContent = kind === 'move' ? 'Move' : ['import', 'snippetslab'].includes(kind) ? 'Import' : 'Save';
+		if (kind === 'conflict') {
+			const choice = document.querySelector('#choice');
+			const fields = document.querySelector('#merge-fields');
+			choice.onchange = () => { fields.disabled = fields.inert = choice.value !== 'merged'; };
+			choice.onchange();
+		}
 		await this.codeEditor();
 		if (version !== this.formVersion || this.submitting) return false;
 		document.querySelector('#record-form button[type=submit]').hidden = false;
@@ -573,7 +590,7 @@ class TypeRelay {
 		if (restoreSubmitFocus) document.addEventListener('focusin', trackSubmitFocus);
 		if (button) button.disabled = true;
 		try {
-			if (record && this.richView?.pending) await Promise.all(this.richView.pending);
+			if (record && !form.querySelector('#merge-fields:disabled') && this.richView?.pending) await Promise.all(this.richView.pending);
 			const data = new FormData(form);
 			if (billingForm) {
 				const checkout = form.hasAttribute('data-billing-checkout');
@@ -641,7 +658,10 @@ class TypeRelay {
 	}
 	async reviewConflict(library, id) {
 		return this.form('conflict', { library, conflict: id }, async fields => {
-			const result = await this.request('conflicts/' + id, 'POST', { base_library: library, base_revision: Number(fields.get('base_revision')), choice: fields.get('choice'), value: await this.snippetValue(fields) });
+			const choice = fields.get('choice');
+			const body = { base_library: library, base_revision: Number(fields.get('base_revision')), choice };
+			if (choice === 'merged') body.value = await this.snippetValue(fields);
+			const result = await this.request('conflicts/' + id, 'POST', body);
 			await this.apply(result);
 			document.querySelector('[data-conflict="' + id + '"]')?.remove();
 		});

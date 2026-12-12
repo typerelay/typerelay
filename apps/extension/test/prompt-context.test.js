@@ -55,3 +55,18 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
   if (action !== 'submit') { assert.equal(editor.selectionStart, 4); assert.equal(editor.selectionEnd, 4); }
  } finally { dom.window.close(); }
 });
+
+test('removing a page dialog cancels its prompt even during prompt setup', async () => {
+ const dom = new JSDOM('<dialog open><div></div></dialog>');
+ try {
+  const dialog = dom.window.document.querySelector('dialog');
+  const shadow = dialog.firstChild.attachShadow({ mode: 'closed' });
+  const html = pug.renderFile(new URL('../prompt.pug', import.meta.url).pathname);
+  shadow.innerHTML = html;
+  const pending = promptFields(shadow, ['name'], {});
+  dialog.remove();
+  assert.equal(await pending, null);
+  shadow.innerHTML = html;
+  assert.equal(await promptFields(shadow, ['name'], {}), null);
+ } finally { dom.window.close(); }
+});

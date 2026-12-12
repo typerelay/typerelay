@@ -80,7 +80,7 @@ async function connect(selectedOrigin) {
 		origin = selectedOrigin;
 	}
 	const { browserAuth } = await chrome.storage.session.get('browserAuth');
-	if (browserAuth?.startedAt > Date.now() - 900000) return { pending: true };
+	if (completionJob || browserAuth?.startedAt > Date.now() - 900000) return { pending: true };
 	const verifier = base64(crypto.getRandomValues(new Uint8Array(48)));
 	const state = base64(crypto.getRandomValues(new Uint8Array(48)));
 	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
@@ -93,13 +93,27 @@ async function connect(selectedOrigin) {
 	return { pending: true };
 }
 
-async function finishConnect(tabId, url) {
-	await originReady;
-	let version = connection.version;
-	const { browserAuth } = await chrome.storage.session.get('browserAuth');
-	if (!browserAuth || browserAuth.startedAt <= Date.now() - 900000) return;
-	const callback = new URL(url);
-	if (callback.origin !== origin || callback.pathname !== callbackPath || callback.searchParams.getAll('state').length !== 1 || callback.searchParams.get('state') !== browserAuth.state) return;
+async function finishPending(tabId, url) {
+	const version = connection.version;
+	try {
+		await originReady;
+		if (!url.startsWith(origin + callbackPath)) return;
+		const callback = new URL(url);
+		if (callback.origin !== origin || callback.pathname !== callbackPath || callback.searchParams.getAll('state').length !== 1) return;
+		const state = callback.searchParams.get('state');
+		const { browserAuth } = await chrome.storage.session.get('browserAuth');
+		if (version !== connection.version) return;
+		if (completionJob?.state === state) return completionJob.promise;
+		if (!browserAuth || browserAuth.startedAt <= Date.now() - 900000 || state !== browserAuth.state) return;
+		const job = { state, promise: finishConnect(tabId, callback, browserAuth, version) };
+		completionJob = job;
+		try { await job.promise; } finally { if (completionJob === job) completionJob = null; }
+	} catch (error) {
+		if (version === connection.version) await connection.write(version, () => chrome.storage.session.set({ browserAuthError: error.message || String(error) }));
+	}
+}
+
+async function finishConnect(tabId, callback, browserAuth, version) {
 	await connection.write(version, () => chrome.storage.session.remove('browserAuth'));
 	try {
 		if (callback.searchParams.getAll('code').length !== 1) throw new Error('Invalid Type Relay sign-in response');
@@ -112,12 +126,6 @@ async function finishConnect(tabId, url) {
 		await chrome.tabs.remove(tabId).catch(() => undefined);
 		await sync();
 	} catch (error) { if (version === connection.version) await connection.write(version, () => chrome.storage.session.set({ browserAuthError: error.message || String(error) })); }
-}
-
-function finishPending(tabId, url) {
-	const version = connection.version;
-	completionJob ||= finishConnect(tabId, url).catch(error => { if (version === connection.version) return connection.write(version, () => chrome.storage.session.set({ browserAuthError: error.message || String(error) })); }).finally(() => { completionJob = null; });
-	return completionJob;
 }
 
 async function sync() {

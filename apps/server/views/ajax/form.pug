@@ -58,7 +58,7 @@ if kind === 'snippet' || kind === 'conflict'
 	- const aiAuthorCompact = kind === 'snippet' && !snippet
 	if aiAuthorCompact
 		include ai-author
-	div(class=aiAuthorCompact ? 'card card-body' : '')
+	fieldset(id=kind === 'conflict' ? 'merge-fields' : undefined class=aiAuthorCompact ? 'card card-body' : '')
 		.row.align-items-center.g-0
 			.col-md-4
 				label.form-label.snippet-label(for="trigger")= library && library.shared ? 'Shared abbreviation' : 'Abbreviation'
@@ -107,17 +107,17 @@ if kind === 'snippet' || kind === 'conflict'
 					each destination in destinations
 						option(value=destination._id)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
 				p.small.text-muted.mb-0 Changing the library moves this snippet when you save. Destination sharing permissions apply.
-		if kind === 'conflict'
-			input(type="hidden" name="base_revision" value=library.revision)
-			label.form-label.fw-bold(for="choice") Resolution
-			select#choice.form-select.form-select-sm(name="choice")
-				option(value="merged") Use fields above
-				option(value="local") Use local version (including deletion)
-				option(value="server") Keep current server version
-			h3.h6.mt-3.fw-bold Local version
-			pre= JSON.stringify(conflict.local, null, 2)
-			h3.h6.fw-bold Current server version
-			pre= JSON.stringify(current, null, 2)
+	if kind === 'conflict'
+		input(type="hidden" name="base_revision" value=library.revision)
+		label.form-label.fw-bold(for="choice") Resolution
+		select#choice.form-select.form-select-sm(name="choice")
+			option(value="merged") Use fields above
+			option(value="local") Use local version (including deletion)
+			option(value="server") Keep current server version
+		h3.h6.mt-3.fw-bold Local version
+		pre= JSON.stringify(conflict.local, null, 2)
+		h3.h6.fw-bold Current server version
+		pre= JSON.stringify(current, null, 2)
 if kind === 'snippetslab' || kind === 'import'
 	label.form-label.fw-bold(for="import-file")= importFormat.name + ' export'
 	.input-group.input-group-sm.mb-3

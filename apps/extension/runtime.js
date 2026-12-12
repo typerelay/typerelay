@@ -1,7 +1,7 @@
 let module;
 
 async function call(name, value) {
-	module ||= WebAssembly.instantiateStreaming(fetch(chrome.runtime.getURL('template.wasm')), {}).then(result => result.instance.exports);
+	module ||= WebAssembly.instantiateStreaming(fetch(chrome.runtime.getURL('template.wasm')), {}).then(result => result.instance.exports).catch(error => { module = undefined; throw error; });
 	const wasm = await module;
 	const input = new TextEncoder().encode(JSON.stringify(value));
 	const pointer = wasm.template_alloc(input.length);

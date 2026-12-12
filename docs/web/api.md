@@ -1,3 +1,8 @@
+---
+title: "TypeRelay API v2"
+description: "Use the TypeRelay API to sign in, sync snippets, resolve conflicts, manage team groups and revoke device access."
+---
+
 # TypeRelay API v2
 
 Browser requests use the TypeRelay session cookie, `X-Account-Id`, and `X-CSRF-Token` for mutations.
@@ -54,7 +59,8 @@ Send `POST /api/v2/conflicts/:id {operation_id,base_library,base_revision,choice
 - `DELETE /api/v2/team/invitations/:id`: admin/owner revokes a pending invitation.
 - `POST /api/v2/team/accept {operation_id,token}`: signed-in matching email.
 - `PATCH /api/v2/team/members/:id {operation_id,role?}`: owner changes admin/member role; omitted role removes member and revokes their devices, access tokens and OAuth grants for the account. Owners cannot be removed; admins cannot alter other admins.
-- `POST /api/v2/team/groups {operation_id,name,users[]}`, `PATCH /api/v2/team/groups/:id {operation_id,name,users[],deleted?}`: admin/owner.
+- Owners and admins can create a group with `POST /api/v2/team/groups {operation_id,name,users[]}`.
+- To update a group, send `PATCH /api/v2/team/groups/:id {operation_id,base_revision,name,users[]}`. To delete it, send `{operation_id,base_revision,deleted:true}` to the same endpoint. Set `base_revision` to the group's `revision` from `GET /api/v2/team`, including zero. If you receive HTTP 409, reload the group and review its membership before submitting a new operation.
 - `PATCH /api/v2/profile {name}`, `PATCH /api/v2/account {name}` (admin/owner).
 - `GET /api/v2/devices`: own connected devices in this account.
 - `DELETE /api/v2/devices/:id`: revoke own device.

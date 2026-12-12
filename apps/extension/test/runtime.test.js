@@ -41,3 +41,12 @@ test('cursor metadata counts rendered UTF-16 and leaves answer tokens literal', 
  await assert.rejects(Runtime.template({ text: '{{cursor:here}}{{key:enter}}' }, {}, false), /cannot be combined/);
  await assert.rejects(Runtime.rich({ markdown: '{{cursor:here}}' }, {}, false, {}), /only in Text/);
 });
+
+test('a failed renderer download can be retried without restarting the worker', async () => {
+	const { Runtime: fresh } = await import('../runtime.js?retry');
+	const fetch = globalThis.fetch;
+	globalThis.fetch = async () => { throw Error('offline'); };
+	try { await assert.rejects(fresh.match(';brb', ';', ['brb']), /offline/); }
+	finally { globalThis.fetch = fetch; }
+	assert.equal((await fresh.match(';brb', ';', ['brb'])).trigger, 'brb');
+});
