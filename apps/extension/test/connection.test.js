@@ -9,13 +9,13 @@ class Fixture {
 		fixture.data = { tokens: { access_token: 'access', refresh_token: 'refresh', expires_in: 900, obtained_at: Date.now() } };
 		fixture.session = {}; fixture.cache = new Map(); fixture.requests = [];
 		fixture.snapshot = { protocol: 6, cursor: 1, libraries: [{ _id: 'library', name: 'Private', state: 'active', snippets: [{ id: 'snippet', state: 'active', title: 'Private', content: { type: 'plain_text', text: 'Private text' } }] }] };
-		const storage = data => ({ get: async keys => keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
+		const storage = data => ({ get: async keys => keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { if (data === fixture.session) await fixture.beforeSessionRemove?.(); for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
 		globalThis.chrome = { storage: { local: storage(fixture.data), session: storage(fixture.session) }, runtime: { onMessage: { addListener: listener => { fixture.listener = listener; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }, getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { onUpdated: { addListener: listener => { fixture.update = listener; } }, remove: async () => {}, query: async () => [] }, alarms: { onAlarm: { addListener() {} } } };
 		globalThis.caches = { delete: async () => { fixture.cache.clear(); }, open: async () => ({ match: async key => fixture.cache.get(key), put: async (key, value) => { await fixture.beforeCache?.(); fixture.cache.set(key, value); }, keys: async () => [...fixture.cache.keys()].map(url => ({ url })), delete: async key => { await fixture.beforeDelete?.(); return fixture.cache.delete(key.url ?? key); } }) };
-		globalThis.fetch = async url => {
+		globalThis.fetch = async (url, options) => {
 			fixture.requests.push(url);
 			if (url.endsWith('/oauth/token')) return fixture.tokens ? fixture.tokens() : Response.json({ access_token: 'renewed', refresh_token: 'renewed-refresh', expires_in: 900 });
-			if (url.endsWith('/connection')) return Response.json({ disconnected: true });
+			if (url.endsWith('/connection')) return fixture.revoke ? fixture.revoke(options) : Response.json({ disconnected: true });
 			if (url.includes('/sync?')) return fixture.response ? fixture.response() : Response.json(fixture.snapshot);
 			if (url.includes('/assets/') && fixture.assetError) throw Error('Download failed');
 			if (url.includes('/assets/')) return new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'image/png' } });
@@ -59,6 +59,62 @@ test('concurrent sync requests share one snapshot instead of overwriting newer d
 	release.resolve();
 	assert.equal((await first).ok, true); assert.equal((await second).ok, true);
 	assert.equal(fixture.requests.filter(url => url.includes('/sync?')).length, 1);
+});
+
+for (const reconnect of ['pending', 'complete']) test(`a delayed disconnect leaves a ${reconnect} reconnect intact`, async () => {
+	const fixture = await Fixture.start();
+	const reached = Fixture.deferred(); const release = Fixture.deferred();
+	const headers = [];
+	fixture.revoke = async options => {
+		headers.push(options.headers.Authorization);
+		if (headers.length === 1) { reached.resolve(); await release.promise; return Response.json({}, { status: 401 }); }
+		return Response.json({});
+	};
+	fixture.tokens = async () => Response.json({ access_token: 'renewed-old', expires_in: 900 });
+	fixture.session.browserAuthError = 'Old error';
+	const disconnecting = fixture.send('disconnect');
+	await reached.promise;
+	await fixture.signedOut();
+	assert.equal(fixture.session.browserAuthError, undefined);
+	let authorize;
+	chrome.tabs.create = async ({ url }) => { authorize = new URL(url); };
+	assert.equal((await fixture.send('connect')).ok, true);
+	const state = authorize.searchParams.get('state');
+	fixture.tokens = async () => Response.json({ access_token: 'new-account', expires_in: 900, account: 'new' });
+	if (reconnect === 'complete') {
+		const synced = Fixture.deferred();
+		fixture.beforeItems = () => synced.resolve();
+		fixture.update(1, { url: `https://app.typerelay.com/oauth/browser-callback?state=${state}&code=code` });
+		await synced.promise;
+		await new Promise(resolve => setImmediate(resolve));
+	}
+	fixture.session.browserAuthError = 'New error';
+	fixture.tokens = async () => Response.json({ access_token: 'renewed-old', expires_in: 900 });
+	release.resolve();
+	assert.equal((await disconnecting).ok, true);
+	assert.deepEqual(headers, ['Bearer access', 'Bearer renewed-old']);
+	assert.equal(fixture.session.browserAuthError, 'New error');
+	if (reconnect === 'pending') assert.equal(fixture.session.browserAuth.state, state);
+	else {
+		assert.equal(fixture.data.tokens.access_token, 'new-account');
+		assert.equal(fixture.data.account, 'new');
+		assert.equal(fixture.data.items[0].id, 'snippet');
+	}
+});
+
+test('a sync started during local disconnect cleanup cannot repopulate the cache', async () => {
+	const fixture = await Fixture.start();
+	const clearing = Fixture.deferred(); const finishClear = Fixture.deferred();
+	const syncing = Fixture.deferred(); const finishSync = Fixture.deferred();
+	fixture.beforeSessionRemove = async () => { clearing.resolve(); await finishClear.promise; };
+	fixture.response = async () => { syncing.resolve(); await finishSync.promise; return Response.json(fixture.snapshot); };
+	const logout = fixture.send('disconnect'); await clearing.promise;
+	const sync = fixture.send('sync'); await syncing.promise;
+	finishClear.resolve();
+	assert.equal((await logout).ok, true);
+	finishSync.resolve();
+	assert.equal((await sync).ok, false);
+	await fixture.signedOut();
 });
 
 for (const status of [200, 401]) test(`old token refresh (${status}) cannot restore or clear a later connection`, async () => {

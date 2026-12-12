@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-async function fixture() {
+async function fixture(snapshot = { items: [{ id: 'one', trigger: 'brb' }, { id: 'two', trigger: 'other' }], prefix: ';' }) {
 	const dom = new JSDOM('<textarea></textarea><input>', { url: 'https://example.test', runScripts: 'outside-only' });
 	const document = dom.window.document;
 	const handlers = {};
@@ -12,12 +12,14 @@ async function fixture() {
 	document.addEventListener = (type, handler, ...args) => { handlers[type] = handler; add(type, handler, ...args); };
 	document.hasFocus = () => true;
 	const messages = [];
+	const matches = [];
 	let delayed;
-	dom.window.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { getURL: name => name, onMessage: { addListener() {} }, sendMessage: async message => {
+	let change;
+	dom.window.chrome = { storage: { onChanged: { addListener(handler) { change = handler; } } }, runtime: { getURL: name => name, onMessage: { addListener() {} }, sendMessage: async message => {
 		messages.push(message.type);
-		if (message.type === 'snapshot') return { ok: true, value: { items: [{ id: 'one', trigger: 'brb' }], prefix: ';' } };
+		if (message.type === 'snapshot') return { ok: true, value: await snapshot };
 		if (message.type === 'claim') return { ok: true, value: { verified: true } };
-		if (message.type === 'match') return { ok: true, value: { trigger: 'brb', erase: 4 } };
+		if (message.type === 'match') { matches.push(message); return { ok: true, value: { trigger: 'brb', erase: 4 } }; }
 		if (message.type === 'prepare') { if (delayed) await delayed; return { ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type: 'plain_text' } }, rendered: { text: 'Hello' } } }; }
 		return { ok: true, value: {} };
 	} } };
@@ -27,7 +29,7 @@ async function fixture() {
 	await tick();
 	const editor = document.querySelector('textarea'); editor.value = ';brb'; editor.focus(); editor.setSelectionRange(4, 4); await tick();
 	const event = (key, options = {}) => ({ key, target: editor, isTrusted: true, preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...options });
-	return { dom, editor, handlers, messages, event, delay: promise => { delayed = promise; } };
+	return { dom, editor, handlers, messages, matches, event, change, delay: promise => { delayed = promise; } };
 }
 
 for (const key of [' ', 'Enter']) test(`${key === ' ' ? 'Space' : 'Enter'} consumes match and held repeats, inserts once`, async () => {
@@ -39,6 +41,33 @@ for (const key of [' ', 'Enter']) test(`${key === ' ' ? 'Space' : 'Enter'} consu
 		const tap = f.event(key); f.handlers.keydown(tap); assert.equal(tap.prevented, true);
 		await tick(); await tick();
 		assert.equal(f.editor.value, 'Hello'); assert.equal(f.messages.filter(type => type === 'match').length, 1);
+		assert.deepEqual([...f.matches[0].triggers], ['brb']);
+	} finally { f.dom.window.close(); }
+});
+
+for (const changed of ['prefix', 'items', 'logout', 'prefix and items']) test(`a delayed startup snapshot preserves a newer ${changed} event`, async () => {
+	const snapshot = Promise.withResolvers();
+	const f = await fixture(snapshot.promise);
+	try {
+		const oldItem = { id: 'one', trigger: 'brb' }; const newItem = { id: 'new', trigger: 'now' };
+		const changes = {};
+		if (changed.includes('prefix')) changes.prefix = { newValue: ',' };
+		if (changed.includes('items')) changes.items = { newValue: [newItem] };
+		if (changed === 'logout') changes.items = { oldValue: [oldItem] };
+		f.change(changes, 'local');
+		const initialPrefix = changed === 'items' ? '.' : ';';
+		snapshot.resolve({ items: [oldItem], prefix: initialPrefix });
+		await tick();
+		const prefix = changes.prefix?.newValue || initialPrefix;
+		const trigger = changes.items?.newValue ? 'now' : 'brb';
+		const type = abbreviation => {
+			f.editor.value = abbreviation; f.editor.setSelectionRange(abbreviation.length, abbreviation.length);
+			const event = f.event(' '); f.handlers.keydown(event); return event.prevented;
+		};
+		if (changed !== 'logout' && (changes.prefix || changes.items)) assert.equal(type(';brb'), undefined);
+		assert.equal(type(prefix + trigger), changed === 'logout' ? undefined : true);
+		if (changed !== 'logout') assert.deepEqual([...f.matches[0].triggers], [trigger]);
+		await tick();
 	} finally { f.dom.window.close(); }
 });
 
