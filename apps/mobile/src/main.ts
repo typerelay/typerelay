@@ -106,8 +106,10 @@ export class MobileApp {
   for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')) {
    const conflict = state.conflicts.find(item => item._id === card.dataset.reviewConflict);
    if (!conflict) { card.remove(); continue; }
+   const stale = card.dataset.library !== conflict.library || Number(card.dataset.revision) !== conflict.base_revision;
+   card.querySelector<HTMLElement>('[data-review-stale]')!.hidden = !stale || !!conflict.pending_choice;
    for (const status of card.querySelectorAll<HTMLElement>('[data-pending-choice]')) status.hidden = status.dataset.pendingChoice !== conflict.pending_choice;
-   for (const control of card.querySelectorAll<HTMLElement>('[data-resolve]')) control.hidden = !!conflict.pending_choice;
+   for (const control of card.querySelectorAll<HTMLElement>('[data-resolve]')) control.hidden = stale || !!conflict.pending_choice;
   }
   if (!Auth.tokens) MobileApp.$('email-confirmation').hidden = true;
   MobileApp.$('settings-pending').textContent = String(state.pending);
@@ -146,7 +148,7 @@ export class MobileApp {
  static async openEditor(library: Library, snippet?: Snippet, draft?: any) {
   await MobileApp.editorCloseJob;
   if (!library.permissions.edit) throw new Error('Library is read-only');
-  if (MobileApp.state.draft && !draft) { const answer = await Swal.fire({ title: 'Replace the saved draft?', text: 'Resume the existing draft from the snippet list to keep editing it.', showCancelButton: true, confirmButtonText: 'Replace draft' }); if (!answer.isConfirmed) return; }
+  if (MobileApp.state.draft && (!draft?.editing?.operation_id || draft.editing.operation_id !== MobileApp.state.draft.editing?.operation_id)) { const answer = await Swal.fire({ title: 'Replace the saved draft?', text: 'Resume the existing draft from the snippet list to keep editing it.', showCancelButton: true, confirmButtonText: 'Replace draft' }); if (!answer.isConfirmed) return; }
   MobileApp.richView?.destroy(); MobileApp.richView = null;
   MobileApp.$('editor-content').replaceChildren(MobileApp.fragment(edit({ libraries: MobileApp.state.libraries, library, snippet, draft })));
   MobileApp.editing = draft?.editing || { library: library._id, id: snippet?.id, revision: library.editor_revision, record_revision: snippet?.revision, operation_id: crypto.randomUUID() };
@@ -253,7 +255,8 @@ export class MobileApp {
    Modal.getInstance(MobileApp.$('detail-modal'))?.hide(); await MobileApp.openEditor(library, undefined, draft);
   }); };
   for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-resolve]')) button.onclick = () => { void MobileApp.busy(button, async () => {
-   await Native.call('resolve', { id: button.dataset.resolve, choice: button.dataset.choice, operation_id: button.dataset.operation ||= crypto.randomUUID() });
+   const card = button.closest<HTMLElement>('[data-review-conflict]')!;
+   await Native.call('resolve', { id: button.dataset.resolve, choice: button.dataset.choice, base_library: card.dataset.library, base_revision: Number(card.dataset.revision), operation_id: button.dataset.operation ||= crypto.randomUUID() });
    await MobileApp.load(); await MobileApp.sync();
   }); };
   Modal.getOrCreateInstance(MobileApp.$('detail-modal')).show();
@@ -313,9 +316,11 @@ export class MobileApp {
  }
  static async deleteSnippet(library: Library, snippet: Snippet, closeEditor = false) {
   if (!library.permissions.edit) throw new Error('This library is read-only.');
+  const revision = closeEditor ? MobileApp.editing?.record_revision : snippet.revision;
+  if (revision !== snippet.revision) throw new Error('This snippet changed. Your draft is kept. Reopen the current snippet to move it to Trash.');
   const result = await Swal.fire({ title: 'Move snippet to Trash?', text: snippet.title || snippet.trigger || 'Untitled snippet', icon: 'warning', showCancelButton: true, confirmButtonText: 'Move to Trash' });
   if (!result.isConfirmed) return false;
-  await Native.call('delete', { library: library._id, id: snippet.id, revision: library.editor_revision, record_revision: snippet.revision, operation_id: crypto.randomUUID() });
+  await Native.call('delete', { library: library._id, id: snippet.id, revision: library.editor_revision, record_revision: revision, operation_id: crypto.randomUUID() });
   if (closeEditor) { await Native.call('draft', { draft: null }); MobileApp.editing = null; MobileApp.editorDirty = false; Modal.getInstance(MobileApp.$('form-modal'))?.hide(); }
   await MobileApp.load(); MobileApp.toast('Snippet moved to Trash'); void MobileApp.sync().catch(MobileApp.error);
   return true;

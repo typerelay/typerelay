@@ -247,14 +247,89 @@ test('queueing a choice updates the open card and removes only that card after s
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
  const update = source.slice(source.indexOf("  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')"), source.indexOf("  if (!Auth.tokens) MobileApp.$('email-confirmation')"));
  const renderReview = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
- const conflicts = [{ _id: 'one' }, { _id: 'two' }];
+ const conflicts = [{ _id: 'one', library: 'A', base_revision: 1 }, { _id: 'two', library: 'B', base_revision: 1 }];
  const dom = new JSDOM(renderReview({ mode: 'conflicts', title: 'Conflicts', items: conflicts }), { runScripts: 'outside-only' });
  const [first, second] = dom.window.document.querySelectorAll('article');
  dom.window.eval(stripTypeScriptTypes('window.update = state => {' + update + '}'));
+ dom.window.update({ conflicts });
+ assert.equal(first.querySelectorAll('[data-resolve]:not([hidden])').length, 2);
+ for (const change of [{ base_revision: 2 }, { library: 'B' }]) {
+  dom.window.update({ conflicts: [{ ...conflicts[0], ...change }, conflicts[1]] });
+  assert.equal(first.querySelector('[data-review-stale]').hidden, false);
+  assert.equal(first.querySelectorAll('[data-resolve]:not([hidden])').length, 0);
+  assert.equal(second.querySelectorAll('[data-resolve]:not([hidden])').length, 2);
+ }
  conflicts[0].pending_choice = 'local'; dom.window.update({ conflicts });
+ assert.equal(first.querySelector('[data-review-stale]').hidden, true);
  assert.equal(first.querySelector('[data-pending-choice="local"]').hidden, false);
  assert.equal(first.querySelectorAll('[data-resolve]:not([hidden])').length, 0);
  dom.window.update({ conflicts: [conflicts[1]] });
  assert.equal(first.isConnected, false); assert.equal(second.isConnected, true);
  dom.window.close();
+});
+
+test('recovery asks before replacing a saved draft, resuming it does not, and stale drafts cannot delete newer edits', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const method = (start, end) => source.slice(source.indexOf(' static ' + start), source.indexOf(' static ' + end));
+ const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div><div id="form-modal"><div id="editor-content"></div></div>', { runScripts: 'outside-only' });
+ try {
+  const methods = method('$(', 'toggleAnchoredMenu') + method('async openEditor', 'configureEditor') + method('async persistDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrashCount') + method('async finishEditorClose', 'restoreLoginServer') + method('async showReview', 'showSettings');
+  const library = { _id: 'library', name: 'Team', permissions: { edit: true } };
+  const snippet = { id: 'snippet', revision: 2, content: { type: 'plain_text', text: 'Current' } };
+  let saved = { editing: { operation_id: 'existing', library: 'library', id: 'snippet', record_revision: 1 }, fields: { replace: 'Draft A' } };
+  const prompts = []; let confirm = false; let job; const requests = [];
+  dom.window.Swal = { fire: async options => { prompts.push(options.title); return { isConfirmed: confirm }; } };
+  dom.window.Native = { call: async (action, data) => {
+   if (action === 'recovery') return [{ data: { content: { type: 'plain_text', text: 'Draft B' } } }];
+   if (action === 'draft') { saved = data.draft; return; }
+   requests.push({ action, ...data });
+  } };
+  dom.window.Modal = { getInstance: () => null, getOrCreateInstance: () => ({ show() {} }) };
+  dom.window.TemplateEditor = class {};
+  for (const name of ['edit', 'review']) dom.window[name] = pug.compileFile(fileURLToPath(new URL('../views/ajax/' + name + '.pug', import.meta.url)));
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static configureEditor() {} static enhanceEditorSelects() {} static async load() {} static async sync() {} ' + methods + '}'));
+  const app = dom.window.MobileApp;
+  app.busy = (button, callback) => { job = callback(); };
+  app.state = { libraries: [library], draft: saved };
+  await app.openEditor(library, snippet, saved);
+  assert.equal(prompts.length, 0);
+  await assert.rejects(app.deleteSnippet(library, snippet, true), /snippet changed/);
+  assert.equal(requests.length, 0);
+  await app.finishEditorClose();
+  assert.equal(saved.fields.replace, 'Draft A');
+  await app.showReview('recovery');
+  app.$('detail-content').querySelector('[data-restore]').click(); await job;
+  await app.finishEditorClose();
+  assert.deepEqual(prompts, ['Replace the saved draft?']);
+  assert.equal(saved.fields.replace, 'Draft A');
+  confirm = true;
+  app.$('detail-content').querySelector('[data-restore]').click(); await job;
+  await app.finishEditorClose();
+  assert.equal(saved.fields.replace, 'Draft B');
+  assert.notEqual(saved.editing.operation_id, 'existing');
+ } finally { dom.window.close(); }
+});
+
+test('conflict choices carry the library and revision from the displayed server version', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const methods = source.slice(source.indexOf(' static $('), source.indexOf(' static toggleAnchoredMenu')) + source.slice(source.indexOf(' static async showReview'), source.indexOf(' static showSettings'));
+ const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div>', { runScripts: 'outside-only' });
+ try {
+  const requests = []; let job;
+  dom.window.Modal = { getOrCreateInstance: () => ({ show() {} }) };
+  dom.window.Native = { call: async (action, data) => requests.push({ action, ...data }) };
+  dom.window.review = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static async load() {} static async sync() {} ' + methods + '}'));
+  const app = dom.window.MobileApp;
+  app.busy = (button, callback) => { job = callback(); };
+  app.state = { conflicts: [{ _id: 'one', library: 'source', library_name: 'Team', base_revision: 7, server: { content: { text: 'Current' } } }] };
+  await app.showReview('conflicts');
+  assert.match(app.$('detail-content').textContent, /Team/);
+  assert.match(app.$('detail-content').textContent, /Untitled snippet/);
+  app.state.conflicts = [{ _id: 'one', library: 'destination', base_revision: 8 }];
+  app.$('detail-content').querySelector('[data-choice="local"]').click(); await job;
+  assert.equal(requests[0].action, 'resolve');
+  assert.equal(requests[0].base_library, 'source');
+  assert.equal(requests[0].base_revision, 7);
+ } finally { dom.window.close(); }
 });

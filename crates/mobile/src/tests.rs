@@ -322,8 +322,8 @@ fn legacy_binding_requires_the_last_synced_user_or_the_existing_device_grant() {
 fn conflict_resolution_is_durable_and_duplicate_taps_do_not_queue_twice() {
     let fixture = Fixture::new();
     let db = Database::open(fixture.private.path()).unwrap();
-    db.set_meta("conflicts", &json!([{"_id":"conflict-one","library":fixture.library}])).unwrap();
-    let request = json!({"action":"resolve","id":"conflict-one","choice":"local","operation_id":"resolve-operation-one"});
+    db.set_meta("conflicts", &json!([{"_id":"conflict-one","library":fixture.library,"snippet":"snippet-one"}])).unwrap();
+    let request = json!({"action":"resolve","id":"conflict-one","choice":"local","operation_id":"resolve-operation-one","base_library":fixture.library,"base_revision":1});
     fixture.call(request.clone()).unwrap(); fixture.call(request).unwrap();
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["conflicts"][0]["pending_choice"], "local");
     let other = json!({"action":"resolve","id":"conflict-one","choice":"server","operation_id":"resolve-operation-two"});
@@ -331,6 +331,35 @@ fn conflict_resolution_is_durable_and_duplicate_taps_do_not_queue_twice() {
     let operations = Database::open(fixture.private.path()).unwrap().pending().unwrap();
     assert_eq!(operations.len(), 1); assert_eq!(operations[0].1["kind"], "resolve");
     assert_eq!(operations[0].1["body"]["base_revision"], 1);
+    assert_eq!(operations[0].1["body"]["base_library"], fixture.library);
+}
+
+#[test]
+fn conflict_review_uses_current_server_record_and_rejects_unseen_changes() {
+    let fixture = Fixture::new();
+    let db = Database::open(fixture.private.path()).unwrap();
+    let conflicts = json!([{"_id":"conflict","library":fixture.library,"snippet":"snippet-one","server":{"title":"Historical"}}]);
+    db.set_meta("conflicts", &conflicts).unwrap();
+    let reviewed = fixture.call(json!({"action":"state"})).unwrap()["conflicts"][0].clone();
+    assert_eq!(reviewed["server"]["title"], "Greeting");
+    let mut decision = json!({"action":"resolve","id":"conflict","choice":"local","operation_id":"resolve-operation-one","base_library":reviewed["library"],"base_revision":reviewed["base_revision"]});
+    let mut updated = db.library(&fixture.library).unwrap();
+    updated["records"] = json!(db.records(&fixture.library).unwrap());
+    updated["revision"] = json!(2);
+    updated["records"][0]["revision"] = json!(2);
+    updated["records"][0]["content"]["text"] = json!("New version");
+    db.apply(&json!({"libraries":[updated],"accessible":[fixture.library],"conflicts":conflicts,"protocol":6,"cursor":2}), None).unwrap();
+    assert!(fixture.call(decision.clone()).unwrap_err().to_string().contains("changed"));
+    let latest = fixture.call(json!({"action":"state"})).unwrap()["conflicts"][0].clone();
+    assert_eq!(latest["server"]["content"]["text"], "New version");
+    assert_eq!(latest["base_revision"], 2);
+    decision["base_revision"] = latest["base_revision"].clone();
+    decision["base_library"] = json!("other");
+    assert!(fixture.call(decision.clone()).unwrap_err().to_string().contains("changed"));
+    assert!(!db.has_pending().unwrap());
+    decision["base_library"] = latest["library"].clone();
+    fixture.call(decision).unwrap();
+    assert_eq!(db.pending().unwrap()[0].1["body"]["base_revision"], 2);
 }
 
 #[test]
@@ -388,4 +417,30 @@ fn keyboard_usage_is_durable_content_free_and_generation_bound() {
     let value:Value=serde_json::from_slice(&fs::read(files[0].path()).unwrap()).unwrap();assert_eq!(value["identity"],identity);assert_eq!(value["event"]["characters"],12);assert!(value["event"].get("text").is_none());
     assert!(fixture.call(json!({"action":"keyboard_usage","generation":"stale","library":fixture.library,"id":"snippet-one","kind":"insert","characters":12})).is_err());
     fixture.call(json!({"action":"reset"})).unwrap();assert!(!fixture.shared.path().join("usage").exists());
+}
+
+#[test]
+fn same_named_libraries_keep_distinct_editors_for_create_update_and_delete() {
+    let fixture = Fixture::new();
+    let db = Database::open(fixture.private.path()).unwrap();
+    let second = "aaaaaaaaaaaaaaaaaaaaaaaa";
+    let remote = json!({"_id":second,"name":"Team","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]});
+    db.apply(&json!({"libraries":[remote],"accessible":[fixture.library,second],"protocol":6,"cursor":2}), None).unwrap();
+    let state = fixture.call(json!({"action":"state"})).unwrap();
+    let libraries = state["libraries"].as_array().unwrap();
+    assert_eq!(libraries.len(), 2);
+    assert_eq!(libraries[0]["name"], "Team");
+    assert_eq!(libraries[1]["name"], format!("Team [{second}]"));
+    let mut save = json!({"action":"save","operation_id":"new-team-snippet","library":second,"entry":Match{trigger:"new".into(),replace:"Private".into(),..Default::default()}});
+    let saved = fixture.call(save.clone()).unwrap();
+    assert_eq!(saved["library"], second);
+    save["id"] = saved["id"].clone();
+    save["record_revision"] = json!(1);
+    save["operation_id"] = json!("edit-team-snippet");
+    save["entry"]["replace"] = json!("Edited");
+    assert_eq!(fixture.call(save).unwrap()["library"], second);
+    let deleted = fixture.call(json!({"action":"delete","operation_id":"delete-team-snippet","library":second,"id":saved["id"],"record_revision":2})).unwrap();
+    assert_eq!(deleted["library"], second);
+    assert_eq!(db.records(&fixture.library).unwrap().len(), 1);
+    assert_eq!(db.records(second).unwrap()[0]["state"], "trashed");
 }

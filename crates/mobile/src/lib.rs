@@ -131,16 +131,18 @@ impl Mobile {
             }
             "resolve" => {
                 let id = Self::text(request, "id")?;
-                let conflicts = db.meta("conflicts")?.unwrap_or(json!([]));
-                let conflict = conflicts.as_array().context("Invalid conflicts")?.iter().find(|conflict|conflict["_id"] == id).context("Conflict is no longer available")?;
+                let transaction = db.connection.unchecked_transaction()?;
+                let conflict = db.review_conflicts()?.into_iter().find(|conflict| conflict["_id"] == id).context("Conflict is no longer available")?;
                 let library_id = conflict["library"].as_str().context("Missing conflict library")?;
                 db.editable(library_id)?;
                 ensure!(matches!(request["choice"].as_str(), Some("server" | "local")), "Choose a resolution");
                 if let Some((_, queued)) = db.pending()?.into_iter().find(|(_,operation)| operation["kind"] == "resolve" && operation["conflict"] == id) {
                     ensure!(queued["body"]["choice"] == request["choice"], "A different decision is already waiting to sync.");
                 } else {
-                    db.queue(&json!({"kind":"resolve","conflict":id,"library":library_id,"body":{"operation_id":Self::text(request,"operation_id")?,"choice":request["choice"],"base_revision":db.library(library_id)?["revision"]}}))?;
+                    ensure!(request["base_library"] == library_id && request["base_revision"].is_u64() && request["base_revision"] == conflict["base_revision"], "This library changed. Reopen Conflicts to review the latest version.");
+                    db.queue(&json!({"kind":"resolve","conflict":id,"library":library_id,"body":{"operation_id":Self::text(request,"operation_id")?,"choice":request["choice"],"base_library":library_id,"base_revision":request["base_revision"]}}))?;
                 }
+                transaction.commit()?;
                 json!({"queued":true})
             }
             "trash" => json!(db.trash()?),
@@ -169,8 +171,7 @@ impl Mobile {
                 let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
                 if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This save already completed with different content. Reopen the snippet."); Self::publish(&db, shared)?; return Ok(receipt["result"].clone()); }
                 let transaction = db.connection.unchecked_transaction()?;
-                let library = db.library(Self::text(request, "library")?)?;
-                let file = db.editor(library["name"].as_str().context("Missing library name")?)?;
+                let file = db.editor_id(Self::text(request, "library")?)?;
                 let index = if let Some(id) = request["id"].as_str() { Some(file.ids.iter().position(|existing| existing == id).context("Snippet is no longer available")?) } else { None };
                 if let Some(index) = index { let record = db.records(&file.id)?.into_iter().find(|record| record["id"] == file.ids[index]).context("Snippet no longer exists")?; ensure!(record["revision"] == request["record_revision"], "This snippet changed. Your draft is kept; save as a new snippet to keep both versions."); }
                 let entry: Match = serde_json::from_value(request["entry"].clone())?;
@@ -187,8 +188,7 @@ impl Mobile {
                 let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
                 if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This delete already completed for another snippet."); Self::publish(&db, shared)?; return Ok(receipt["result"].clone()); }
                 let transaction = db.connection.unchecked_transaction()?;
-                let library = db.library(Self::text(request, "library")?)?;
-                let file = db.editor(library["name"].as_str().context("Missing library name")?)?;
+                let file = db.editor_id(Self::text(request, "library")?)?;
                 let id = Self::text(request, "id")?;
                 let index = file.ids.iter().position(|existing| existing == id).context("Snippet is no longer available")?;
                 let record = db.records(&file.id)?.into_iter().find(|record| record["id"] == id).context("Snippet no longer exists")?;
@@ -204,7 +204,7 @@ impl Mobile {
                     for file in fs::read_dir(shared.join("usage"))? { let file = file?; if !file.file_type()?.is_file() || file.file_name().to_string_lossy().contains('.') { continue; } let value: Value = serde_json::from_slice(&fs::read(file.path())?)?; db.queue_usage(&value["identity"], &value["event"])?; fs::remove_file(file.path())?; }
                 }
                 let server = Self::text(request, "server")?;
-                let mut credentials = Credentials { server: server.into(), access_token: Self::text(request, "access_token")?.into(), refresh_token: String::new(), account:None, device:None };
+                let mut credentials = Credentials { server: server.into(), access_token: Self::text(request, "access_token")?.into(), refresh_token: String::new(), account:None, device:None, user:None };
                 let sync = Sync::new(directory.to_owned(), directory.to_owned())?;
                 let result = sync.cycle_authenticated(&mut credentials);
                 // A partially completed cycle may have removed access or applied acknowledged writes.
@@ -214,7 +214,7 @@ impl Mobile {
                 Self::state(&db)?
             }
             "asset_fetch" => {
-                let credentials = Credentials { server: Self::text(request,"server")?.into(), access_token: Self::text(request,"access_token")?.into(), refresh_token: String::new(), account:None, device:None };
+                let credentials = Credentials { server: Self::text(request,"server")?.into(), access_token: Self::text(request,"access_token")?.into(), refresh_token: String::new(), account:None, device:None, user:None };
                 Sync::new(directory.to_owned(), directory.to_owned())?.download_asset(&credentials, &db, &request["metadata"])?;
                 request["metadata"].clone()
             }
@@ -298,19 +298,20 @@ impl Mobile {
         for mut library in db.libraries()? {
             if library["state"] != "active" || library["permissions"]["read"] != true { continue; }
             let id = library["_id"].as_str().context("Missing library ID")?;
-            let file = db.editor(library["name"].as_str().context("Missing name")?)?;
+            let file = db.editor_id(id)?;
             let synced=db.synced(id)?;
             library["records"] = json!(db.effective_records(id)?.into_iter().filter(|record| record["state"] == "active").map(|mut record| { record["abbreviation_collision"]=json!(collisions.contains(record["effective_trigger"].as_str().unwrap_or(""))); record }).collect::<Vec<_>>());
+            library["name"] = json!(file.name);
             library["editor_revision"] = json!(file.revision);
             library["synced"] = json!(synced);
             libraries.push(library);
         }
         let snapshot_libraries = libraries.iter().cloned().map(|mut library| { library.as_object_mut().unwrap().remove("editor_revision"); library }).collect::<Vec<_>>();
-        let mut conflicts = db.meta("conflicts")?.unwrap_or(json!([]));
-        if let Some(rows) = conflicts.as_array_mut().filter(|rows| !rows.is_empty()) {
+        let mut conflicts = db.review_conflicts()?;
+        if !conflicts.is_empty() {
             let mut statement = db.connection.prepare("SELECT json_extract(operation,'$.conflict'), json_extract(operation,'$.body.choice') FROM outbox WHERE json_extract(operation,'$.kind')='resolve'")?;
             let choices = statement.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?.collect::<Result<BTreeMap<_,_>,_>>()?;
-            for row in rows {
+            for row in &mut conflicts {
                 if let Some(choice) = row["_id"].as_str().and_then(|id| choices.get(id)) { row["pending_choice"] = json!(choice); }
             }
         }

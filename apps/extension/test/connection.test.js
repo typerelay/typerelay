@@ -191,3 +191,24 @@ test('a render finishing after disconnect cannot return private text', async t =
 	assert.match(response.error, /Connection changed/);
 	assert.equal(response.value, undefined);
 });
+
+for (const change of ['removed', 'moved', 'edited', 'unchanged']) test(`popup checks the ${change} snippet after rendering finishes`, async t => {
+ const fixture = await Fixture.start();
+ const { Runtime } = await import('../runtime.js');
+ const reached = Fixture.deferred(); const release = Fixture.deferred();
+ t.mock.method(Runtime, 'template', async () => { reached.resolve(); await release.promise; return { text: 'Private text' }; });
+ const library = fixture.snapshot.libraries[0];
+ Object.assign(library.snippets[0], { revision: 1, content: { type: 'template', text: 'Private text' } });
+ assert.equal((await fixture.send('sync')).ok, true);
+ const prepared = fixture.send('prepare', { id: 'snippet' }); await reached.promise;
+ if (change === 'removed') library.snippets = [];
+ if (change === 'moved') { library._id = 'another'; fixture.snapshot.accessible = ['another']; }
+ if (change === 'edited') library.snippets[0].revision++;
+ fixture.snapshot.cursor++;
+ assert.equal((await fixture.send('sync')).ok, true);
+ release.resolve();
+ const result = await prepared;
+ assert.equal(result.ok, change === 'unchanged');
+ if (result.ok) assert.equal(result.value.rendered.text, 'Private text');
+ else assert.match(result.error, /snippet changed/);
+});
