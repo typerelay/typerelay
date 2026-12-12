@@ -76,3 +76,18 @@ test('pending guards survive another editor finishing and distinguish keypad rel
 		finish(); await tick(); await tick(); assert.equal(f.editor.value, ';brb'); assert.equal(other.value, 'Hello');
 	} finally { f.dom.window.close(); }
 });
+
+test('a new word can end with a space while the previous expansion is pending', async () => {
+	const f = await fixture();
+	try {
+		let finish; f.delay(new Promise(resolve => { finish = resolve; }));
+		f.handlers.keydown(f.event(' ')); f.handlers.keyup(f.event(' '));
+		f.editor.setRangeText('word', 4, 4, 'end');
+		const next = f.event(' '); f.handlers.keydown(next);
+		assert.equal(next.prevented, undefined);
+		f.editor.setRangeText(' ', 8, 8, 'end');
+		finish(); await tick(); await tick();
+		assert.equal(f.editor.value, 'Helloword ');
+		assert.equal(f.editor.selectionStart, 10);
+	} finally { f.dom.window.close(); }
+});

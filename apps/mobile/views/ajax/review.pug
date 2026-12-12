@@ -7,11 +7,10 @@ div
 			h2.modal-title= title
 		span
 	.modal-body
-		if !items.length
-			.empty-state
-				span.material-symbols-outlined task_alt
-				h2 Nothing to review
-				p TypeRelay has no recovered or conflicting edits waiting for you.
+		.empty-state(hidden=!!items.length)
+			span.material-symbols-outlined task_alt
+			h2 Nothing to review
+			p TypeRelay has no recovered or conflicting edits waiting for you.
 		each item, index in items
 			article.settings-section.review-card(data-review-conflict=mode === 'conflicts' ? item._id : undefined data-library=item.library data-revision=item.base_revision)
 				if mode==='conflicts'
@@ -28,9 +27,12 @@ div
 					button.secondary-button(type="button" data-resolve=item._id data-choice="server" hidden=!!item.pending_choice) Keep server
 					button.primary-button(type="button" data-resolve=item._id data-choice="local" hidden=!!item.pending_choice) Keep my version
 				else
-					- var version = item.data && (item.data.value || item.data.record || item.data)
-					span.eyebrow Recovered edit
+					- var version = item.version
+					span.eyebrow= item.library_name || 'Recovered edit'
+					if item.reason
+						p= item.reason
 					h3= version && (version.title || version.trigger) || 'Recovered edit'
 					pre.review-content= version && version.content && (version.content.text || version.content.markdown) || 'This change cannot be restored as a snippet.'
 					if version && version.content
 						button.primary-button.wide(type="button" data-restore=index) Restore as new snippet
+					button.secondary-button.wide(type="button" data-dismiss-recovery=item.id) Dismiss recovered edit

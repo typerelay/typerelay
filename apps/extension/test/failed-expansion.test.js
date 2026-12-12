@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom';
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
-async function abbreviation(markup, initial, key, prepare) {
+async function abbreviation(markup, initial, key, prepare, pending) {
 	const dom = new JSDOM(markup, { url: 'https://failed.test', runScripts: 'outside-only', pretendToBeVisual: true });
 	const document = dom.window.document;
 	const handlers = {};
@@ -28,7 +28,7 @@ async function abbreviation(markup, initial, key, prepare) {
 	const editor = document.querySelector('input,textarea');
 	editor.value = initial; editor.focus(); editor.setSelectionRange(4, 4); await tick();
 	const event = { key, target: editor, isTrusted: true, preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; } };
-	handlers.keydown(event); await tick(); await tick(); await tick();
+	handlers.keydown(event); pending?.(editor); await tick(); await tick(); await tick();
 	return { dom, editor, commands, event };
 }
 
@@ -75,5 +75,38 @@ for (const changes of [{ items: { newValue: [] } }, { items: { newValue: [{ id: 
 			return { ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type: 'plain_text' } }, rendered: { text: 'Obsolete', fields: [] } } };
 		});
 		try { assert.equal(fixture.editor.value, ';brb '); } finally { fixture.dom.window.close(); }
+	});
+}
+
+const ready = () => ({ ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type: 'plain_text' } }, rendered: { text: 'Ready!', cursor: { utf16: 1 } } } });
+
+for (const [prepare, result] of [[ready, 'Ready!'], [unavailable, ';brb ']]) {
+	test(prepare.name + ' keeps rapid typing and the next keystroke in order', async () => {
+		const fixture = await abbreviation('<textarea></textarea>', ';brb-tail', ' ', prepare, editor => editor.setRangeText('abc', 4, 4, 'end'));
+		const { editor } = fixture;
+		try {
+			editor.setRangeText('d', editor.selectionStart, editor.selectionEnd, 'end');
+			assert.equal(editor.value, result + 'abcd-tail');
+		} finally { fixture.dom.window.close(); }
+	});
+
+	test(prepare.name + ' preserves a backwards selection made while the abbreviation is pending', async () => {
+		const fixture = await abbreviation('<input>', ';brb-tail', ' ', prepare, editor => editor.setSelectionRange(5, 9, 'backward'));
+		const { editor } = fixture;
+		try {
+			assert.equal(editor.value, result + '-tail');
+			assert.equal(editor.value.slice(editor.selectionStart, editor.selectionEnd), 'tail');
+			assert.equal(editor.selectionDirection, 'backward');
+		} finally { fixture.dom.window.close(); }
+	});
+
+	test(prepare.name + ' leaves a changed abbreviation and selection untouched', async () => {
+		const fixture = await abbreviation('<textarea></textarea>', ';brb', ' ', prepare, editor => { editor.value = 'changed'; editor.setSelectionRange(1, 3); });
+		const { editor } = fixture;
+		try {
+			assert.equal(editor.value, 'changed');
+			assert.deepEqual([editor.selectionStart, editor.selectionEnd], [1, 3]);
+			assert.deepEqual(fixture.commands, []);
+		} finally { fixture.dom.window.close(); }
 	});
 }

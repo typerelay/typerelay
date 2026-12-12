@@ -235,6 +235,7 @@ impl Mobile {
                 } else { Self::render(content, request, BTreeMap::new())? }
             }
             "recovery" => json!(db.recovery()?),
+            "dismiss_recovery" => { db.dismiss_recovery(Self::text(request, "id")?)?; json!({}) }
             "draft" => { db.set_meta("mobile_draft", request.get("draft").unwrap_or(&Value::Null))?; json!({}) }
             _ => anyhow::bail!("Unknown mobile action"),
         };

@@ -103,6 +103,8 @@ export class MobileApp {
   MobileApp.$('sync-status').textContent = `${state.pending} pending · ${state.conflicts.length} conflicts`;
   MobileApp.$('restore-draft').hidden = !state.draft;
   MobileApp.$('conflicts').hidden = !state.conflicts.length;
+  MobileApp.$('sync-failure').hidden = !state.last_failure;
+  MobileApp.$('sync-failure-reason').textContent = state.last_failure || '';
   for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')) {
    const conflict = state.conflicts.find(item => item._id === card.dataset.reviewConflict);
    if (!conflict) { card.remove(); continue; }
@@ -153,7 +155,7 @@ export class MobileApp {
   MobileApp.$('editor-content').replaceChildren(MobileApp.fragment(edit({ libraries: MobileApp.state.libraries, library, snippet, draft })));
   MobileApp.editing = draft?.editing || { library: library._id, id: snippet?.id, revision: library.editor_revision, record_revision: snippet?.revision, operation_id: crypto.randomUUID() };
   MobileApp.editorDirty = Boolean(draft);
-  if (draft) { for (const [id, value] of Object.entries(draft.fields)) MobileApp.input(id).value = String(value); MobileApp.$('template-options').dataset.variables = JSON.stringify(draft.variables || {}); }
+  if (draft) { for (const id of ['title', 'trigger', 'replace', 'edit-library']) if (id in draft.fields) MobileApp.input(id).value = draft.fields[id]; MobileApp.$('template-options').dataset.variables = JSON.stringify(draft.variables || {}); }
   MobileApp.template = new TemplateEditor(MobileApp);
   MobileApp.configureEditor();
   const typeLabels: Record<string, string> = { plain_text: 'Text', code: 'Code', rich_text: 'Rich text' };
@@ -247,12 +249,21 @@ export class MobileApp {
  }
  static async showReview(mode: string) {
   MobileApp.$('detail-modal').classList.remove('is-drawer');
-  const items = mode === 'conflicts' ? MobileApp.state.conflicts : await Native.call('recovery');
+  const items = mode === 'conflicts' ? MobileApp.state.conflicts : (await Native.call('recovery')).map(({ data, ...item }: any) => ({ ...item, version: data?.value || data?.item?.value || data?.record || data }));
   MobileApp.$('detail-content').replaceChildren(MobileApp.fragment(review({ mode, title: mode === 'conflicts' ? 'Conflicts' : 'Recovered edits', items })));
   for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-restore]')) button.onclick = () => { void MobileApp.busy(button, async () => {
-   const item = items[Number(button.dataset.restore)]; const version = item.data.value || item.data.record || item.data; const library = MobileApp.state.libraries.find(library => library.permissions.edit); if (!library) throw new Error('Choose an editable library before restoring.');
+   const version = items[Number(button.dataset.restore)].version; const library = MobileApp.state.libraries.find(library => library.permissions.edit); if (!library) throw new Error('Choose an editable library before restoring.');
    const draft = { editing: { library: library._id, revision: library.editor_revision, operation_id: crypto.randomUUID() }, fields: { title: version.title || '', trigger: '', 'snippet-type': version.content.type, language: version.content.language || 'plain_text', replace: version.content.markdown || version.content.text, 'edit-library': library._id }, variables: version.content.variables || {} };
    Modal.getInstance(MobileApp.$('detail-modal'))?.hide(); await MobileApp.openEditor(library, undefined, draft);
+  }); };
+  for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-dismiss-recovery]')) button.onclick = () => { void MobileApp.busy(button, async () => {
+   const result = await Swal.fire({ title: 'Dismiss recovered edit?', text: 'This permanently removes the recovered copy from this device.', icon: 'warning', showCancelButton: true, focusCancel: true, confirmButtonText: 'Dismiss' });
+   if (!result.isConfirmed) return;
+   await Native.call('dismiss_recovery', { id: button.dataset.dismissRecovery });
+   const body = button.closest<HTMLElement>('.modal-body')!;
+   button.closest('article')?.remove();
+   if (!body.querySelector('article')) body.querySelector<HTMLElement>('.empty-state')!.hidden = false;
+   await MobileApp.load();
   }); };
   for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-resolve]')) button.onclick = () => { void MobileApp.busy(button, async () => {
    const card = button.closest<HTMLElement>('[data-review-conflict]')!;
@@ -400,7 +411,7 @@ export class MobileApp {
   MobileApp.$('resume-draft').onclick = () => { const draft = MobileApp.state.draft; if (!draft) return; try { const library = MobileApp.library(draft.editing.library); void MobileApp.openEditor(library, library.records.find(item => item.id === draft.editing.id), draft).catch(MobileApp.error); } catch (error) { MobileApp.error(error); } };
   MobileApp.$('discard-draft').onclick = () => { void MobileApp.discardDraft().catch(MobileApp.error); };
   MobileApp.$('email-confirmation-resend').onclick = () => { const button = MobileApp.$('email-confirmation-resend') as HTMLButtonElement; void MobileApp.busy(button, async () => { MobileApp.toast((await Auth.request('email-confirmation', 'POST')).message); }); };
-  MobileApp.$('conflicts').onclick = () => { void MobileApp.showReview('conflicts').catch(MobileApp.error); }; MobileApp.$('recovery').onclick = () => { void MobileApp.showReview('recovery').catch(MobileApp.error); };
+  MobileApp.$('conflicts').onclick = () => { void MobileApp.showReview('conflicts').catch(MobileApp.error); }; MobileApp.$('sync-failure').onclick = MobileApp.$('recovery').onclick = () => { void MobileApp.showReview('recovery').catch(MobileApp.error); };
   MobileApp.$('trash').onclick = () => { void MobileApp.showTrash().catch(MobileApp.error); };
   MobileApp.$('settings-screen').addEventListener('click', event => { const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('[data-external]'); if (!link) return; event.preventDefault(); void Browser.open({ url: link.href }); });
   MobileApp.$('snippets').onclick = event => { const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-use]'); if (!button) return; const article = button.closest<HTMLElement>('[data-record]')!; const library = MobileApp.library(article.dataset.library!); const snippet = library.records.find(snippet => snippet.id === article.dataset.record)!; void MobileApp.use(library, snippet).catch(MobileApp.error); };
