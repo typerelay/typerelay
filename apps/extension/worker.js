@@ -224,7 +224,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 				return response.json();
 			}
 			case 'connect': { if (sender.url && new URL(sender.url).protocol !== 'chrome-extension:') throw new Error('Open extension settings to sign in.'); return connect(message.origin); }
-			case 'disconnect': { connection.version++; refreshJob = null; syncJob = null; await request('/api/v2/connection', { method: 'DELETE' }).catch(() => undefined); await clear(); await chrome.storage.session.remove(['browserAuth', 'browserAuthError']); return { disconnected: true }; }
+			case 'disconnect': { connection.version++; completionJob = null; refreshJob = null; syncJob = null; await request('/api/v2/connection', { method: 'DELETE' }).catch(() => undefined); await clear(); await chrome.storage.session.remove(['browserAuth', 'browserAuthError']); return { disconnected: true }; }
 			case 'sync': return sync();
 			case 'status': {
 				let auth = await chrome.storage.session.get(['browserAuth', 'browserAuthError']);
@@ -235,9 +235,9 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 				}
 				const data = await chrome.storage.local.get(['tokens', 'items', 'lastSync', 'prefix']);
 				const platform = await chrome.runtime.getPlatformInfo();
-				return { connected: !!data.tokens, count: data.items?.length || 0, lastSync: data.lastSync, bridgeVerified: platform.os === 'cros' || await claim(false), prefix: data.prefix || ';', origin, platform: platform.os, authPending: auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
+				return { connected: !!data.tokens, count: data.items?.length || 0, lastSync: data.lastSync, bridgeVerified: platform.os === 'cros' || await claim(false), prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
 			}
-			case 'cancel-connect': { if (completionJob) await clear(); else { connection.version++; refreshJob = null; syncJob = null; } await chrome.storage.session.remove(['browserAuth', 'browserAuthError']); return { cancelled: true }; }
+			case 'cancel-connect': { if (completionJob) { completionJob = null; await clear(); } else { connection.version++; refreshJob = null; syncJob = null; } await chrome.storage.session.remove(['browserAuth', 'browserAuthError']); return { cancelled: true }; }
 			case 'snapshot': { const data = await chrome.storage.local.get(['items', 'prefix']); return { items: data.items || [], prefix: data.prefix || ';' }; }
 			case 'prefix': { if (!",;./'[]\\`=".includes(message.value) || message.value.length !== 1) throw new Error('Invalid prefix'); await chrome.storage.local.set({ prefix: message.value }); return { prefix: message.value }; }
 			case 'match': return Runtime.match(message.before, message.prefix, message.triggers);

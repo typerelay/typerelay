@@ -226,3 +226,24 @@ test('unrelated tab updates and duplicate callbacks do not swallow or repeat a s
 	assert.equal(fixture.data.tokens.access_token, 'renewed');
 	assert.equal(fixture.session.browserAuth, undefined);
 });
+
+for (const action of ['cancel-connect', 'disconnect']) test(action + ' allows a new sign-in while the previous token request is stalled', async () => {
+	const fixture = await Fixture.start();
+	const reached = Fixture.deferred(); const release = Fixture.deferred();
+	delete fixture.data.tokens;
+	const redirect = 'https://app.typerelay.com/oauth/browser-callback';
+	fixture.session.browserAuth = { startedAt: Date.now(), state: 'state', verifier: 'verifier', redirect };
+	fixture.tokens = async () => { reached.resolve(); await release.promise; return Response.json({ access_token: 'late-login', expires_in: 900 }); };
+	const opened = [];
+	chrome.tabs.create = async ({ url }) => opened.push(url);
+	fixture.update(1, { url: redirect + '?state=state&code=code' });
+	await reached.promise;
+	assert.equal((await fixture.send('status')).value.authPending, true);
+	assert.equal((await fixture.send(action)).ok, true);
+	assert.equal((await fixture.send('connect')).ok, true);
+	assert.equal(opened.length, 1);
+	release.resolve();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(fixture.data.tokens, undefined);
+	assert.equal(fixture.session.browserAuth.state, new URL(opened[0]).searchParams.get('state'));
+});
