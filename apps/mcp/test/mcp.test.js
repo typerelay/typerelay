@@ -128,3 +128,12 @@ test('import previews retain abbreviation errors and conflict tools send the rev
 	const result = await TypeRelayMcp.call({ request: async (path, method, sent) => { assert.deepEqual(sent, body); return { resolved: 'choice' }; } }, 'resolve_conflict', { path: { id: 'choice' }, ...body });
 	assert.equal(result.resolved, 'choice');
 });
+
+test('unsharing projects only the lost library ID and revision, including on receipt replay', () => {
+	const access_removed = { id: 'private', revision: 7 };
+	for (const name of ['update_library', 'get_operation']) {
+		const result = TypeRelayMcp.response(name, { access_removed: { ...access_removed, name: 'Private', account: 'secret' } });
+		assert.deepEqual(result, { access_removed });
+	}
+	assert.deepEqual(TypeRelayMcp.response('get_operation', { found: true, conflict_snippets: ['one'] }), { found: true, conflict_snippets: ['one'] });
+});

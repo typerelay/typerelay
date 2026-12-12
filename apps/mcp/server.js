@@ -67,9 +67,10 @@ export class TypeRelayMcp {
 			content: 'version type text markdown language assets variables', permissions: 'read edit manage', personal: 'snippet trigger revision conflicts', personal_conflict: 'id trigger base_revision',
 			conflict: 'id library snippet base_revision local base server', value: 'title trigger content', trash: 'type id library name library_name revision expires_at can_restore can_purge', target: 'type id library revision',
 			preview: 'key folder name title trigger original_trigger trigger_error content warnings error review', asset: 'id mime_type size width height animated', summary: 'imported skipped renamed', renamed: 'key title original trigger',
-			result: 'library libraries conflicts moved trashed purged affected found resolved import_summary',
+			access_removed: 'id revision',
+			result: 'library libraries access_removed conflicts conflict_snippets moved trashed purged affected found resolved import_summary',
 		};
-		const nested = { library: 'library', libraries: 'library', snippets: 'snippet', content: 'content', permissions: 'permissions', personal: 'personal', local: 'value', base: 'value', server: 'snippet', affected: 'target', import_summary: 'summary', renamed: 'renamed' };
+		const nested = { access_removed: 'access_removed', library: 'library', libraries: 'library', snippets: 'snippet', content: 'content', permissions: 'permissions', personal: 'personal', local: 'value', base: 'value', server: 'snippet', affected: 'target', import_summary: 'summary', renamed: 'renamed' };
 		return Object.fromEntries((fields[kind] || '').split(' ').filter(key => Object.hasOwn(value, key)).map(key => [key, TypeRelayMcp.project(value[key], kind === 'personal' && key === 'conflicts' ? 'personal_conflict' : nested[key])]));
 	}
 	static response(name, result) {
