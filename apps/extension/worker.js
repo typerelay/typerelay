@@ -176,11 +176,13 @@ async function render(item, values = {}, preview = false) {
 }
 
 async function prepared(id, values, preview) {
-	const { items = [] } = await chrome.storage.local.get('items');
+	const version = connection.version;
+	const { items = [], statisticsIdentity } = await chrome.storage.local.get(['items', 'statisticsIdentity']);
 	const item = items.find(row => row.id === id);
 	if (!item) throw new Error('Snippet no longer available');
-	const { statisticsIdentity } = await chrome.storage.local.get("statisticsIdentity");
-	return { item, rendered: await render(item, values, preview), statisticsIdentity };
+	const rendered = await render(item, values, preview);
+	connection.assert(version);
+	return { item, rendered, statisticsIdentity };
 }
 
 async function claim(active = true) {

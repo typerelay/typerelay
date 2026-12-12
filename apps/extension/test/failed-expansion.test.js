@@ -31,7 +31,7 @@ async function abbreviation(markup, initial, key, prepare) {
 	return { dom, editor, commands, event };
 }
 
-const tooShort = () => ({ ok: true, value: { item: { content: { type: 'plain_text' } }, rendered: { text: 'x'.repeat(9000), fields: [] } } });
+const tooShort = () => ({ ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type: 'plain_text' } }, rendered: { text: 'x'.repeat(9000), fields: [] } } });
 const unavailable = () => ({ ok: false, error: 'Snippet no longer available' });
 
 test('a space swallowed for a snippet that no longer fits is re-inserted', async () => {
@@ -55,6 +55,13 @@ test('an Enter swallowed for an unavailable snippet leaves a single-line input u
 });
 
 test('a successful expansion never re-inserts the delimiter', async () => {
-	const fixture = await abbreviation('<textarea></textarea>', ';brbXXXX', ' ', () => ({ ok: true, value: { item: { content: { type: 'plain_text' } }, rendered: { text: 'Hello!', fields: [] } } }));
+	const fixture = await abbreviation('<textarea></textarea>', ';brbXXXX', ' ', () => ({ ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type: 'plain_text' } }, rendered: { text: 'Hello!', fields: [] } } }));
 	try { assert.equal(fixture.event.prevented, true); assert.equal(fixture.editor.value, 'Hello!XXXX'); assert.deepEqual(fixture.commands, ['insertText']); } finally { fixture.dom.window.close(); }
 });
+for (const stage of [1, 2]) for (const change of [{ revision: 2 }, { library_id: 'other' }, { trigger: 'away' }, { abbreviation_collision: true }]) {
+	test('abbreviation preserves input when ' + Object.keys(change)[0] + ' changes during prepare ' + stage, async () => {
+		let count = 0;
+		const fixture = await abbreviation('<textarea></textarea>', ';brb', ' ', () => ({ ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type: 'plain_text' }, ...(++count === stage ? change : {}) }, rendered: { text: 'Unexpected', fields: [] } } }));
+		try { assert.equal(count, stage); assert.equal(fixture.editor.value, ';brb '); } finally { fixture.dom.window.close(); }
+	});
+}

@@ -60,6 +60,8 @@ typerelay sync
 
 ## Work offline
 
+If someone adds snippets to a library while your merge is waiting to sync, TypeRelay moves the selected snippets and keeps the source library for the new ones. Check the source before you merge again.
+
 Search, expansion and editing continue without a network connection. Each change and its stable operation ID are committed to SQLite together, then retried unchanged. Temporary network and server failures leave the queue intact.
 
 When a server rejects a stale or unauthorized operation, TypeRelay keeps recoverable local content in its recovery store, removes the rejected queue item and refreshes authoritative state. This includes edits rejected because a library is gone (HTTP 410) and invalid edits the server cannot accept (HTTP 400 or 422), such as rich text whose images exceed the size limit, so later changes continue to sync. If an image exceeds the server quota, the desktop client saves the affected edit in recovery and continues syncing independent edits. The TUI sync status reports the failure. Permanently purged server content cannot be restored locally. Before a detached library is reconciled after reconnecting, TypeRelay creates a SQLite backup under the local `backups` directory.
@@ -91,6 +93,8 @@ Different snippet IDs merge independently. If the same snippet changed from an o
 - keep the current server version; or
 - edit and save a merged version.
 
+If the library changes while the web dialog is open, reopen the conflict to review the latest version before saving.
+
 Review conflicts in **Desktop Settings → Sync → Needs review**. It shows the base, local and server records and lets you keep either side or edit a merged record. You need current edit access to resolve a conflict. Other libraries and non-conflicting changes continue to sync.
 
 ## Permission changes and revocation
@@ -113,4 +117,4 @@ Disconnect discards usage statistics that have not uploaded yet. Connecting to a
 
 ## Compatibility
 
-Desktop and server must both support sync protocol 6. A mismatch stops sync with an upgrade message before content is exchanged. Upgrade the engine, TUI and panel together on Omarchy. Rich-text image manifests sync with library records; authenticated binary transfers are deduplicated and completed before a changed snapshot becomes active.
+Desktop and server must both support sync protocol 6. A mismatch stops sync with an upgrade message before content is exchanged. Upgrade the engine, TUI and panel together on Omarchy. Rich-text image manifests sync with library records; authenticated binary transfers are deduplicated and completed before a changed snapshot becomes active. If an image download fails, the device still applies access restrictions and permanent deletions that the server sent.

@@ -29,7 +29,7 @@ async function abbreviation(markup, snippet, initial) {
 		if (message.type === 'snapshot') return { ok: true, value: { items: [{ id: 'one', trigger: 'brb' }], prefix: ';' } };
 		if (message.type === 'claim') return { ok: true, value: { verified: true } };
 		if (message.type === 'match') return { ok: true, value: { trigger: 'brb', erase: 4 } };
-		if (message.type === 'prepare') return { ok: true, value: { item: { content: { type: 'plain_text' } }, rendered: { text: snippet, fields: [] } } };
+		if (message.type === 'prepare') return { ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type: 'plain_text' } }, rendered: { text: snippet, fields: [] } } };
 		return { ok: true, value: {} };
 	} } };
 	dom.window.fetch = async () => ({ text: async () => '' });

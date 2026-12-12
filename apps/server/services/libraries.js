@@ -12,11 +12,16 @@ import { RichText } from './rich_text.js';
 import { ApiRateLimit } from '../rate_limit.js';
 
 export class Libraries {
-	static async personalState(ctx, session = null) {
-		const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: { $ne: 'purged' } }).session(session).lean(), session);
-		const visible = libraries.filter(library => Support.access(ctx, library).read).map(library => library._id);
-		const snippets = await Support.transactionRead(Snippet.find({ account: ctx.account, library: { $in: visible }, state: { $ne: 'purged' } }).select('id').session(session).lean(), session);
-		return Support.transactionRead(PersonalAbbreviation.find({ account: ctx.account, user: ctx.user, snippet: { $in: snippets.map(snippet => snippet.id) } }).select('snippet trigger revision conflicts -_id').session(session).lean(), session);
+	static async personalState(ctx, session = null, visible = null) {
+		const overrides = await Support.transactionRead(PersonalAbbreviation.find({ account: ctx.account, user: ctx.user }).select('snippet trigger revision conflicts -_id').session(session).lean(), session);
+		if (!overrides.length) return [];
+		if (!visible) {
+			const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: { $ne: 'purged' } }).session(session).lean(), session);
+			visible = libraries.filter(library => Support.access(ctx, library).read);
+		}
+		const snippets = await Support.transactionRead(Snippet.find({ account: ctx.account, id: { $in: overrides.map(row => row.snippet) }, library: { $in: visible.map(row => row._id) }, state: { $ne: 'purged' } }).select('id').session(session).lean(), session);
+		const allowed = new Set(snippets.map(row => row.id));
+		return overrides.filter(row => allowed.has(row.snippet));
 	}
 	static async personalize(ctx, libraries, session = null) {
 		const selected = libraries.flatMap(library => library.snippets);
@@ -312,15 +317,15 @@ export class Libraries {
 						try { const styled = await RichText.styled(record.styled); entry.warnings.push(...styled.warnings); entry.styled = styled.html; text = Libraries.htmlText(styled.html); } catch (error) { entry.error = 'Styled text could not be imported: ' + error.message; }
 					}
 				}
-				if (record.html && format === 'textblaze') { const rich = RichText.content({ version: 2, type: 'rich_text', markdown: record.html, variables: {} }); text = rich.text; entry.content = rich; entry.warnings.push('Imported HTML as rich text; remote images are cached when the import is committed.'); }
-				if (!['yaml', 'raycast', 'keyboardmaestro'].includes(format) && typeof text === 'string' && /^\{\\rtf/i.test(text)) { const rich = RichText.content({ version: 2, type: 'rich_text', markdown: RichText.rtf(text), variables: {} }); text = rich.text; entry.content = rich; entry.warnings.push('Imported RTF as rich text; embedded images are cached when committed.'); }
+				if (record.html && format === 'textblaze') { entry.styled = record.html; text = Libraries.htmlText(entry.styled); }
+				else if (!['yaml', 'raycast', 'keyboardmaestro'].includes(format) && typeof text === 'string' && /^\{\\rtf/i.test(text)) { entry.styled = RichText.rtf(text); text = Libraries.htmlText(entry.styled); }
 				if (typeof text !== 'string') { entry.error ||= 'No readable text found; images/binary content cannot be imported.'; text = ''; }
 				const commandText = format === 'keyboardmaestro' ? text + '\n' + (record.text || '') : text;
 				const dynamic = format !== 'yaml' && (/\{(?:[a-z][a-z0-9_-]*(?=[:;}])|=)/i.test(commandText) || /%[A-Za-z]|%\{|[⊢⊣]|\{\{|\$\|\$/.test(commandText) || /script|macro/i.test(String(record.type || record.kind || '')) || (format === 'raycast' && /\{(?:argument|clipboard|cursor)\b[^}]*\}/i.test(commandText)));
 				entry.review = dynamic || (format === 'keyboardmaestro' && (record.review || group.review));
 				if (entry.review) { entry.title = (entry.title || original || 'Imported snippet') + ' (Needs review)'; entry.trigger = null; entry.warnings.push(dynamic ? 'Unsupported commands preserved literally. No abbreviation is assigned.' : 'Disabled or restricted macro; activation/targeting rules are not imported. No abbreviation is assigned.'); }
-				if (entry.styled && !dynamic && !entry.error) { try { entry.content = RichText.content({ version: 2, type: 'rich_text', markdown: entry.styled, variables: {} }); } catch (error) { entry.error = error.message; } }
-				if (entry.styled && dynamic) { if (typeof record.text === 'string' && record.text && !text.includes(record.text)) text += '\nPlain-text source:\n' + record.text; entry.warnings.push('Styled content is preserved as literal text for review; formatting and images are omitted.'); }
+				if (entry.styled && !dynamic && !entry.error) { try { entry.content = RichText.content({ version: 2, type: 'rich_text', markdown: entry.styled, variables: {} }); if (format !== 'keyboardmaestro') entry.warnings.push('Imported rich text. Images are cached when the import is committed.'); } catch (error) { entry.error = error.message; } }
+				if (entry.styled && dynamic) { if (format === 'keyboardmaestro' && typeof record.text === 'string' && record.text && !text.includes(record.text)) text += '\nPlain-text source:\n' + record.text; entry.warnings.push('Styled content is preserved as literal text for review; formatting and images are omitted.'); }
 				delete entry.styled;
 				entry.content ||= format === 'yaml' ? Libraries.content(record) : { version: 1, type: dynamic ? 'code' : 'plain_text', text: text.replaceAll('\r\n', '\n'), ...(dynamic ? { language: 'plain_text' } : {}) };
 				if (entry.trigger && (typeof entry.trigger !== 'string' || !/^[a-z0-9-]{1,63}$/.test(entry.trigger))) entry.trigger_error = 'Correct or clear this abbreviation before importing.';
@@ -848,7 +853,7 @@ export class Libraries {
 				if (bindings.length) metadata.library_source_urls = Object.fromEntries(bindings);
 				return metadata;
 			}) : [];
-			result = { ...(personal ? { personal_abbreviations: await Libraries.personalState(ctx, session), capabilities: { personal_abbreviations: 1 } } : {}), protocol: 6, resync, departures, purged, cursor: account.sequence, accessible: visible.map(library => String(library._id)), libraries, assets, tombstones, conflicts, trash: await Libraries.trash(ctx, session) };
+			result = { ...(personal ? { personal_abbreviations: await Libraries.personalState(ctx, session, visible), capabilities: { personal_abbreviations: 1 } } : {}), protocol: 6, resync, departures, purged, cursor: account.sequence, accessible: visible.map(library => String(library._id)), libraries, assets, tombstones, conflicts, trash: await Libraries.trash(ctx, session) };
 		}, { readConcern: { level: 'snapshot' } });
 		return result;
 	}

@@ -172,6 +172,7 @@
                     "token_type",
                     "expires_in",
                     "account",
+                    "user",
                     "device"
                   ],
                   "properties": {
@@ -189,6 +190,10 @@
                     },
                     "account": {
                       "type": "string"
+                    },
+                    "user": {
+                      "type": "string",
+                      "description": "User ID for the device. Check this together with the account and server before opening local data."
                     },
                     "device": {
                       "type": "string"

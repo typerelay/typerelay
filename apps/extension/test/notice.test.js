@@ -23,7 +23,7 @@ async function fixture(message, { failFetch = false, tabActionsAt } = {}) {
 		if (request.type === 'snapshot') return { ok: true, value: { items: [{ id: 'one', trigger: 'brb' }], prefix: ';' } };
 		if (request.type === 'claim') return { ok: true, value: { verified: true } };
 		if (request.type === 'match') return tabActionsAt ? { ok: true, value: { trigger: 'brb', erase: 4 } } : { ok: false, error: message };
-		if (request.type === 'prepare') return { ok: true, value: { rendered: { text: 'replacement', fields: [], tab_actions: Number(request.preview === (tabActionsAt === 'preview')) }, item: { content: { type: 'template' } } } };
+		if (request.type === 'prepare') return { ok: true, value: { rendered: { text: 'replacement', fields: [], tab_actions: Number(request.preview === (tabActionsAt === 'preview')) }, item: { id: 'one', trigger: 'brb', content: { type: 'template' } } } };
 		return { ok: true, value: {} };
 	} } };
 	window.fetch = async name => { if (failFetch) throw new Error('offline'); return { text: async () => (name === 'notice.css' ? css : '') }; };

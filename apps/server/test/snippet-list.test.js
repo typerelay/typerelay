@@ -271,3 +271,85 @@ test('a poll preserves concurrently updated libraries and refreshes personal row
   assert.equal(presentationCalls, 2);
  } finally { dom.window.close(); }
 });
+
+class SyncFixture {
+	static async create(t) {
+		const library = { _id: 'one', revision: 1, state: 'active', name: 'Shared', permissions: { edit: true, manage: true }, snippets: [] };
+		const conflict = { _id: 'conflict', library: 'one' };
+		const dom = new JSDOM('<meta name="csrf-token" content="test"><div id="libraries"></div><div id="editor"></div><div id="conflicts">' + pug.renderFile('./views/ajax/conflict.pug', { conflict }) + '</div>', { runScripts: 'outside-only' });
+		t.after(() => dom.window.close());
+		const source = (await readFile('./public/app.js', 'utf8')).replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;');
+		dom.window.eval(source);
+		const client = Object.create(dom.window.TypeRelay.prototype);
+		Object.assign(client, { libraries: new Map([['one', library]]), tombstones: new Map(), selectedSnippets: new Set(), openVersion: 0, snippetValue: async () => ({ replace: 'New' }) });
+		return { client, library, conflict, window: dom.window, document: dom.window.document };
+	}
+}
+
+test('resolution submits the revision shown in the form even if a newer revision arrives', async t => {
+	const { client, library, conflict, document, window } = await SyncFixture.create(t);
+	client.form = async (kind, _params, save) => {
+		const form = document.createElement('form');
+		form.innerHTML = pug.renderFile('./views/ajax/form.pug', { kind, library, conflict, current: null, snippet: null });
+		library.revision++;
+		await save(new window.FormData(form));
+	};
+	let sent;
+	client.request = async (path, method, body) => { assert.equal(path, 'conflicts/conflict'); sent = body; throw new Error('Review latest version'); };
+	await assert.rejects(client.onClick({ target: document.querySelector('[data-resolve]') }), /Review latest/);
+	assert.equal(sent.base_revision, 1);
+	assert.ok(document.querySelector('[data-conflict]'));
+});
+
+test('a lost reply and unchanged retry use the same snippet and operation IDs', async t => {
+	const { client, library, window } = await SyncFixture.create(t);
+	const bodies = [];
+	client.form = async (_kind, _params, save) => {
+		client.submitting = true;
+		client.formOperation = window.crypto.randomUUID();
+		for (let i = 0; i < 2; i++) await assert.rejects(save(new window.FormData()), /Lost reply/);
+		return false;
+	};
+	window.fetch = async (_path, options) => { bodies.push(JSON.parse(options.body)); throw new Error('Lost reply'); };
+	await client.editSnippet(library);
+	await client.editSnippet(library);
+	assert.deepEqual(bodies[0], bodies[1]);
+	assert.ok(bodies[0].changes[0].id);
+	assert.notEqual(bodies[0].changes[0].id, bodies[2].changes[0].id);
+	assert.equal(bodies[0].changes[0].base_revision, null);
+});
+
+for (const change of ['edit', 'revoke', 'demote']) test('delayed editor cannot undo a concurrent ' + change, async t => {
+	const { client, library, document } = await SyncFixture.create(t);
+	client.request = async () => ({ library, html: '<div data-editor="one"></div>', card: '<article data-id="one"></article>' });
+	const opening = client.open('one');
+	const next = { ...library, deleted: change === 'revoke', revision: change === 'edit' ? 2 : 1, permissions: { edit: false, manage: false } };
+	await client.apply({ library: next, html: '<article data-id="one"></article>' });
+	await assert.rejects(opening, /Library changed/);
+	assert.equal(client.libraries.get('one'), next.deleted ? undefined : next);
+	assert.equal(document.querySelector('[data-editor]'), null);
+});
+
+test('sync refreshes changed permissions and moved conflicts once without replacing the editor', async t => {
+	const { library, conflict, client, document } = await SyncFixture.create(t);
+	client.selected = library._id;
+	document.querySelector('#editor').innerHTML = pug.renderFile('./views/ajax/editor.pug', { library });
+	const editor = document.querySelector('[data-editor]');
+	const changed = { ...library, permissions: { edit: false, manage: false } };
+	const moved = { ...conflict, library: 'two' };
+	const requests = [];
+	client.request = async path => {
+		if (path.startsWith('sync?')) return { libraries: [changed], accessible: ['one', 'two'], conflicts: [moved], cursor: 2 };
+		requests.push(path);
+		if (path === 'library-view/one') return { library: changed, html: pug.renderFile('./views/ajax/library.pug', { library: changed }), fragments: [] };
+		if (path === 'fragments/conflict/conflict') return pug.renderFile('./views/ajax/conflict.pug', { conflict: moved });
+		assert.fail(path);
+	};
+	await client.poll();
+	await client.poll();
+	assert.deepEqual(requests, ['library-view/one', 'fragments/conflict/conflict']);
+	assert.equal(document.querySelector('[data-editor]'), editor);
+	assert.ok(document.querySelector('[data-add-snippet]').hidden);
+	assert.ok(document.querySelector('[data-library-settings]').hidden);
+	assert.equal(document.querySelector('[data-resolve]').dataset.library, 'two');
+});

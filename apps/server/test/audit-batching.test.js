@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mongoose, Account, Library, Snippet, SnippetAsset, Conflict, Change, Operation, UsageEvent, Device, Member } from '../model/index.js';
+import { mongoose, Account, Library, Snippet, SnippetAsset, Conflict, Change, Operation, UsageEvent, Device, Member, PersonalAbbreviation } from '../model/index.js';
 import { Libraries } from '../services/libraries.js';
 import { Statistics } from '../services/statistics.js';
 import { Assets } from '../services/assets.js';
@@ -135,4 +135,40 @@ for (const cursor of [0, 1, 50, 100, 101]) test(`sync cursor ${cursor} uses a fu
 test('helper failure does not spawn a process per entry', async t => {
 	t.mock.method(Yaml, 'each', async () => { throw new Error('helper unavailable'); }); t.mock.method(Yaml, 'validate', async () => assert.fail('per-entry fallback ran'));
 	await assert.rejects(Libraries.failures([{ replace: 'one' }, { replace: 'two' }]), /helper unavailable/); assert.equal(Yaml.each.mock.callCount(), 1);
+});
+
+test('personal state skips empty overrides and queries only their accessible snippet IDs', async t => {
+	const overrides = [];
+	t.mock.method(PersonalAbbreviation, 'find', () => Fixture.query(overrides));
+	t.mock.method(Library, 'find', () => assert.fail('library visibility is already available'));
+	t.mock.method(Snippet, 'find', filter => {
+		assert.deepEqual(filter.id.$in, ['kept', 'removed']);
+		assert.deepEqual(filter.library.$in, [Fixture.library._id]);
+		assert.equal(filter.state.$ne, 'purged');
+		return Fixture.query([{ id: 'kept' }]);
+	});
+	assert.deepEqual(await Libraries.personalState(Fixture.ctx), []);
+	overrides.push({ snippet: 'kept' }, { snippet: 'removed' });
+	assert.deepEqual(await Libraries.personalState(Fixture.ctx, null, [Fixture.library]), [overrides[0]]);
+});
+
+test('HTML and RTF commands stay literal until reviewed, ordinary rich text keeps formatting', async () => {
+	const source = { folders: [{ name: 'Source', snippets: [
+		{ shortcut: 'day', html: '<p>Hello &#123;&#123;date}}</p>' },
+		{ shortcut: 'who', body: String.raw`{\rtf1 Hello \{\{name\}\}}` },
+		{ shortcut: 'key', html: '<p>Hello {{key:enter}}</p>' },
+		{ shortcut: 'safe', html: '<p>Hello <b>world</b></p>' }
+	] }] };
+	const { entries } = await Libraries.previewImport('textblaze', { source });
+	for (const [index, marker] of ['date', 'name', 'key:enter'].entries()) {
+		const item = entries[index];
+		assert.equal(item.error, undefined);
+		assert.equal(item.trigger, null);
+		assert.equal(item.review, true);
+		assert.equal(item.content.type, 'code');
+		assert.equal(item.content.text.trim(), 'Hello {{' + marker + '}}');
+	}
+	assert.equal(entries[3].trigger, 'safe');
+	assert.equal(entries[3].content.type, 'rich_text');
+	assert.equal(entries[3].content.text, 'Hello world');
 });

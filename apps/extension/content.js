@@ -130,14 +130,20 @@ function requireSupported(rendered) {
 	if (keys) throw new Error('Chrome cannot perform ' + keys + ' key actions. The field was left unchanged.');
 }
 
-async function expand(editor, saved, id, expected = '', erase = 0) {
-	const preview = await send({ type: 'prepare', id, preview: true });
+async function expand(editor, saved, id, expected = '', erase = 0, match = null) {
+	const prepare = async (values, preview) => {
+		const result = await send({ type: 'prepare', id, values, preview });
+		const item = result.item;
+		if (match && (item.id !== match.id || item.library_id !== match.library_id || item.revision !== match.revision || item.trigger !== match.trigger || item.abbreviation_collision)) throw new Error('Abbreviation changed');
+		return result;
+	};
+	const preview = await prepare({}, true);
 	requireSupported(preview.rendered);
 	if (expected && (document.activeElement !== editor || !document.hasFocus())) throw new Error('The original field lost focus; abbreviation left unchanged');
 	const fields = preview.rendered.fields || [];
 	const values = fields.length ? await promptFields(fields, preview.rendered.variables, editor) : {};
 	if (values === null) { if (editor.isConnected && saved) restore(editor, saved); return; }
-	const result = await send({ type: 'prepare', id, values, preview: false });
+	const result = await prepare(values, false);
 	requireSupported(result.rendered);
 	if (expected && !fields.length && (document.activeElement !== editor || !document.hasFocus())) throw new Error('The original field lost focus; abbreviation left unchanged');
 	insert(editor, saved, expected, erase, result.rendered, result.item.content.type === 'rich_text');
@@ -183,7 +189,7 @@ document.addEventListener('keydown', event => {
 	void send({ type: 'match', before, prefix, triggers: [...new Set(items.filter(row => !row.abbreviation_collision).map(row => row.trigger).filter(Boolean))] }).then(result => {
 		if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 		if (!result || result.trigger !== item.trigger || result.erase !== match[0].length) throw new Error('Abbreviation changed');
-		return expand(editor, saved, item.id, match[0], result.erase);
+		return expand(editor, saved, item.id, match[0], result.erase, item);
 	}).catch(error => { reinsertDelimiter(editor, saved, event.key); notice(error.message); }).finally(() => { expansionEditors.delete(editor); });
 }, true);
 

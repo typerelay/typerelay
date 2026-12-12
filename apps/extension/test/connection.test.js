@@ -176,3 +176,18 @@ test('a failed image download cannot retain revoked images or prevent a later re
  assert.equal((await f.send('sync')).ok, true);
  assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [newId]);
 });
+
+test('a render finishing after disconnect cannot return private text', async t => {
+	const { Runtime } = await import('../runtime.js');
+	const fixture = await Fixture.start(); const reached = Fixture.deferred(); const release = Fixture.deferred();
+	fixture.data.items = [{ id: 'snippet', content: { type: 'template' } }];
+	t.mock.method(Runtime, 'template', async () => { reached.resolve(); await release.promise; return { text: 'Private text' }; });
+	const pending = fixture.send('prepare', { id: 'snippet' });
+	await reached.promise;
+	assert.equal((await fixture.send('disconnect')).ok, true);
+	release.resolve();
+	const response = await pending;
+	assert.equal(response.ok, false);
+	assert.match(response.error, /Connection changed/);
+	assert.equal(response.value, undefined);
+});
