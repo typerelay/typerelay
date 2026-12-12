@@ -14,6 +14,8 @@ pub struct Draft {
     pub origin_snippet: Option<String>,
     pub destination: Option<String>,
     pub conflict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_revision: Option<i64>,
     pub updated_at: String,
 }
 impl Draft {
@@ -22,7 +24,7 @@ impl Draft {
         file.entries = index.map(|i| vec![file.entries[i].clone()]).unwrap_or_default();
         file.ids = index.map(|i| vec![file.ids[i].clone()]).unwrap_or_default();
         file.revisions = index.map(|i| vec![file.revisions[i]]).unwrap_or_default();
-        Self { id: uuid::Uuid::new_v4().to_string(), origin_library:file.id.clone(), origin_snippet:file.ids.first().cloned(), file, entry, destination, conflict: None, updated_at: chrono::Utc::now().to_rfc3339() }
+        Self { id: uuid::Uuid::new_v4().to_string(), origin_library:file.id.clone(), origin_snippet:file.ids.first().cloned(), file, entry, destination, conflict: None, conflict_revision: None, updated_at: chrono::Utc::now().to_rfc3339() }
     }
     pub fn available(directory: &Path, drafts: Vec<Self>) -> Result<Vec<Self>> {
         let mut available=Vec::new();
@@ -33,7 +35,10 @@ impl Draft {
         let path = root.join("sync/credentials.json");
         let bytes = match fs::read(path) { Ok(bytes)=>bytes, Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(Value::Null), Err(error)=>return Err(error.into()) };
         let credentials: Value = serde_json::from_slice(&bytes)?;
-        Ok(json!({"server":credentials["server"],"account":credentials.get("account").filter(|value|!value.is_null()).unwrap_or(&credentials["device"])}))
+        let mut identity = json!({"server":credentials["server"],"account":credentials["account"]});
+        if credentials["user"].is_string() { identity["user"] = credentials["user"].clone(); }
+        else { identity["device"] = credentials["device"].clone(); }
+        Ok(identity)
     }
     pub fn claim(directory: &Path, id: &str) -> Result<fs::File> {
         uuid::Uuid::parse_str(id)?;
@@ -43,6 +48,20 @@ impl Draft {
     }
 }
 impl Database {
+    pub fn restore_draft_identity(&self, root: &Path, identity: &Value) -> Result<()> {
+        if identity.is_null() {
+            // Old account-only drafts have no verified owner. Offer them only as local drafts after disconnect.
+            self.connection.execute("UPDATE tui_drafts SET identity='null' WHERE json_type(identity)='object' AND json_type(identity,'$.user') IS NULL AND json_type(identity,'$.device') IS NULL", [])?;
+        } else if identity["user"].is_string() {
+            let credentials: Value = serde_json::from_slice(&fs::read(root.join("sync/credentials.json"))?)?;
+            ensure!(["server","account","user"].iter().all(|key| credentials[*key] == identity[*key]), "Connection changed. Reopen Drafts.");
+            if credentials["device"].is_string() {
+                let old = json!({"server":identity["server"],"account":identity["account"],"device":credentials["device"]});
+                self.connection.execute("UPDATE tui_drafts SET identity=?2 WHERE identity=?1", params![old.to_string(),identity.to_string()])?;
+            }
+        }
+        Ok(())
+    }
     pub fn drafts(&self, identity: &Value) -> Result<Vec<Draft>> {
         let mut statement = self.connection.prepare("SELECT data FROM tui_drafts WHERE identity=?1 ORDER BY json_extract(data,'$.updated_at'),id")?;
         statement.query_map([identity.to_string()], |row|row.get::<_,String>(0))?.map(|text|Ok(serde_json::from_str(&text?)?)).collect()
@@ -88,6 +107,33 @@ impl Database {
 mod tests {
     use super::*;
     fn entry(text:&str)->Match {Match{replace:text.into(),..Default::default()}}
+    #[test]
+    fn verified_drafts_follow_only_the_original_user_and_unattributed_drafts_stay_local() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(&root.path().join("snippets")).unwrap();
+        let file = db.create("Local").unwrap();
+        fs::create_dir_all(root.path().join("sync")).unwrap();
+        let identity = |user: &str, device: &str| {
+            let mut credentials = json!({"server":"https://example.test","account":"shared","device":device});
+            if !user.is_empty() { credentials["user"] = json!(user); }
+            fs::write(root.path().join("sync/credentials.json"),credentials.to_string()).unwrap();
+            let key = Draft::identity(root.path()).unwrap();
+            db.restore_draft_identity(root.path(),&key).unwrap();
+            key
+        };
+        let legacy = json!({"server":"https://example.test","account":"shared"});
+        db.put_draft(&legacy,&Draft::new(&file,None,entry("Unknown author"),None),None).unwrap();
+        let old = identity("","device-1");
+        db.put_draft(&old,&Draft::new(&file,None,entry("Private"),None),None).unwrap();
+        let alice = identity("alice","device-1");
+        assert_eq!(db.drafts(&alice).unwrap()[0].entry.replace,"Private");
+        assert!(db.drafts(&identity("bob","device-2")).unwrap().is_empty());
+        assert_eq!(identity("alice","device-3"),alice);
+        fs::remove_file(root.path().join("sync/credentials.json")).unwrap();
+        db.restore_draft_identity(root.path(),&Draft::identity(root.path()).unwrap()).unwrap();
+        assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace,"Unknown author");
+        assert_eq!(db.drafts(&alice).unwrap().len(),1);
+    }
     #[test]
     fn drafts_survive_reopen_are_isolated_and_claimed_per_session() {
         let root=tempfile::tempdir().unwrap();let db=Database::open(root.path()).unwrap();let file=db.create("Local").unwrap();
