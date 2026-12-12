@@ -6,7 +6,7 @@ article.snippet(tabindex="0" role="group" aria-label="Snippet " + (snippet.title
 		.snippet-heading.d-flex.flex-wrap.align-items-center.gap-3
 			h3.h6.mb-0.fw-bold.text-break= (snippet.title || effectiveTrigger || 'Untitled snippet')
 			span.small.text-muted.text-break(data-abbreviation hidden=!snippet.title || !effectiveTrigger)= effectiveTrigger
-		.d-flex.align-items-center
+		.d-flex.flex-wrap.align-items-center.row-gap-1.mw-100
 			button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-copy-snippet=snippet.id)= snippet.content && ['template', 'rich_text'].includes(snippet.content.type) && Object.keys(snippet.content.variables || {}).length ? 'Fill and copy' : 'Copy'
 			if library.permissions.edit
 				button.btn.btn-outline-secondary.btn-sm.ms-3(data-edit-snippet=snippet.id) Edit
