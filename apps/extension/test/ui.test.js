@@ -1,3 +1,4 @@
+import { keyboardInsertion } from './keyboard-insertion.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -193,22 +194,13 @@ test('Detail previews toggle independently without inserting and ignore stale re
 	assert.deepEqual(inserted, []);
 });
 
-for (const url of ['https://docs.google.com/document/d/example/edit', 'about:blank']) test(`Google Docs guard covers ${url}`, () => {
-	const dom = new JSDOM('<textarea></textarea>', { url, runScripts: 'outside-only' });
+for (const url of ['https://docs.google.com/document/d/example/edit', 'about:blank']) test(`Google Docs guard covers ${url}`, async () => {
+	const fixture = await keyboardInsertion('<textarea></textarea>', { url, ancestors: url === 'about:blank' ? ['https://docs.google.com'] : [], rendered: { text: 'Hello' } });
 	try {
-		let listener;
-		const sent = [];
-		Object.defineProperty(dom.window.location, 'ancestorOrigins', { value: url === 'about:blank' ? ['https://docs.google.com'] : [] });
-		dom.window.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { onMessage: { addListener: value => { listener = value; } }, sendMessage: async message => { sent.push(message.type); return { ok: true, value: { items: [], prefix: ';' } }; } } };
-		dom.window.eval(readFileSync(new URL('../content.js', import.meta.url), 'utf8'));
-		dom.window.document.querySelector('textarea').focus();
-		let response;
-		listener({ type: 'insert', id: 'snippet' }, {}, value => { response = value; });
-		assert.equal(response.ok, false);
-		assert.match(response.error, /Google Docs insertion is not supported yet/);
-		assert.equal(sent.includes('prepare'), false);
-		assert.equal(sent.includes('claim'), false);
-	} finally { dom.window.close(); }
+		assert.equal(fixture.event.prevented, undefined);
+		assert.deepEqual(fixture.sent.map(message => message.type), ['snapshot']);
+		assert.equal(fixture.editor.value, ';brb');
+	} finally { fixture.dom.window.close(); }
 });
 
 async function copyPopup(rendered, type = 'plain_text', write = async () => {}, revision = () => 1) {

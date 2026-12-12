@@ -10,6 +10,7 @@ test('shared Rust matcher confirms browser abbreviation and rejects partial text
 	assert.deepEqual(await Runtime.match('hello;brb', ';', ['brb']), { trigger: 'brb', erase: 4 });
 	assert.equal(await Runtime.match('hello;br', ';', ['brb']), null);
 	assert.equal(await Runtime.match('hello,brb', ';', ['brb']), null);
+	assert.deepEqual(await Runtime.match('😀' + 'x'.repeat(123) + ';brb', ';', ['brb']), { trigger: 'brb', erase: 4 });
 });
 
 test('shared renderers expose prompts, dates, Enter actions and rich formatting', async () => {

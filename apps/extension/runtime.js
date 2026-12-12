@@ -19,7 +19,10 @@ async function call(name, value) {
 }
 
 export class Runtime {
-	static match(before, prefix, triggers) { return call('abbreviation_match', { before: before.slice(-128), prefix, triggers }); }
+	static match(before, prefix, triggers) {
+		// A UTF-16 context window can start inside a surrogate pair.
+		return call('abbreviation_match', { before: before.slice(-128).replace(/^[\uDC00-\uDFFF]/, ''), prefix, triggers });
+	}
 	static template(content, values, preview) { const now = new Date(); return call('template_render', { template: { text: content.text, variables: content.variables || {} }, values, preview, now_ms: now.getTime(), offset_minutes: -now.getTimezoneOffset() }); }
 	static rich(content, values, preview, assets) { const now = new Date(); return call('rich_text_render', { markdown: content.markdown, variables: content.variables || {}, values, preview, assets, now_ms: now.getTime(), offset_minutes: -now.getTimezoneOffset() }); }
 }

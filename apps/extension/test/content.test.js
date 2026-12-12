@@ -91,3 +91,18 @@ test('a new word can end with a space while the previous expansion is pending', 
 		assert.equal(f.editor.selectionStart, 10);
 	} finally { f.dom.window.close(); }
 });
+
+test('a window blur releases confirmation keys when Chrome does not deliver keyup', async () => {
+	const f = await fixture();
+	try {
+		const first = f.event('Enter', { code: 'Enter' }); f.handlers.keydown(first);
+		assert.equal(first.prevented, true);
+		f.dom.window.dispatchEvent(new f.dom.window.Event('blur'));
+		const outside = f.dom.window.document.querySelector('input'); outside.focus();
+		const next = f.event('Enter', { code: 'Enter', target: outside }); f.handlers.keydown(next);
+		assert.equal(next.prevented, undefined);
+		const up = f.event('Enter', { code: 'Enter', target: outside }); f.handlers.keyup(up);
+		assert.equal(up.stopped, undefined);
+		await tick();
+	} finally { f.dom.window.close(); }
+});

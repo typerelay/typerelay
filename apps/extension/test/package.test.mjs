@@ -23,7 +23,7 @@ test('store package excludes stale files and always uses the production origin',
 	assert.deepEqual(manifest.content_security_policy, { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';" });
 	assert.equal(Object.hasOwn(manifest, 'key'), false);
 	assert.ok(manifest.permissions.includes('clipboardWrite'));
-	assert.ok(!manifest.permissions.includes('clipboardRead'));
+	for (const permission of ['clipboardRead', 'activeTab', 'scripting']) assert.ok(!manifest.permissions.includes(permission));
 	assert.ok(manifest.web_accessible_resources.some(entry => entry.resources.includes('prompt.js')));
 	assert.deepEqual(manifest.host_permissions, ['https://app.typerelay.com/*']);
 	assert.deepEqual(manifest.optional_host_permissions, ['https://*/*']);
