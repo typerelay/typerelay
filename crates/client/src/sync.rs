@@ -354,9 +354,7 @@ impl Sync {
                     let message = error.to_string();
                     if ServerError::rejected(&error) || error.is::<MissingPendingImage>() {
                         let transaction = rusqlite::Transaction::new_unchecked(&db.connection,rusqlite::TransactionBehavior::Immediate)?;
-                        db.record_failed_operation(&operation, &message)?;
-                        db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?;
-                        db.rebase_edits_after_rejection(seq, &operation)?;
+                        db.reject_pending(seq, &operation, &message)?;
                         db.set_meta("cursor", &json!(0))?; // Retry the rollback even if the next pull fails.
                         transaction.commit()?;
                         // Full refresh rolls back rejected optimistic moves on both sides.
@@ -394,9 +392,9 @@ impl Sync {
         db.connection.execute("UPDATE assets SET source_urls=(SELECT json_group_array(value) FROM (
             SELECT DISTINCT source.value FROM library_asset_sources binding, json_each(binding.urls) source WHERE binding.asset=assets.id LIMIT 10
         )) WHERE source_urls<>'[]'", [])?;
+        db.detach_pending()?;
         for id in &libraries { db.restore_local_trash(id)?; }
         db.connection.execute("UPDATE libraries SET synced=0,version=version+1 WHERE synced=1", [])?;
-        for (seq, operation) in db.pending()? { if !matches!(operation["kind"].as_str(),Some("merge_local"|"merge_synced")){db.recover_operation(&operation,"Disconnected before the change was synced")?;}db.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; }
         db.cleanup_inner()?;
         let previous = db.meta("statistics_identity")?.unwrap_or(Value::Null);
         db.set_meta("statistics_identity", &Value::Null)?;
@@ -492,7 +490,7 @@ mod tests {
         db.edit(&file, Some(1), Some(entry("image", "Dependent edit"))).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let server = format!("http://{}", listener.local_addr().unwrap());
         let worker = std::thread::spawn(move || {
-            for index in 0..10 {
+            for index in 0..7 {
                 let (mut stream, _) = listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut reader = std::io::BufReader::new(&mut stream);
                 let mut line = String::new(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
@@ -504,7 +502,7 @@ mod tests {
                 }
                 let mut body = vec![0;length]; reader.read_exact(&mut body).unwrap();
                 let (status, response) = match index {
-                    0 | 4 | 8 | 9 => { assert!(path.starts_with("GET /api/v2/sync?")); ("200 OK", json!({"protocol":6,"cursor":remote["revision"],"libraries":[remote],"accessible":[id],"assets":[],"conflicts":[]})) },
+                    0 | 4 | 6 => { assert!(path.starts_with("GET /api/v2/sync?")); ("200 OK", json!({"protocol":6,"cursor":remote["revision"],"libraries":[remote],"accessible":[id],"assets":[],"conflicts":[]})) },
                     1 | 5 => {
                         assert_eq!(path, format!("POST /api/v2/libraries/{id}/snippets"));
                         let body: Value = serde_json::from_slice(&body).unwrap();
@@ -519,8 +517,8 @@ mod tests {
                         remote["revision"] = json!(revision + 1);
                         ("200 OK", json!({"library":remote,"conflicts":[]}))
                     },
-                    2 | 6 => { assert_eq!(path,"POST /api/v2/assets/presence"); assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ids"], json!([asset])); ("200 OK", json!({"missing":[asset],"assets":[]})) },
-                    3 | 7 => { assert_eq!(path,format!("PUT /api/v2/assets/{asset}")); assert_eq!(body, bytes); ("413 Content Too Large", json!({"error":"Image storage is full"})) },
+                    2 => { assert_eq!(path,"POST /api/v2/assets/presence"); assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ids"], json!([asset])); ("200 OK", json!({"missing":[asset],"assets":[]})) },
+                    3 => { assert_eq!(path,format!("PUT /api/v2/assets/{asset}")); assert_eq!(body, bytes); ("413 Content Too Large", json!({"error":"Image storage is full"})) },
                     _ => unreachable!(),
                 };
                 let body = response.to_string(); write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
@@ -944,6 +942,30 @@ mod tests {
         assert_eq!(expired["state"], "purged");
         assert!(expired.get("content").is_none());
     }
+    #[test]
+    fn disconnect_keeps_stale_pending_changes_out_of_the_next_upload() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let sync = Sync::new(root.path().into(),directory.clone()).unwrap();
+        let db = Database::open(&directory).unwrap();
+        let server = "http://127.0.0.1:9";
+        sync.secret(&Credentials { user:Some("alice".into()), server:server.into(), access_token:"offline".into(), refresh_token:String::new(), account:Some("team".into()), device:None }).unwrap();
+        let identity = json!({"server":server,"account":"team","user":"alice"});
+        let mut response = json!({"protocol":6,"accessible":["source"],"libraries":[{"_id":"source","name":"Source","state":"active","revision":1,"permissions":{"read":true,"edit":true},"records":[{"id":"one","trigger":"one","state":"active","revision":1,"content":{"version":1,"type":"plain_text","text":"One"}}]}]});
+        db.apply_pull(&response,&identity).unwrap();
+        db.edit(&db.editor("Source").unwrap(),Some(0),Some(crate::config::Match { trigger:"one".into(), replace:"Offline".into(), ..Default::default() })).unwrap();
+        response["libraries"][0]["revision"] = json!(2);
+        response["libraries"][0]["records"][0]["revision"] = json!(2);
+        response["libraries"][0]["records"][0]["content"]["text"] = json!("Peer");
+        db.apply_pull(&response,&identity).unwrap();
+        assert_eq!(db.editor("Source").unwrap().entries[0].replace,"Offline");
+        sync.disconnect().unwrap();
+        db.apply_pull(&response,&identity).unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.editor("Source").unwrap().entries[0].replace,"Peer");
+        assert_eq!(db.recovery().unwrap()[0]["data"]["value"]["content"]["text"],"Offline");
+    }
+
     #[test]
     fn disconnecting_a_second_account_preserves_the_first_accounts_offline_edits() {
         let root = tempfile::tempdir().unwrap();
