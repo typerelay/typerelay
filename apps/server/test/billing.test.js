@@ -878,6 +878,27 @@ test('already-applied legacy schedules are released while future changes remain 
 	assert.equal(result.scheduled_change.schedule_id, 'sched_next');
 });
 
+test('a Stripe schedule with a removed request key stays protected after local cleanup until detached', async t => {
+	t.mock.method(Date, 'now', () => 150000);
+	const account = await Account.create({ name: 'External schedule', plan: 'team', billing: { stripe_customer_id: 'cus_guard', stripe_subscription_id: 'sub_guard', status: 'active', seat_quantity: 5 } });
+	const subscription = { id: 'sub_guard', customer: 'cus_guard', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [{ id: 'si_guard', price: { id: 'price_team' }, quantity: 5, current_period_start: 100, current_period_end: 200 }] } };
+	const schedules = new StripeSchedule(subscription, 'sched_guard');
+	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: schedules };
+	await Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'team', seats: 3 }, { stripe });
+	delete schedules.schedule.metadata.typerelay_change;
+	schedules.schedule.current_phase.start_date = 200;
+	subscription.items.data[0].quantity = 3;
+	schedules.release = () => assert.fail('The external schedule cannot be released as a legacy renewal');
+	await Billing.applySubscription(await Billing.account(account._id, null, true), subscription, { stripe });
+	const current = await Billing.account(account._id);
+	assert.equal(current.billing.scheduled_change, null);
+	assert.equal(current.billing.external_schedule_id, undefined);
+	assert.equal((await Billing.account(account._id, null, true)).billing.external_schedule_id, 'sched_guard');
+	await assert.rejects(Billing.change(account._id, { version: Billing.changeVersion(current), plan: 'team', seats: 2 }, { stripe }), { code: 'billing_change_scheduled' });
+	await Billing.processWebhook(current, { type: 'subscription_schedule.released', data: { object: { id: 'sched_guard', status: 'released' } } }, stripe);
+	assert.equal((await Billing.account(account._id, null, true)).billing.external_schedule_id, undefined);
+});
+
 test('moving legacy included seats to fewer per-user seats waits for renewal and preserves the current quantity', async t => {
 	t.mock.method(Date, 'now', () => 150000);
 	const account = await Account.create({ name: 'Legacy seat migration', plan: 'team', billing: { stripe_customer_id: 'cus_migrate', stripe_subscription_id: 'sub_migrate', status: 'active', seat_quantity: 1, price_id: 'price_old_team' } });

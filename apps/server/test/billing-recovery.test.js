@@ -194,10 +194,13 @@ for (const edit of ['unchanged', 'future phase', 'not current', 'cancellation', 
 	assert.deepEqual(stripe.subscriptionSchedules.retrieve.mock.calls[0].arguments, ['sched']);
 	assert.equal(stripe.subscriptionSchedules.release.mock.callCount(), edit === 'unchanged' ? 1 : 0);
 	assert.equal(account.billing.seat_quantity, 2);
-	assert.deepEqual(writes.mock.calls.at(-1).arguments, [{ _id: 'account', 'billing.scheduled_change.schedule_id': 'sched' }, { $set: { 'billing.scheduled_change': null } }]);
+	const [lock, update] = writes.mock.calls.at(-1).arguments;
+	assert.deepEqual(lock, { _id: 'account', 'billing.scheduled_change.schedule_id': 'sched' });
+	assert.equal(update.$set['billing.scheduled_change'], null);
+	assert.equal(update.$set['billing.external_schedule_id'], edit === 'unchanged' ? undefined : 'sched');
 });
 
-for (const action of ['retry', 'cancel', 'renew']) for (const edit of ['key', 'proration', 'trial', 'trial end', 'duration', 'original proration', 'original trial']) test(`${action} preserves an edited schedule and the next change cannot release it: ${edit}`, async t => {
+for (const action of ['retry', 'cancel', 'renew']) for (const edit of ['key', 'removed key', 'proration', 'trial', 'trial end', 'duration', 'original proration', 'original trial', 'discount', 'item discount', 'invoice item', 'item tax', 'fee', 'transfer', 'pause']) test(`${action} preserves an edited schedule and the next change cannot release it: ${edit}`, async t => {
 	t.mock.method(Date, 'now', () => 150000);
 	const scheduled = { plan: 'team', price_id: 'new', seat_quantity: 2, schedule_id: 'sched', effective_at: new Date(200000), pending: true };
 	const account = { _id: 'account', plan: 'team', billing: { stripe_customer_id: 'cus', stripe_subscription_id: 'sub', status: 'active', seat_quantity: 5, scheduled_change: scheduled } };
@@ -208,6 +211,14 @@ for (const action of ['retry', 'cancel', 'renew']) for (const edit of ['key', 'p
 	await schedules.update('sched', { metadata: { typerelay_change: scheduled.request.key }, phases: scheduled.request.phases });
 	const { schedule } = schedules;
 	if (edit === 'key') schedule.metadata.typerelay_change = 'different';
+	if (edit === 'removed key') delete schedule.metadata.typerelay_change;
+	if (edit === 'discount') schedule.phases[1].discounts = [{ coupon: 'coupon' }];
+	if (edit === 'item discount') schedule.phases[1].items[0].discounts = [{ discount: 'discount' }];
+	if (edit === 'invoice item') schedule.phases[0].add_invoice_items = [{ price: 'extra' }];
+	if (edit === 'item tax') schedule.phases[1].items[0].tax_rates = ['tax'];
+	if (edit === 'fee') schedule.phases[1].application_fee_percent = 5;
+	if (edit === 'transfer') schedule.phases[1].transfer_data = { destination: 'another' };
+	if (edit === 'pause') schedule.pause_schedules = [{ key: 'pause' }];
 	if (edit === 'proration') schedule.phases[1].proration_behavior = 'always_invoice';
 	if (edit === 'trial') schedule.phases[1].trial = true;
 	if (edit === 'trial end') schedule.phases[1].trial_end = 250;
@@ -220,7 +231,9 @@ for (const action of ['retry', 'cancel', 'renew']) for (const edit of ['key', 'p
 	t.mock.method(Billing, 'planFromSubscription', () => 'team');
 	t.mock.method(Billing, 'validateChangeUsage', async () => {});
 	t.mock.method(Account, 'updateOne', async (_, update) => {
-		if (update.$set['billing.scheduled_change'] === null) account.billing.scheduled_change = null;
+		if (update.$set?.['billing.scheduled_change'] === null) account.billing.scheduled_change = null;
+		if (update.$set?.['billing.external_schedule_id']) account.billing.external_schedule_id = update.$set['billing.external_schedule_id'];
+		if (update.$unset?.['billing.external_schedule_id'] === '') delete account.billing.external_schedule_id;
 		return { matchedCount: 1 };
 	});
 	const change = seats => Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'team', seats }, { stripe });
@@ -230,7 +243,16 @@ for (const action of ['retry', 'cancel', 'renew']) for (const edit of ['key', 'p
 	schedule.current_phase.start_date = 200;
 	await Billing.applySubscription(account, subscription, { stripe });
 	assert.equal(account.billing.scheduled_change, null);
+	assert.equal(account.billing.external_schedule_id, 'sched');
 	await assert.rejects(change(1), { code: 'billing_change_scheduled' });
+	if (edit === 'removed key') {
+		subscription.schedule = null;
+		t.mock.method(Billing, 'configuredPrice', async () => ({ id: 'new' }));
+		t.mock.method(Billing, 'changePortalConfiguration', async () => 'config');
+		stripe.billingPortal = { sessions: { create: async () => ({ url: 'https://billing.example/confirm' }) } };
+		assert.equal((await change(3)).url, 'https://billing.example/confirm');
+		assert.equal(account.billing.external_schedule_id, undefined);
+	}
 });
 
 test('an unchanged schedule keeps its original trial and a month ending on leap day', async () => {
@@ -242,6 +264,8 @@ test('an unchanged schedule keeps its original trial and a month ending on leap 
 	scheduled.request = Billing.scheduleRequest(account, scheduled, subscription);
 	scheduled.request.phases[0].trial_end = renewal;
 	const phases = structuredClone(scheduled.request.phases);
+	Object.assign(phases[1], { discounts: [], add_invoice_items: [], billing_thresholds: null, default_tax_rates: [], application_fee_percent: null });
+	Object.assign(phases[1].items[0], { discounts: [], tax_rates: [], billing_thresholds: null });
 	phases[0].trial = true;
 	phases[1].end_date = Date.UTC(2024, 1, 29) / 1000;
 	delete phases[1].duration;
