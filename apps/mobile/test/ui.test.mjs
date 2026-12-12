@@ -70,21 +70,37 @@ test('body-mounted SweetAlert toasts and dialogs use all four safe-area insets',
 });
 
 
+async function detailFixture() {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const methods = source.slice(source.indexOf(' static reconcile('), source.indexOf(' static searchTimer')) + source.slice(source.indexOf(' static findDetail('), source.indexOf(' static showSettings('));
+ const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const dom = new JSDOM(shell, { runScripts: 'outside-only' });
+ const { document, Event } = dom.window;
+ const detail = document.querySelector('#detail-modal');
+ const modal = node => ({
+  show() { node.classList.add('show'); },
+  hide() { node.dispatchEvent(new Event('hide.bs.modal')); node.classList.remove('show'); node.dispatchEvent(new Event('hidden.bs.modal')); },
+ });
+ const Auth = { version: 1, tokens: {}, assert(version) { assert.equal(version, Auth.version); } };
+ const templates = Object.fromEntries(['fill', 'review'].map(name => [name, pug.compileFile(fileURLToPath(new URL('../views/ajax/' + name + '.pug', import.meta.url)))]));
+ Object.assign(dom.window, { ...templates, Auth, Modal: { getInstance: modal, getOrCreateInstance: modal }, Preview: {}, TemplateRuntime, Items: { update() {} }, SwipeRows: { bind() {} }, libraryFilter: () => '<button></button>', row: () => '' });
+ const events = source.slice(source.indexOf("  const detail = MobileApp.$('detail-modal');", source.indexOf(' static async start()')), source.indexOf("  MobileApp.$('form-modal').addEventListener('hide.bs.modal'"));
+ dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static $(id) { return document.getElementById(id); } static filter() {} static fragment(html) { const template = document.createElement("template"); template.innerHTML = html; return template.content.firstElementChild; } static error(error) { throw error; } ' + methods + '}\n' + events));
+ const app = dom.window.MobileApp;
+ const [a, b] = ['one', 'two'].map(id => ({ id, title: id, trigger: id, revision: 1 }));
+ const library = { _id: 'library', name: 'Personal', permissions: { read: true, edit: false }, records: [a, b] };
+ const state = { generation: 'one', libraries: [library], conflicts: [], pending: 0 };
+ app.state = state;
+ return { dom, app, Auth, document, detail, state, library, a, b };
+}
+
 test('template answers refresh only the current drawer preview and ignore stale renders', async () => {
- const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div>', { runScripts: 'outside-only' });
+ const { dom, app, library, a } = await detailFixture();
  try {
-  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
-  const method = source.slice(source.indexOf(' static async use('), source.indexOf(' static async showReview('));
-  const fill = pug.compileFile(fileURLToPath(new URL('../views/ajax/fill.pug', import.meta.url)));
-  dom.window.fill = fill;
-  dom.window.TemplateRuntime = TemplateRuntime;
-  dom.window.Modal = { getOrCreateInstance: node => ({ show: () => node.classList.add('show') }) };
   const renders = [];
   const tabPreview = text => ({ text, tab_actions: 1, steps: [{ kind: 'text', text }, { kind: 'tab' }] });
   dom.window.Native = { call: async (action, request) => { assert.equal(action, 'keyboard_render'); if (!request.values) return { ...tabPreview('Hello [name]'), fields: ['name'], variables: {} }; return new Promise((resolve, reject) => renders.push({ request, resolve, reject })); } };
-  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static state = { generation: "one" }; static $(id) { return document.getElementById(id); } static fragment(html) { const template = document.createElement("template"); template.innerHTML = html; return template.content.firstElementChild; } static error(error) { throw error; } ' + method + '}'));
-  const library = { _id: 'library', permissions: { edit: false } }; const snippet = { id: 'snippet', title: 'Greeting', trigger: 'hello' };
-  await dom.window.MobileApp.use(library, snippet);
+  await app.use(library, a);
   const form = dom.window.document.querySelector('#fill-form'); const field = form.querySelector('textarea'); const preview = form.querySelector('#insert-preview');
   assert.equal(preview.textContent, 'Hello [name]⇥ [Tab key]');
   assert.match(form.textContent, /Tab key actions cannot run on mobile/);
@@ -98,8 +114,77 @@ test('template answers refresh only the current drawer preview and ignore stale 
   field.value = 'Closed'; field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   dom.window.document.querySelector('#detail-modal').classList.remove('show'); renders[2].resolve({ text: 'Closed drawer' }); await new Promise(resolve => setImmediate(resolve)); assert.equal(preview.textContent, 'Hello Latest⇥ [Tab key]');
   dom.window.document.querySelector('#detail-modal').classList.add('show'); field.value = 'Replaced'; field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-  await dom.window.MobileApp.use(library, snippet); renders[3].resolve({ text: 'Old drawer' }); await new Promise(resolve => setImmediate(resolve));
+  await app.use(library, a); renders[3].resolve({ text: 'Old drawer' }); await new Promise(resolve => setImmediate(resolve));
   assert.equal(dom.window.document.querySelector('#insert-preview').textContent, 'Hello [name]⇥ [Tab key]');
+ } finally { dom.window.close(); }
+});
+
+for (const outcome of ['slow', 'removed', 'rejected']) test(`a ${outcome} first preview never replaces the latest drawer`, async () => {
+ const { dom, app, document, library, a, b } = await detailFixture();
+ try {
+  const pending = Promise.withResolvers();
+  dom.window.Native = { call: async (_action, { id }) => id === a.id ? pending.promise : { text: 'Second answer', fields: [] } };
+  const first = app.use(library, a);
+  await app.use(library, b);
+  const form = document.querySelector('#fill-form');
+  if (outcome === 'removed') { library.records.shift(); app.reconcile(app.state); }
+  if (outcome === 'rejected') pending.reject(Error('Stale render'));
+  else pending.resolve({ text: 'First answer', fields: [] });
+  await first;
+  assert.ok(form);
+  assert.equal(document.querySelector('#fill-form'), form);
+  assert.equal(document.querySelector('#insert-preview').textContent, 'Second answer');
+ } finally { dom.window.close(); }
+});
+
+for (const access of ['removed', 'revoked', 'signed out']) test(`a ${access} snippet preview is discarded and its open drawer is cleared`, async () => {
+ const { dom, app, Auth, document, detail, state, library, a } = await detailFixture();
+ try {
+  const pending = Promise.withResolvers();
+  const rendered = { text: 'Private answer', fields: [] };
+  const removeAccess = () => {
+   if (access === 'removed') library.records.shift();
+   if (access === 'revoked') library.permissions.read = false;
+   if (access === 'signed out') { ++Auth.version; Auth.tokens = null; }
+   app.reconcile(state);
+  };
+  dom.window.Native = { call: async () => rendered };
+  await app.use(library, a);
+  assert.equal(detail.classList.contains('show'), true);
+  dom.window.Native = { call: async () => pending.promise };
+  const preview = app.use(library, a);
+  removeAccess();
+  assert.equal(document.querySelector('#fill-form'), null);
+  assert.equal(detail.classList.contains('show'), false);
+  await app.showReview('conflicts');
+  const review = document.querySelector('#detail-content').firstElementChild;
+  assert.ok(review);
+  pending.resolve(rendered);
+  await preview;
+  assert.equal(document.querySelector('#detail-content').firstElementChild, review);
+  assert.equal(document.querySelector('#fill-form'), null);
+  assert.equal(detail.classList.contains('show'), true);
+ } finally { dom.window.close(); }
+});
+
+test('removing an open snippet lets a newer preview open after the drawer closes', async () => {
+ const { dom, app, document, detail, state, library, a, b } = await detailFixture();
+ try {
+  const { Event, Modal } = dom.window;
+  const second = Promise.withResolvers();
+  dom.window.Native = { call: async (_action, { id }) => id === a.id ? { text: 'First answer', fields: [] } : second.promise };
+  await app.use(library, a);
+  const replacement = app.use(library, b);
+  Modal.getInstance = () => ({ hide() { detail.dispatchEvent(new Event('hide.bs.modal')); detail.classList.remove('show'); } });
+  library.records.shift();
+  app.reconcile(state);
+  second.resolve({ text: 'Second answer', fields: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(document.querySelector('#fill-form'), null);
+  detail.dispatchEvent(new Event('hidden.bs.modal'));
+  await replacement;
+  assert.equal(detail.classList.contains('show'), true);
+  assert.equal(document.querySelector('#insert-preview').textContent, 'Second answer');
  } finally { dom.window.close(); }
 });
 
@@ -206,7 +291,7 @@ test('saving locks the editor and dismissal until completion or failure', async 
   for (const [id, value] of Object.entries({ title: 'Title', trigger: 'trigger', 'snippet-type': 'plain_text', language: 'plain_text', replace: 'Text', 'edit-library': 'library' })) { const field = dom.window.document.createElement('input'); field.id = id; field.value = value; dom.window.document.getElementById('editor-content').append(field); }
   const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
   const methods = source.slice(source.indexOf(' static async persistDraft('), source.indexOf(' static async use('));
-  const dismissal = source.split('\n').find(line => line.includes("addEventListener('hide.bs.modal'"));
+  const dismissal = source.split('\n').find(line => line.includes("MobileApp.$('form-modal').addEventListener('hide.bs.modal'"));
   let rejectSave; dom.window.Native = { call: async action => { if (action === 'save') return new Promise((_, reject) => { rejectSave = reject; }); return {}; } };
   dom.window.Modal = { getInstance: () => ({ hide() { throw Error('Must remain open'); } }) };
   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static editorDirty = true; static editing = { library: "library" }; static template = { variables: {}, content: async () => ({ variables: {} }) }; static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } ' + methods + '}') + '\n' + dismissal);
@@ -302,7 +387,7 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
   dom.window.Modal = { getInstance: () => null, getOrCreateInstance: () => ({ show() {} }) };
   dom.window.TemplateEditor = class {};
   for (const [name, file] of Object.entries({ edit: 'edit', review: 'review', reviewDestination: 'review-destination' })) dom.window[name] = pug.compileFile(fileURLToPath(new URL('../views/ajax/' + file + '.pug', import.meta.url)));
-  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static configureEditor() {} static enhanceEditorSelects() {} static async load() {} static async sync() {} ' + methods + '}'));
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static draftJob = Promise.resolve(); static configureEditor() {} static enhanceEditorSelects() {} static async load() {} static async sync() {} ' + methods + '}'));
   const app = dom.window.MobileApp;
   app.busy = (button, callback) => { job = callback(); };
   app.state = { libraries: [other, library], draft: saved };
@@ -364,7 +449,7 @@ test('conflict choices carry the library and revision from the displayed server 
   dom.window.Auth = { version: 1, assert: version => assert.equal(version, 1) };
   dom.window.Native = { call: async (action, data) => requests.push({ action, ...data }) };
   dom.window.review = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
-  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static async load() {} static async sync() {} ' + methods + '}'));
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static async load() {} static async sync() {} ' + methods + '}'));
   const app = dom.window.MobileApp;
   app.busy = (button, callback) => { job = callback(); };
   app.state = { conflicts: [{ _id: 'one', library: 'source', library_name: 'Team', base_revision: 7, server: { content: { text: 'Current' } } }] };

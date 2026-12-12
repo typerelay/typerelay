@@ -28,25 +28,37 @@ const bridgeReplies = new Map();
 
 const base64 = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 
-async function clear() {
-	const version = ++connection.version;
+function invalidateConnection() {
 	refreshJob = null; syncJob = null;
-	await connection.write(version, async () => {
-		await chrome.storage.local.remove(['tokens', 'items', 'cursor', 'prunedAssetCursor', 'account', 'lastSync', 'statisticsIdentity']);
-		await usage.retain(null);
-		await caches.delete('typerelay-assets-v1');
-	});
+	return ++connection.version;
+}
+
+async function clearStorage() {
+	await chrome.storage.local.remove(['tokens', 'items', 'cursor', 'prunedAssetCursor', 'account', 'lastSync', 'statisticsIdentity']);
+	await usage.retain(null);
+	await caches.delete('typerelay-assets-v1');
+}
+
+async function clear() {
+	const version = invalidateConnection();
+	await connection.write(version, clearStorage);
 	return version;
 }
+
+function refreshTokens(server, tokens) {
+	return fetch(`${server}/oauth/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'refresh_token', client_id: client, refresh_token: tokens.refresh_token }), redirect: 'error' });
+}
+
+const tokenValid = tokens => Date.now() < tokens.obtained_at + (tokens.expires_in - 60) * 1000;
 
 async function token(force = false) {
 	const version = connection.version;
 	const { tokens } = await chrome.storage.local.get('tokens');
 	connection.assert(version);
 	if (!tokens) throw new Error('Sign in to TypeRelay');
-	if (!force && Date.now() < tokens.obtained_at + (tokens.expires_in - 60) * 1000) return tokens.access_token;
+	if (!force && tokenValid(tokens)) return tokens.access_token;
 	refreshJob ||= (async () => {
-		const response = await fetch(`${origin}/oauth/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'refresh_token', client_id: client, refresh_token: tokens.refresh_token }), redirect: 'error' });
+		const response = await refreshTokens(origin, tokens);
 		connection.assert(version);
 		if (!response.ok) { if (response.status === 401) await clear(); throw new Error((await response.json().catch(() => ({}))).error || 'Sign-in expired'); }
 		const renewed = { ...await response.json(), obtained_at: Date.now() };
@@ -56,10 +68,14 @@ async function token(force = false) {
 	return refreshJob;
 }
 
+function authorizedRequest(server, path, options, access) {
+	return fetch(`${server}${path}`, { ...options, headers: { ...options.headers, Authorization: `Bearer ${access}`, 'X-TypeRelay-Sync-Protocol': '6', 'X-TypeRelay-Personal-Abbreviations': '1', 'X-TypeRelay-Tab-Actions': '1' }, redirect: 'error' });
+}
+
 async function request(path, options = {}) {
 	const version = connection.version;
 	const server = origin;
-	const send = async force => { const access = await token(force); connection.assert(version); return fetch(`${server}${path}`, { ...options, headers: { ...options.headers, Authorization: `Bearer ${access}`, 'X-TypeRelay-Sync-Protocol': '6', 'X-TypeRelay-Personal-Abbreviations': '1', 'X-TypeRelay-Tab-Actions': '1' }, redirect: 'error' }); };
+	const send = async force => { const access = await token(force); connection.assert(version); return authorizedRequest(server, path, options, access); };
 	let response = await send(false);
 	connection.assert(version);
 	if (response.status === 401) response = await send(true);
@@ -68,28 +84,60 @@ async function request(path, options = {}) {
 	return response;
 }
 
+async function revoke(server, tokens) {
+	const send = access => authorizedRequest(server, '/api/v2/connection', { method: 'DELETE' }, access);
+	if (tokenValid(tokens) && (await send(tokens.access_token)).status !== 401) return;
+	const renewed = await refreshTokens(server, tokens);
+	if (renewed.ok) await send((await renewed.json()).access_token);
+}
+
+async function disconnect() {
+	const version = invalidateConnection();
+	const server = origin;
+	completionJob = null;
+	const { tokens } = await connection.write(version, async () => {
+		const stored = await chrome.storage.local.get('tokens');
+		await chrome.storage.session.remove(['browserAuth', 'browserAuthError']);
+		await clearStorage();
+		if (version === connection.version) invalidateConnection();
+		return stored;
+	});
+	if (tokens) await revoke(server, tokens).catch(() => undefined);
+	return { disconnected: true };
+}
+
 async function connect(selectedOrigin) {
+	await connection.writes;
+	let version = connection.version;
 	if (selectedOrigin && selectedOrigin !== origin) {
 		const server = new URL(selectedOrigin);
 		if (server.protocol !== 'https:' || server.origin !== selectedOrigin) throw new Error('Enter a valid HTTPS server.');
 		if ((await chrome.storage.local.get('tokens')).tokens || completionJob) throw new Error('Sign out before changing servers.');
 		if (!await chrome.permissions.contains({ origins: [`${selectedOrigin}/*`] })) throw new Error('Allow access to this server to sign in.');
-		await chrome.storage.session.remove(['browserAuth', 'browserAuthError']);
-		await clear();
-		await chrome.storage.local.set({ origin: selectedOrigin });
-		origin = selectedOrigin;
+		connection.assert(version);
+		version = invalidateConnection();
+		await connection.write(version, async () => {
+			await chrome.storage.session.remove(['browserAuth', 'browserAuthError']);
+			await clearStorage();
+			await chrome.storage.local.set({ origin: selectedOrigin });
+			origin = selectedOrigin;
+		});
 	}
 	const { browserAuth } = await chrome.storage.session.get('browserAuth');
+	connection.assert(version);
 	if (completionJob || browserAuth?.startedAt > Date.now() - 900000) return { pending: true };
 	const verifier = base64(crypto.getRandomValues(new Uint8Array(48)));
 	const state = base64(crypto.getRandomValues(new Uint8Array(48)));
 	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
 	const redirect = `${origin}${callbackPath}`;
 	const params = new URLSearchParams({ client_id: client, redirect_uri: redirect, response_type: 'code', code_challenge_method: 'S256', code_challenge: base64(new Uint8Array(digest)), state, client_type: 'browser', os: 'web', device_name: 'Type Relay Chrome' });
-	await chrome.storage.session.set({ browserAuth: { verifier, state, redirect, startedAt: Date.now() } });
-	await chrome.storage.session.remove('browserAuthError');
+	await connection.write(version, async () => {
+		await chrome.storage.session.set({ browserAuth: { verifier, state, redirect, startedAt: Date.now() } });
+		await chrome.storage.session.remove('browserAuthError');
+	});
+	connection.assert(version);
 	try { await chrome.tabs.create({ url: `${origin}/oauth/authorize?${params}` }); }
-	catch (error) { await chrome.storage.session.remove('browserAuth'); throw error; }
+	catch (error) { if (version === connection.version) await connection.write(version, () => chrome.storage.session.remove('browserAuth')); throw error; }
 	return { pending: true };
 }
 
@@ -224,7 +272,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 				return response.json();
 			}
 			case 'connect': { if (sender.url && new URL(sender.url).protocol !== 'chrome-extension:') throw new Error('Open extension settings to sign in.'); return connect(message.origin); }
-			case 'disconnect': { connection.version++; completionJob = null; refreshJob = null; syncJob = null; await request('/api/v2/connection', { method: 'DELETE' }).catch(() => undefined); await clear(); await chrome.storage.session.remove(['browserAuth', 'browserAuthError']); return { disconnected: true }; }
+			case 'disconnect': return disconnect();
 			case 'sync': return sync();
 			case 'status': {
 				let auth = await chrome.storage.session.get(['browserAuth', 'browserAuthError']);

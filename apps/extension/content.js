@@ -179,13 +179,18 @@ async function claim() {
 	try { if ((await send({ type: 'claim' })).verified) ownedUntil = Date.now() + 650; else ownedUntil = 0; } catch { ownedUntil = 0; }
 }
 
+let itemsChanged = false;
+let prefixChanged = false;
 chrome.storage.onChanged.addListener((changes, area) => {
 	if (area !== 'local') return;
-	if (changes.items) items = changes.items.newValue || [];
-	if (changes.prefix) prefix = changes.prefix.newValue || ';';
+	if (changes.items) { itemsChanged = true; items = changes.items.newValue || []; }
+	if (changes.prefix) { prefixChanged = true; prefix = changes.prefix.newValue || ';'; }
 });
 
-void send({ type: 'snapshot' }).then(snapshot => { items = snapshot.items; prefix = snapshot.prefix; }).catch(() => undefined);
+void send({ type: 'snapshot' }).then(snapshot => {
+	if (!itemsChanged) items = snapshot.items;
+	if (!prefixChanged) prefix = snapshot.prefix;
+}).catch(() => undefined);
 // Heartbeat must stay under the native 700 ms browser lease (crates/client/src/browser_lease.rs) or both sides expand.
 setInterval(() => { if (items.length) void claim(); }, 400);
 
@@ -211,7 +216,7 @@ document.addEventListener('keydown', event => {
 	expansionEditors.set(editor, saved);
 	event.preventDefault();
 	event.stopImmediatePropagation();
-	void send({ type: 'match', before, prefix, triggers: [...new Set(items.filter(row => !row.abbreviation_collision).map(row => row.trigger).filter(Boolean))] }).then(result => {
+	void send({ type: 'match', before, prefix, triggers: [item.trigger] }).then(result => {
 		if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 		if (!result || result.trigger !== item.trigger || result.erase !== match[0].length) throw new Error('Abbreviation changed');
 		return expand(editor, saved, item, match[0], result.erase);

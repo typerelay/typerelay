@@ -28,6 +28,8 @@ import mobileSelect from '../views/ajax/mobile-select.pug';
 import 'bootstrap/dist/css/bootstrap.min.css';
 import './style.css';
 
+type SnippetSelection = { library: string; id: string; revision: number; session: number };
+
 export class MobileApp {
  static state: State = { generation: '', libraries: [], pending: 0, conflicts: [] };
  static listeners = new Set<() => void>();
@@ -50,6 +52,9 @@ export class MobileApp {
  static screen = 'snippets';
  static editorDirty = false;
  static editorCloseJob: Promise<void> = Promise.resolve();
+ static detailRequest = 0;
+ static detailSelection: SnippetSelection | null = null;
+ static detailClosing: Promise<void> | null = null;
  static $(id: string) { return document.getElementById(id)!; }
  static input(id: string) { return MobileApp.$(id) as HTMLInputElement; }
  static fragment(html: string) { return new DOMParser().parseFromString(html, 'text/html').body.firstElementChild!; }
@@ -144,6 +149,17 @@ export class MobileApp {
   }
   const draftPreview = document.querySelector<HTMLElement>('[data-draft-preview]');
   if (draftPreview && [draftPreview.dataset.draftPreview, draftPreview.dataset.draftSource].some(id => !state.libraries.some(library => library._id === id && library.permissions.read))) draftPreview.remove();
+  if (MobileApp.detailSelection && MobileApp.$('fill-form')) {
+   const current = MobileApp.findDetail(MobileApp.detailSelection, state);
+   if (!current) {
+    MobileApp.detailSelection = null;
+    MobileApp.$('fill-form').remove();
+    const detail = MobileApp.$('detail-modal');
+    const hideEmptyDetail = () => { if (!MobileApp.$('detail-content').firstElementChild) Modal.getInstance(detail)?.hide(); };
+    hideEmptyDetail();
+    if (detail.classList.contains('show')) detail.addEventListener('shown.bs.modal', hideEmptyDetail, { once: true });
+   } else if (MobileApp.$('edit-from-detail')) MobileApp.$('edit-from-detail').hidden = !current.library.permissions.edit;
+  }
   if (!Auth.tokens) MobileApp.$('email-confirmation').hidden = true;
   MobileApp.$('settings-pending').textContent = String(state.pending);
   MobileApp.$('settings-conflicts').textContent = String(state.conflicts.length);
@@ -301,21 +317,61 @@ export class MobileApp {
   } finally { editor.inert = false; MobileApp.editorSaving = false; }
   Modal.getInstance(MobileApp.$('form-modal'))?.hide(); await MobileApp.load(); MobileApp.switchScreen('snippets'); MobileApp.toast('Snippet saved'); void MobileApp.sync().catch(MobileApp.error);
  };
+ static findDetail(selection: SnippetSelection, state = MobileApp.state) {
+  if (selection.session !== Auth.version) return;
+  const library = state.libraries.find(row => row._id === selection.library && row.permissions.read);
+  const snippet = library?.records.find(row => row.id === selection.id && row.revision === selection.revision);
+  if (library && snippet) return { library, snippet };
+ }
  static async use(library: Library, snippet: Snippet) {
-  const selection = { library: library._id, id: snippet.id, generation: MobileApp.state.generation };
-  const rendered = await Native.call('keyboard_render', { ...selection, preview: true });
-  MobileApp.$('detail-content').replaceChildren(MobileApp.fragment(fill({ snippet, rendered, preview: TemplateRuntime.preview(rendered), keys: TemplateRuntime.keyNames(rendered), variables: rendered.variables || rendered.template?.variables || {}, canEdit: library.permissions.edit })));
+  const version = ++MobileApp.detailRequest;
+  const selection = { library: library._id, id: snippet.id, revision: snippet.revision, session: Auth.version };
+  const target = () => ({ library: selection.library, id: selection.id, generation: MobileApp.state.generation });
+  const pending = () => version === MobileApp.detailRequest && MobileApp.findDetail(selection);
+  if (!pending()) return;
+  let rendered;
+  try { rendered = await Native.call('keyboard_render', { ...target(), preview: true }); }
+  catch (error) { if (pending()) throw error; return; }
+  if (MobileApp.detailClosing) await MobileApp.detailClosing;
+  const current = pending();
+  if (!current) return;
+  MobileApp.detailSelection = selection;
+  MobileApp.$('detail-content').replaceChildren(MobileApp.fragment(fill({ snippet: current.snippet, rendered, preview: TemplateRuntime.preview(rendered), keys: TemplateRuntime.keyNames(rendered), variables: rendered.variables || rendered.template?.variables || {}, canEdit: current.library.permissions.edit })));
   const form = MobileApp.$('fill-form') as HTMLFormElement; let previewVersion = 0;
+  const detail = MobileApp.$('detail-modal');
+  const visible = () => form.isConnected && detail.classList.contains('show') && MobileApp.findDetail(selection);
   form.oninput = () => {
+   if (!visible()) return;
    const version = ++previewVersion; const values = Object.fromEntries(new FormData(form));
-   void Native.call('keyboard_render', { ...selection, values, preview: true }).then(output => {
-    if (version !== previewVersion || !form.isConnected || !MobileApp.$('detail-modal').classList.contains('show')) return;
+   void Native.call('keyboard_render', { ...target(), values, preview: true }).then(output => {
+    if (version !== previewVersion || !visible()) return;
     form.querySelector('#insert-preview')!.textContent = TemplateRuntime.preview(output);
-   }).catch(error => { if (version === previewVersion && form.isConnected && MobileApp.$('detail-modal').classList.contains('show')) MobileApp.error(error); });
+   }).catch(error => { if (version === previewVersion && visible()) MobileApp.error(error); });
   };
-  MobileApp.$('fill-form').onsubmit = event => { event.preventDefault(); const button = (event.target as HTMLFormElement).querySelector<HTMLButtonElement>('[type=submit]')!; void MobileApp.busy(button, async () => { const values = Object.fromEntries(new FormData(event.target as HTMLFormElement)); const output = await Native.call('keyboard_render', { ...selection, values, clipboard: true }); const keys = TemplateRuntime.keyNames(output); if (keys) throw new Error(keys + ' key actions cannot run on mobile.'); await Native.plugin.copy({ text: output.text, html: output.html, rtf: output.rtf }); await Native.call('keyboard_usage', { ...selection, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined); MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : 'Copied'); }); };
-  const edit = document.getElementById('edit-from-detail'); if (edit) edit.onclick = () => { const modal = MobileApp.$('detail-modal'); modal.addEventListener('hidden.bs.modal', () => { void MobileApp.openEditor(library, snippet).catch(MobileApp.error); }, { once: true }); Modal.getInstance(modal)?.hide(); };
-  MobileApp.$('detail-modal').classList.add('is-drawer'); Modal.getOrCreateInstance(MobileApp.$('detail-modal')).show();
+  form.onsubmit = event => {
+   event.preventDefault();
+   if (!visible()) return;
+   const button = form.querySelector<HTMLButtonElement>('[type=submit]')!;
+   void MobileApp.busy(button, async () => {
+    const request = target(); const values = Object.fromEntries(new FormData(form));
+    const output = await Native.call('keyboard_render', { ...request, values, clipboard: true });
+    if (!visible()) return;
+    const keys = TemplateRuntime.keyNames(output); if (keys) throw new Error(keys + ' key actions cannot run on mobile.');
+    await Native.plugin.copy({ text: output.text, html: output.html, rtf: output.rtf });
+    if (!visible()) return;
+    await Native.call('keyboard_usage', { ...request, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
+    MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : 'Copied');
+   });
+  };
+  const edit = document.getElementById('edit-from-detail');
+  if (edit) edit.onclick = () => {
+   detail.addEventListener('hidden.bs.modal', () => {
+    const current = MobileApp.findDetail(selection);
+    if (current?.library.permissions.edit) void MobileApp.openEditor(current.library, current.snippet).catch(MobileApp.error);
+   }, { once: true });
+   Modal.getInstance(detail)?.hide();
+  };
+  detail.classList.add('is-drawer'); Modal.getOrCreateInstance(detail).show();
  }
  static reviewDestination(button: HTMLButtonElement) {
   const select = button.parentElement!.querySelector<HTMLSelectElement>('[data-review-destination]');
@@ -344,6 +400,7 @@ export class MobileApp {
   const source = MobileApp.library(draft.editing.source_library || library._id);
   if (!source.permissions.read || !library.permissions.read) throw new Error('The draft library is no longer readable.');
   if (library.permissions.edit) return MobileApp.openEditor(library, library.records.find(item => item.id === draft.editing.id), draft);
+  ++MobileApp.detailRequest;
   const detail = MobileApp.$('detail-modal'); detail.classList.remove('is-drawer');
   const editable = MobileApp.state.libraries.some(library => library.permissions.edit);
   const panel = MobileApp.fragment(review({ mode: 'draft', title: 'Saved draft', draft, library, editable })) as HTMLElement;
@@ -367,10 +424,12 @@ export class MobileApp {
   await new Promise<void>(resolve => { detail.addEventListener('hidden.bs.modal', () => resolve(), { once: true }); modal.hide(); });
  }
  static async showReview(mode: string) {
+  const version = ++MobileApp.detailRequest;
   const session = Auth.version;
-  MobileApp.$('detail-modal').classList.remove('is-drawer');
   const items = mode === 'conflicts' ? MobileApp.state.conflicts : (await Native.call('recovery')).map(({ data, ...item }: any) => ({ ...item, version: data?.value || data?.item?.value || data?.record || data }));
+  if (version !== MobileApp.detailRequest) return;
   Auth.assert(session);
+  MobileApp.$('detail-modal').classList.remove('is-drawer');
   MobileApp.$('detail-content').replaceChildren(MobileApp.fragment(review({ mode, title: mode === 'conflicts' ? 'Conflicts' : 'Recovered edits', items })));
   for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-restore]')) {
    const item = items[Number(button.dataset.restore)]; const version = item.version;
@@ -471,7 +530,10 @@ export class MobileApp {
  }
  static async refreshTrashCount() { try { const items = await Native.call('trash'); MobileApp.$('trash-count').textContent = items.length ? String(items.length) : ''; } catch { MobileApp.$('trash-count').textContent = ''; } }
  static async showTrash() {
-  const items = await Native.call('trash'); MobileApp.renderTrash(items);
+  const version = ++MobileApp.detailRequest; const session = Auth.version;
+  const items = await Native.call('trash');
+  if (version !== MobileApp.detailRequest || session !== Auth.version) return;
+  MobileApp.renderTrash(items);
   MobileApp.$('detail-modal').classList.add('is-drawer'); Modal.getOrCreateInstance(MobileApp.$('detail-modal')).show();
  }
  static renderTrash(items: any[]) {
@@ -480,7 +542,8 @@ export class MobileApp {
    const action = button.dataset.trashAction!; const target = JSON.parse(button.dataset.target!);
    if (action === 'purge') { const confirmation = await Swal.fire({ title: 'Delete permanently?', text: target.name, icon: 'warning', showCancelButton: true, confirmButtonText: 'Delete permanently' }); if (!confirmation.isConfirmed) return; }
    const result = await Native.call('trash_action', { trash_action: action, target, operation_id: button.dataset.operation ||= crypto.randomUUID() });
-   MobileApp.renderTrash(result.items); await MobileApp.load(); await MobileApp.refreshTrashCount(); MobileApp.toast(action === 'restore' ? 'Item restored' : 'Item permanently deleted'); void MobileApp.sync().catch(MobileApp.error);
+   if (button.isConnected) MobileApp.renderTrash(result.items);
+   await MobileApp.load(); await MobileApp.refreshTrashCount(); MobileApp.toast(action === 'restore' ? 'Item restored' : 'Item permanently deleted'); void MobileApp.sync().catch(MobileApp.error);
   }); };
  }
  static async discardDraft(closeEditor = false) {
@@ -510,6 +573,11 @@ export class MobileApp {
  static async start() {
   (globalThis as any).Swal = Swal;
   MobileApp.$('app').replaceChildren(...new DOMParser().parseFromString(shell(), 'text/html').body.childNodes);
+  const detail = MobileApp.$('detail-modal');
+  detail.addEventListener('hide.bs.modal', () => {
+   if (MobileApp.$('detail-content').firstElementChild) ++MobileApp.detailRequest;
+   MobileApp.detailClosing = new Promise<void>(resolve => detail.addEventListener('hidden.bs.modal', () => { MobileApp.detailClosing = null; resolve(); }, { once: true }));
+  });
   MobileApp.$('form-modal').addEventListener('hide.bs.modal', event => { if (MobileApp.editorSaving || MobileApp.clearingDraft) event.preventDefault(); });
   MobileApp.$('form-modal').addEventListener('hidden.bs.modal', () => { const modal = MobileApp.$('form-modal'); if (modal.dataset.preserveEditor === 'true') { delete modal.dataset.preserveEditor; return; } MobileApp.editorCloseJob = MobileApp.editorCloseJob.catch(() => undefined).then(MobileApp.finishEditorClose).catch(MobileApp.error); });
   const form = MobileApp.$('login-form') as HTMLFormElement;
@@ -547,7 +615,13 @@ export class MobileApp {
   MobileApp.$('conflicts').onclick = () => { void MobileApp.showReview('conflicts').catch(MobileApp.error); }; MobileApp.$('sync-failure').onclick = MobileApp.$('recovery').onclick = () => { void MobileApp.showReview('recovery').catch(MobileApp.error); };
   MobileApp.$('trash').onclick = () => { void MobileApp.showTrash().catch(MobileApp.error); };
   MobileApp.$('settings-screen').addEventListener('click', event => { const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('[data-external]'); if (!link) return; event.preventDefault(); void Browser.open({ url: link.href }); });
-  MobileApp.$('snippets').onclick = event => { const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-use]'); if (!button) return; const article = button.closest<HTMLElement>('[data-record]')!; const library = MobileApp.library(article.dataset.library!); const snippet = library.records.find(snippet => snippet.id === article.dataset.record)!; void MobileApp.use(library, snippet).catch(MobileApp.error); };
+  MobileApp.$('snippets').onclick = event => {
+   const article = (event.target as HTMLElement).closest('[data-use]')?.closest<HTMLElement>('[data-record]');
+   if (!article) return;
+   const library = MobileApp.state.libraries.find(library => library._id === article.dataset.library && library.permissions.read);
+   const snippet = library?.records.find(snippet => snippet.id === article.dataset.record);
+   if (library && snippet) void MobileApp.use(library, snippet).catch(MobileApp.error);
+  };
   createRoot(MobileApp.$('controller')).render(createElement(Controller));
   const cancelSignIn = MobileApp.$('cancel-sign-in') as HTMLButtonElement;
   Auth.onAndroidCancelAvailable = available => { cancelSignIn.hidden = !available; };
