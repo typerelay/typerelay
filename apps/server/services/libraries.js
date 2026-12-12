@@ -643,7 +643,11 @@ export class Libraries {
 		}
 		const engine_bytes = Libraries.librarySize(await Libraries.validate(await Snippet.find({ library: library._id, state: 'active' }).session(session).read('primary').lean(), ctx, session));
 		await Library.updateOne({ _id: library._id }, { $set: { engine_bytes }, $inc: { revision: 1 } }, { session });
-		if (writes.length && library.state === 'active' && engine_bytes > (library.engine_bytes ?? 0)) await Libraries.checkReaders(ctx, session, library);
+		if (writes.length && library.state === 'active') {
+			// Missing sizes are common after Trash. Let users reduce an already oversized snapshot.
+			const previous = library.engine_bytes ?? Buffer.byteLength(JSON.stringify(await Libraries.validate(library.snippets)));
+			if (engine_bytes > previous) await Libraries.checkReaders(ctx, session, library);
+		}
 		await Support.change(ctx.account, library._id, 'snippets', session);
 		return { library: Libraries.view(ctx, await Libraries.get(ctx, id, session, true)), conflicts, conflict_snippets: conflictRows.map(row => row.snippet) };
 	}

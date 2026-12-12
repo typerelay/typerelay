@@ -817,7 +817,21 @@ class TypeRelay {
 		}
 		const data = button.dataset;
 		const library = this.libraries.get(this.selected);
-		if (button.dataset.copySnippet) { const library = this.libraries.get(this.selected); const entry = library.snippets.find(item => item.id === button.dataset.copySnippet); if (['template', 'rich_text'].includes(entry.content.type)) return this.templateFill.open(entry.content, async () => { const current = await this.request('library-view/' + library._id); if (current.library.state !== 'active' || this.revoked?.has(library._id) || !current.library.snippets.some(item => item.id === entry.id && item.revision === entry.revision)) throw new Error('Snippet changed; reopen it before copying.'); }, (text, characters) => this.statistics.record(library, entry, text, characters)); await navigator.clipboard.writeText(entry.replace); this.statistics.record(library, entry, entry.replace); return this.toast('Copied'); }
+		if (button.dataset.copySnippet) {
+			const library = this.libraries.get(this.selected);
+			const entry = library.snippets.find(item => item.id === button.dataset.copySnippet);
+			if (['template', 'rich_text'].includes(entry.content.type)) {
+				const unchanged = row => row?.state === 'active' && row.snippets.some(item => item.id === entry.id && item.revision === entry.revision);
+				const verify = async () => {
+					const current = await this.request('library-view/' + library._id);
+					if (!unchanged(current.library)) throw new Error('Snippet changed; reopen it before copying.');
+				};
+				return this.templateFill.open(entry.content, verify, (text, characters) => this.statistics.record(library, entry, text, characters), () => unchanged(this.libraries.get(library._id)));
+			}
+			await navigator.clipboard.writeText(entry.replace);
+			this.statistics.record(library, entry, entry.replace);
+			return this.toast('Copied');
+		}
 		if (button.dataset.importPage) { const controls = button.closest('[data-import-pagination]'); this.renderImportPage(Number(controls.dataset.page) + (button.dataset.importPage === 'next' ? 1 : -1)); return; }
 		if (button.dataset.importFormat) { this.importSource = null; this.importFormat = button.dataset.importFormat; return this.form('import', { format: this.importFormat }, async () => {
 			if (!this.importSource || document.querySelector('#import-file').files[0] !== this.importSource.file) throw new Error('Preview the selected file before importing.');
@@ -914,14 +928,17 @@ class TypeRelay {
 		if (data.resolve) return this.reviewConflict(data.library, data.resolve);
 		if (button.id === 'logout') { await this.request('/auth/logout', 'POST', {}); location.href = '/'; }
 	}
-	async poll() {
+	async poll(recheck = true) {
 		if (this.polling) return;
 		this.polling = true;
+		let uncertain = false;
 		try {
 		const atStart = new Map(this.libraries);
 		const result = await this.request('sync?cursor=' + this.cursor);
 		const accessible = new Set(result.accessible);
-		for (const [id, prior] of atStart) if (!accessible.has(id) && this.libraries.get(id) === prior) {
+		for (const [id, prior] of atStart) {
+			if (accessible.has(id) || !this.libraries.has(id)) continue;
+			if (this.libraries.get(id) !== prior) { uncertain = true; continue; }
 			(this.revoked ??= new Set()).add(id);
 			await this.apply({ library: { ...prior, deleted: true } });
 		}
@@ -942,6 +959,8 @@ class TypeRelay {
 		if (result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence)) this.applyPersonal(result.personal_abbreviations, result.cursor);
 		this.cursor = result.cursor;
 		} finally { this.polling = false; }
+		// A view changed during this request. Check once more before treating it as a new grant.
+		if (uncertain && recheck) await this.poll(false);
 	}
 	async loadTrash() {
 		const version = this.trashVersion = (this.trashVersion || 0) + 1;

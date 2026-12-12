@@ -1100,3 +1100,14 @@ test('ordinary edits enforce aggregate bytes for each reader and measure older l
 	assert.equal(result.library.revision, library.revision + 1);
 	assert.equal((await Library.findById(others[0]._id).lean()).engine_bytes, 2);
 });
+
+test('an oversized legacy account can shrink a library with an unknown prior size', async () => {
+	const account = await Account.create({ name: 'Legacy account' });
+	const owner = await Fixture.user('owner', account._id);
+	const { library } = await Fixture.create(owner);
+	await Library.updateOne({ _id: library._id }, { $unset: { engine_bytes: 1 } });
+	await Library.insertMany(Array.from({ length: 8 }, (_, i) => ({ account: account._id, creator: owner.user, state: 'active', revision: 1, engine_bytes: 1048576, name: 'Legacy ' + i })));
+	const result = await Fixture.upload(owner, library, [Fixture.change(library.snippets[0], 'A')]);
+	assert.equal(result.library.revision, library.revision + 1);
+	await assert.rejects(Fixture.upload(owner, result.library, [Fixture.change(result.library.snippets[0], 'Growth')]), /Active snippets exceed/);
+});

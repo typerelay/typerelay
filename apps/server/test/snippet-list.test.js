@@ -259,16 +259,18 @@ test('a poll preserves concurrently updated libraries and uses sync overrides wi
   Object.assign(client, { libraries, tombstones: new Map(), cursor: 0, syncSelection() {} });
   let presentationCalls = 0;
   client.applyPersonal = (rows, sequence) => { assert.deepEqual(rows, []); presentationCalls++; client.personalSequence = sequence; };
-  let cursor = 0;
+  let cursor = 0; let requests = 0;
   client.request = async path => {
+   requests++;
    assert.match(path, /^sync[?]/);
-   return { personal_abbreviations: [], libraries: [], conflicts: [], accessible: [...libraries.keys()].filter(id => id === 'created' || cursor > 0), cursor, capabilities: { personal_abbreviations: true } };
+   return { personal_abbreviations: [], libraries: [], conflicts: [], accessible: [...libraries.keys()].filter(id => id === 'created' || requests > 1), cursor, capabilities: { personal_abbreviations: true } };
   };
   const polling = client.poll();
   libraries.set('created', { _id: 'created', revision: 1 });
   libraries.set('updated', { _id: 'updated', revision: 2 });
   await polling;
   assert.deepEqual([...libraries.keys()], ['updated', 'created']);
+  assert.equal(requests, 2);
   assert.equal(presentationCalls, 1);
   cursor++;
   await client.poll();
@@ -645,4 +647,35 @@ test('copy checks library state even when the template revision has not changed'
 	await assert.rejects(client.onClick({ target }), /Snippet changed/);
 	client.request = async () => ({ library });
 	await client.onClick({ target });
+});
+
+test('a preview replaced during a poll gets one fresh access check', async t => {
+	const { client, library } = await SyncFixture.create(t);
+	let requests = 0;
+	client.request = async () => {
+		requests++;
+		if (requests === 1) client.libraries.set('one', { ...library });
+		return { accessible: [], libraries: [], conflicts: [], cursor: 7 };
+	};
+	await client.poll();
+	assert.equal(requests, 2);
+	assert.equal(client.libraries.size, 0);
+});
+
+test('trashing a library during rich rendering prevents clipboard writes', async t => {
+	const { client, library, document, window } = await SyncFixture.create(t);
+	client.selected = library._id;
+	library.snippets.push({ id: 'rich', revision: 1, content: { type: 'rich_text', markdown: 'hello' } });
+	const target = document.createElement('button');
+	target.dataset.copySnippet = 'rich';
+	const code = (await readFile('./public/template-editor.js', 'utf8')).replace(/^import .*;$/gm, '').replaceAll('export class ', 'class ');
+	window.eval(code + '\nwindow.TemplateFill = TemplateFill;');
+	window.RichTextRuntime = { render: async () => ({ text: 'hello', html: 'hello', fields: [] }) };
+	let copies = 0;
+	Object.defineProperty(window.navigator, 'clipboard', { value: { writeText: async () => copies++, write: async () => copies++ } });
+	client.templateFill = Object.assign(Object.create(window.TemplateFill.prototype), { client, sequence: 0 });
+	client.request = async () => ({ library });
+	client.richAssets = async () => { await client.apply({ library: { ...library, revision: 2, deleted: true } }); return {}; };
+	await assert.rejects(client.onClick({ target }), /Snippet changed/);
+	assert.equal(copies, 0);
 });

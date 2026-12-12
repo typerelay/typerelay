@@ -85,7 +85,11 @@ export class TemplateFill {
 	}
 	async copy(active, values, hide) {
 		const { rich, content, revalidate, onCopied } = active;
-		const current = () => this.active === active;
+		const current = () => {
+			if (this.active !== active) return false;
+			if (active.available && !active.available()) throw new Error('Snippet changed; reopen it before copying.');
+			return true;
+		};
 		const now = new Date();
 		if (revalidate) await revalidate();
 		if (!current()) return;
@@ -99,12 +103,12 @@ export class TemplateFill {
 	}
 	values() { return Object.fromEntries([...document.querySelectorAll('[data-answer]:not([hidden])')].map(field => [field.dataset.answer, field.value])); }
 	async preview() { if (!this.active) return; const { rich, content } = this.active; const sequence = ++this.sequence; try { const result = rich ? await RichTextRuntime.render(content, this.values(), true) : await TemplateRuntime.render(content, this.values(), true); if (sequence !== this.sequence) return; document.querySelector('#template-fill-preview').textContent = TemplateRuntime.preview(result); document.querySelector('#template-fill-error').textContent = ''; } catch (error) { if (sequence === this.sequence) document.querySelector('#template-fill-error').textContent = error.message; } }
-	async open(content, revalidate = null, onCopied = null) {
+	async open(content, revalidate = null, onCopied = null, available = null) {
 		clearTimeout(this.timer);
 		this.sequence++;
 		const rich = content.type === 'rich_text';
 		const source = rich ? { ...content, markdown: content.markdown || '' } : { text: content.text, variables: content.variables || {} };
-		const active = this.active = { rich, content: source, revalidate, onCopied };
+		const active = this.active = { rich, content: source, revalidate, onCopied, available };
 		const result = rich ? await RichTextRuntime.render(source, {}, true) : await TemplateRuntime.render(source, {}, true);
 		if (active !== this.active) return;
 		if (!result.fields.length) return this.copy(active, {}, false);
