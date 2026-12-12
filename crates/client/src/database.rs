@@ -1211,9 +1211,14 @@ impl Database {
                         edits.entry(id.to_owned()).or_insert_with(|| change["value"].clone());
                     }
                 }
-            } else if operation["kind"] == "batch" && operation["body"]["destination_library"].as_str().is_some_and(&cancelled) {
+            } else if operation["kind"] == "batch" && operation["body"]["action"] == "move" {
+                let leaving = operation["library"].as_str().is_some_and(&cancelled);
+                let entering = operation["body"]["destination_library"].as_str().is_some_and(&cancelled);
                 for item in operation["body"]["items"].as_array_mut().into_iter().flatten() {
-                    if let Some(value) = item["id"].as_str().and_then(|id| edits.remove(id)) { item["value"] = value; }
+                    let Some(id) = item["id"].as_str() else { continue; };
+                    // Carry an edit made on an outbound move back to the surviving source.
+                    if leaving && item["value"].is_object() { edits.entry(id.to_owned()).or_insert_with(|| item["value"].clone()); }
+                    if entering && !leaving && let Some(value) = edits.remove(id) { item["value"] = value; }
                 }
             }
         }
@@ -2713,6 +2718,37 @@ mod tests {
                 assert!(db.recovery().unwrap().is_empty());
             }
             assert!(!db.has_pending().unwrap());
+        }
+    }
+
+    #[test]
+    fn purged_intermediate_destination_recovers_the_outbound_move_edit() {
+        for tombstone in [false,true] {
+            let fixture = Fixture::new(); let db = fixture.db();
+            let (identity,mut response) = disconnected(&db);
+            let empty = |id:&str| json!({"_id":id,"name":id,"revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]});
+            response["libraries"].as_array_mut().unwrap().extend([empty("final"),empty("middle")]);
+            response["accessible"] = json!(["source","final","middle"]);
+            db.apply_pull(&response,&identity).unwrap();
+            let source = db.editor("Source").unwrap();
+            db.batch(&source.id,Some("middle"),&db.batch_items(&source,&source.ids).unwrap()).unwrap();
+            db.edit_move(&db.editor("middle").unwrap(),0,Fixture::entry("one","Latest"),"final").unwrap();
+            response["libraries"].as_array_mut().unwrap().pop();
+            response["accessible"] = json!(["source","final"]);
+            response["purged"] = json!(["middle"]);
+            if tombstone {
+                response["libraries"][0]["records"] = json!([]);
+                response["tombstones"] = json!([{"library":"source","id":source.ids[0],"revision":2}]);
+            }
+            db.apply_pull(&response,&identity).unwrap();
+            assert!(!db.has_pending().unwrap());
+            let rows = db.recovery().unwrap();
+            if tombstone { assert!(rows.is_empty()); continue; }
+            assert_eq!(rows.len(),1);
+            assert_eq!(rows[0]["library"],"source");
+            assert_eq!(rows[0]["snippet"],source.ids[0]);
+            assert_eq!(rows[0]["data"]["item"]["value"]["content"]["text"],"Latest");
+            assert_eq!(db.editor("Source").unwrap().entries[0].replace,"One");
         }
     }
 
