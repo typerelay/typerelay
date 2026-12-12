@@ -5,7 +5,7 @@ description: "Build, load, sign in to, and test the Type Relay Chrome extension 
 
 # TypeRelay Chrome extension
 
-The Chrome extension expands synced snippets in editable web fields. It keeps a local snapshot for offline use. If an expansion cannot complete, the typed delimiter (a space, or a newline in multiline fields) is restored to the field. The toolbar searches snippets on demand; account, sync, prefix, and web app links are in extension settings. Internal browser pages, the address bar, and native apps are outside its reach.
+The Chrome extension expands synced snippets in editable web fields. It keeps a local snapshot for offline use. If you keep typing while Chrome prepares a snippet, your new text and selection stay in place after expansion. If expansion fails and the abbreviation is still in the focused field, Chrome restores the space or, in a multiline field, the newline. The toolbar searches snippets on demand; account, sync, prefix, and web app links are in extension settings. Internal browser pages, the address bar, and native apps are outside its reach.
 
 ## Build and load
 

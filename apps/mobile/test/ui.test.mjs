@@ -280,7 +280,7 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
   const prompts = []; let confirm = false; let job; const requests = [];
   dom.window.Swal = { fire: async options => { prompts.push(options.title); return { isConfirmed: confirm }; } };
   dom.window.Native = { call: async (action, data) => {
-   if (action === 'recovery') return [{ data: { content: { type: 'plain_text', text: 'Draft B' } } }];
+   if (action === 'recovery') return [{ id: 'recovered', reason: 'Access <denied>', data: { item: { value: { content: { type: 'code', language: 'Elixir', text: 'Draft B' } } }, record: snippet } }];
    if (action === 'draft') { saved = data.draft; return; }
    requests.push({ action, ...data });
   } };
@@ -298,6 +298,8 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
   await app.finishEditorClose();
   assert.equal(saved.fields.replace, 'Draft A');
   await app.showReview('recovery');
+  assert.match(app.$('detail-content').textContent, /Access <denied>/);
+  assert.match(app.$('detail-content').textContent, /Draft B/);
   app.$('detail-content').querySelector('[data-restore]').click(); await job;
   await app.finishEditorClose();
   assert.deepEqual(prompts, ['Replace the saved draft?']);
@@ -307,6 +309,15 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
   await app.finishEditorClose();
   assert.equal(saved.fields.replace, 'Draft B');
   assert.notEqual(saved.editing.operation_id, 'existing');
+  assert.equal(saved.fields.language, 'Elixir');
+  const dismiss = app.$('detail-content').querySelector('[data-dismiss-recovery]');
+  confirm = false; dismiss.click(); await job;
+  assert.equal(requests.length, 0);
+  assert.equal(dismiss.isConnected, true);
+  confirm = true; dismiss.click(); await job;
+  assert.deepEqual(requests, [{ action: 'dismiss_recovery', id: 'recovered' }]);
+  assert.equal(dismiss.isConnected, false);
+  assert.equal(app.$('detail-content').querySelector('.empty-state').hidden, false);
  } finally { dom.window.close(); }
 });
 
@@ -331,5 +342,45 @@ test('conflict choices carry the library and revision from the displayed server 
   assert.equal(requests[0].action, 'resolve');
   assert.equal(requests[0].base_library, 'source');
   assert.equal(requests[0].base_revision, 7);
+ } finally { dom.window.close(); }
+});
+
+test('the mobile editor preserves leading newlines and renders the resumed type and custom language', () => {
+ const edit = pug.compileFile(fileURLToPath(new URL('../views/ajax/edit.pug', import.meta.url)));
+ const library = new Fixture().libraries[0];
+ const snippet = library.records[0];
+ for (const [type, label] of [['code', 'Code'], ['rich_text', 'Rich text'], ['template', 'Text']]) {
+  snippet.content = { type: 'plain_text', text: '\n\n<text>&' };
+  const draft = { fields: { 'snippet-type': type, language: 'Elixir' } };
+  const form = JSDOM.fragment(edit({ libraries: [library], library, snippet, draft }));
+  const selected = type === 'template' ? 'plain_text' : type;
+  assert.equal(form.querySelector('#replace').value, snippet.content.text);
+  assert.equal(form.querySelector('#snippet-type').value, selected);
+  assert.equal(form.querySelector('#snippet-type-label').textContent, label);
+  assert.equal(form.querySelector('[aria-selected="true"]').dataset.snippetType, selected);
+  assert.equal(form.querySelector('#language-field').hidden, type !== 'code');
+  assert.equal(form.querySelector('#language').value, 'Elixir');
+ }
+});
+
+test('a native failure links to recovered edits and clears on the next resolved snapshot', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const dom = new JSDOM(shell, { runScripts: 'outside-only' });
+ try {
+  const update = source.slice(source.indexOf("  MobileApp.$('sync-failure').hidden"), source.indexOf("  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')"));
+  const bind = source.split('\n').find(line => line.includes("$('sync-failure').onclick"));
+  let opened;
+  dom.window.MobileApp = { $: id => dom.window.document.getElementById(id), showReview: async mode => { opened = mode; } };
+  dom.window.eval('window.update = state => {' + update + '};' + bind);
+  const button = dom.window.MobileApp.$('sync-failure');
+  dom.window.update({ last_failure: 'Save <failed>' });
+  assert.equal(button.hidden, false);
+  assert.match(button.textContent, /Save <failed>/);
+  button.click();
+  assert.equal(opened, 'recovery');
+  dom.window.update({ last_failure: null });
+  assert.equal(button.hidden, true);
+  assert.equal(button.querySelector('small').textContent, '');
  } finally { dom.window.close(); }
 });

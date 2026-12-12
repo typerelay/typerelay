@@ -10,7 +10,7 @@ let lastEditor;
 let lastSelection;
 let promptOpen = false;
 const confirmingKeys = new Set();
-const expansionEditors = new Set();
+const expansionEditors = new Map();
 const googleDocs = [location.origin, ...Array.from(location.ancestorOrigins || [])].includes('https://docs.google.com');
 
 const send = async message => { const response = await chrome.runtime.sendMessage(message); if (!response?.ok) throw new Error(response?.error || 'TypeRelay is unavailable'); return response.value; };
@@ -24,16 +24,21 @@ function editorFor(target) {
 }
 
 function selectionFor(editor) {
-	if (editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement) return { start: editor.selectionStart, end: editor.selectionEnd };
+	if (editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement) return { start: editor.selectionStart, end: editor.selectionEnd, direction: editor.selectionDirection };
 	const selection = editor.ownerDocument.getSelection();
 	return selection?.rangeCount && editor.contains(selection.anchorNode) ? selection.getRangeAt(0).cloneRange() : null;
 }
 
-function beforeCaret(editor) {
-	const saved = selectionFor(editor);
+function moved(saved, current) {
+	if (!current) return false;
+	if ('start' in saved) return saved.start !== current.start || saved.end !== current.end;
+	return !current.collapsed || saved.compareBoundaryPoints(Range.START_TO_START, current) !== 0;
+}
+
+function beforeCaret(editor, saved = selectionFor(editor)) {
 	if (!saved) return null;
 	if ('start' in saved) return saved.start === saved.end ? editor.value.slice(0, saved.start) : null;
-	if (!saved.collapsed) return null;
+	if (!saved.collapsed || !editor.contains(saved.startContainer)) return null;
 	// The matcher only reads the last 128 characters, so walk text nodes backwards from the caret instead of copying the whole field.
 	const container = saved.startContainer;
 	const walker = editor.ownerDocument.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
@@ -47,15 +52,15 @@ function beforeCaret(editor) {
 
 function restore(editor, saved) {
 	editor.focus();
-	if ('start' in saved) editor.setSelectionRange(saved.start, saved.end);
+	if ('start' in saved) editor.setSelectionRange(saved.start, saved.end, saved.direction);
 	else { const selection = editor.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(saved); }
 }
 
-function reinsertDelimiter(editor, saved, key) {
+function reinsertDelimiter(editor, saved, key, expected) {
 	if (!editor.isConnected || !saved || document.activeElement !== editor || !document.hasFocus()) return;
-	restore(editor, saved);
 	const text = key === ' ' ? ' ' : editor instanceof HTMLInputElement ? '' : '\n';
-	if (text && typeof document.execCommand === 'function') document.execCommand('insertText', false, text);
+	if (!text) return;
+	try { insert(editor, saved, expected, 0, { text }); } catch { /* A changed or unavailable field must stay untouched. */ }
 }
 
 async function notice(message) {
@@ -102,9 +107,23 @@ async function promptFields(fields, variables, editor) {
 function insert(editor, saved, expected, erase, rendered, rich) {
 	if (!editor.isConnected || !saved) throw new Error('The original field is no longer available');
 	if (rendered.cursor && editor instanceof HTMLInputElement && /[\r\n]/.test(rendered.text)) throw new Error('This single-line field cannot preserve the cursor position in multiline text. Use a textarea or Copy.');
+	if (expected && (editorFor(editor) !== editor || !beforeCaret(editor, saved)?.endsWith(expected))) throw new Error('The field changed; abbreviation left unchanged');
+	const current = expected && selectionFor(editor);
+	if (!current || !moved(saved, current)) return replaceSelection(editor, saved, expected, erase, rendered, rich);
+	// Live DOM ranges track edits. Text controls need offsets adjusted by the actual inserted length.
+	const length = editor.value?.length;
+	try {
+		replaceSelection(editor, saved, expected, erase, rendered, rich);
+		if ('start' in current) {
+			const adjust = offset => offset >= saved.start ? offset + editor.value.length - length : Math.min(offset, saved.start - erase);
+			current.start = adjust(current.start);
+			current.end = adjust(current.end);
+		}
+	} finally { if (document.activeElement === editor) restore(editor, current); }
+}
+
+function replaceSelection(editor, saved, expected, erase, rendered, rich) {
 	restore(editor, saved);
-	const before = beforeCaret(editor);
-	if (expected && (!before || !before.endsWith(expected))) throw new Error('The field changed; abbreviation left unchanged');
 	if (editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement) {
 		const start = editor.selectionStart;
 		const begin = erase ? start - erase : start;
@@ -117,7 +136,7 @@ function insert(editor, saved, expected, erase, rendered, rich) {
 	}
 	const selection = editor.ownerDocument.getSelection();
 	if (erase) { selection.collapseToEnd(); for (let index = 0; index < erase; index++) selection.modify('extend', 'backward', 'character'); }
-	if (expected && selection.toString() !== expected) { restore(editor, saved); throw new Error('The rich editor moved; abbreviation left unchanged'); }
+	if (erase && expected && selection.toString() !== expected) { restore(editor, saved); throw new Error('The rich editor moved; abbreviation left unchanged'); }
 	if (rich && rendered.html) {
 		// Chrome can insert the HTML but report failure when its final node is formatting whitespace.
 		if (!document.execCommand('insertHTML', false, rendered.html.trim())) { restore(editor, saved); throw new Error('This editor rejected formatted insertion'); }
@@ -142,7 +161,7 @@ async function expand(editor, saved, id, expected = '', erase = 0, match = null)
 	if (expected && (document.activeElement !== editor || !document.hasFocus())) throw new Error('The original field lost focus; abbreviation left unchanged');
 	const fields = preview.rendered.fields || [];
 	const values = fields.length ? await promptFields(fields, preview.rendered.variables, editor) : {};
-	if (values === null) { if (editor.isConnected && saved) restore(editor, saved); return; }
+	if (values === null) { if (editor.isConnected && saved) restore(editor, selectionFor(editor) || saved); return; }
 	const result = await prepare(values, false);
 	requireSupported(result.rendered);
 	if (expected && !fields.length && (document.activeElement !== editor || !document.hasFocus())) throw new Error('The original field lost focus; abbreviation left unchanged');
@@ -171,9 +190,11 @@ document.addEventListener('keyup', event => { if (event.isTrusted && confirmingK
 document.addEventListener('mouseup', event => { const editor = editorFor(event.target); if (editor) { lastEditor = editor; lastSelection = selectionFor(editor); } }, true);
 
 document.addEventListener('keydown', event => {
-	if (event.isTrusted && (confirmingKeys.has(event.code || event.key) || (expansionEditors.has(editorFor(event.target)) && !promptOpen && [' ', 'Enter'].includes(event.key)))) { confirmingKeys.add(event.code || event.key); event.preventDefault(); event.stopImmediatePropagation(); return; }
-	if (!event.isTrusted || ![' ', 'Enter'].includes(event.key) || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || promptOpen || Date.now() > ownedUntil) return;
+	if (!event.isTrusted || ![' ', 'Enter'].includes(event.key)) return;
 	const editor = editorFor(event.target);
+	const pending = expansionEditors.get(editor);
+	if (confirmingKeys.has(event.code || event.key) || (pending && !promptOpen && !moved(pending, selectionFor(editor)))) { confirmingKeys.add(event.code || event.key); event.preventDefault(); event.stopImmediatePropagation(); return; }
+	if (pending || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || promptOpen || Date.now() > ownedUntil) return;
 	if (!editor) return;
 	const before = beforeCaret(editor);
 	if (!before) return;
@@ -183,14 +204,14 @@ document.addEventListener('keydown', event => {
 	if (!item) return;
 	const saved = selectionFor(editor);
 	confirmingKeys.add(event.code || event.key);
-	expansionEditors.add(editor);
+	expansionEditors.set(editor, saved);
 	event.preventDefault();
 	event.stopImmediatePropagation();
 	void send({ type: 'match', before, prefix, triggers: [...new Set(items.filter(row => !row.abbreviation_collision).map(row => row.trigger).filter(Boolean))] }).then(result => {
 		if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 		if (!result || result.trigger !== item.trigger || result.erase !== match[0].length) throw new Error('Abbreviation changed');
 		return expand(editor, saved, item.id, match[0], result.erase, item);
-	}).catch(error => { reinsertDelimiter(editor, saved, event.key); notice(error.message); }).finally(() => { expansionEditors.delete(editor); });
+	}).catch(error => { reinsertDelimiter(editor, saved, event.key, match[0]); notice(error.message); }).finally(() => { expansionEditors.delete(editor); });
 }, true);
 
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {

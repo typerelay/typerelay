@@ -444,3 +444,19 @@ fn same_named_libraries_keep_distinct_editors_for_create_update_and_delete() {
     assert_eq!(db.records(&fixture.library).unwrap().len(), 1);
     assert_eq!(db.records(second).unwrap()[0]["state"], "trashed");
 }
+
+#[test]
+fn dismissal_only_removes_the_selected_recovery_and_its_linked_failure() {
+    let fixture = Fixture::new();
+    let db = Database::open(fixture.private.path()).unwrap();
+    let old = db.recover(&fixture.library, Some("snippet-one"), &json!({"text":"First"}), "First failure").unwrap();
+    fixture.edit(1, "New edit").unwrap();
+    db.record_failed_operation(&db.pending().unwrap()[0].1, "Rejected").unwrap();
+    let entries = fixture.call(json!({"action":"recovery"})).unwrap();
+    assert_eq!(entries[1]["reason"], "Rejected");
+    for _ in 0..2 { fixture.call(json!({"action":"dismiss_recovery","id":old})).unwrap(); }
+    assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["last_failure"], "Rejected");
+    assert_eq!(fixture.call(json!({"action":"recovery"})).unwrap(), json!([entries[1]]));
+    fixture.call(json!({"action":"dismiss_recovery","id":entries[1]["id"]})).unwrap();
+    assert!(fixture.call(json!({"action":"state"})).unwrap()["last_failure"].is_null());
+}
