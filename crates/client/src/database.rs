@@ -1293,7 +1293,12 @@ impl Database {
                     if location.as_deref().is_some_and(|location|location != id) { continue; }
                     let departed: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM departures WHERE library=?1 AND id=?2)", params![id,change["id"].as_str()], |row|row.get(0))?;
                     if departed { continue; }
-                    let old = self.records(id)?.into_iter().find(|record| record["id"] == change["id"]);
+                    let records = self.records(id)?;
+                    // A newer server row can claim the offline trigger before upload. Keep the
+                    // edit queued for conflict handling without making the projection invalid.
+                    if let Some(trigger) = change["value"]["trigger"].as_str().filter(|trigger| !trigger.is_empty())
+                        && records.iter().any(|row| row["state"] == "active" && row["id"] != change["id"] && row["trigger"] == trigger) { continue; }
+                    let old = records.into_iter().find(|record| record["id"] == change["id"]);
                     if old.as_ref().is_some_and(|record| record["state"] == "purged") { continue; }
                     if library["state"] != "active" || (old.as_ref().is_some_and(|record| record["state"] == "trashed") && !change["value"].is_null()) {
                         self.recover(id, change["id"].as_str(), &change["value"], "The library or snippet is no longer active")?; continue;
@@ -1917,6 +1922,22 @@ mod tests {
         db.apply(&json!({"tombstones":[{"library":file.id,"id":id,"revision":2}]}),None).unwrap();
         assert_eq!(db.personal(id).unwrap()["revision"],0);
         assert_eq!(db.snapshot().unwrap().len(),1);
+    }
+    #[test]
+    fn incoming_trigger_does_not_block_upload_of_a_pending_edit_in_the_same_library() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let row = |id: &str, trigger: &str| json!({"id":id,"trigger":trigger,"title":"","content":{"version":1,"type":"plain_text","text":"Server"},"revision":1,"state":"active","position":0});
+        let mut response = json!({"libraries":[{"_id":"shared","name":"Shared","revision":1,"state":"active","shared":true,"permissions":{"read":true,"edit":true},"records":[row("first","old")]}],"capabilities":{"personal_abbreviations":1},"personal_abbreviations":[{"snippet":"first","revision":1,"trigger":"mine"}]});
+        db.apply(&response, None).unwrap();
+        db.edit(&db.editor("Shared").unwrap(), Some(0), Some(Fixture::entry("taken", "Offline"))).unwrap();
+        let pending = db.pending().unwrap();
+        response["libraries"][0]["revision"] = json!(2);
+        response["libraries"][0]["records"].as_array_mut().unwrap().push(row("other", "taken"));
+        db.apply(&response, None).unwrap();
+        assert_eq!(db.snapshot().unwrap().len(), 2);
+        assert_eq!(db.pending().unwrap(), pending);
+        assert_eq!(pending[0].1["body"]["changes"][0]["value"]["content"]["text"], "Offline");
+        assert_eq!(db.record("shared", "first").unwrap().unwrap()["trigger"], "old");
     }
     #[test]
     fn shared_download_collisions_do_not_block_sync_and_an_override_can_disambiguate() {
