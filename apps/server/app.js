@@ -279,8 +279,8 @@ export class Server {
 		app.get('/api/v2/billing/fragments', async (req, res) => res.json(await Billing.fragments(req.ctx.account, req.ctx)));
 		app.post('/api/v2/billing/change/cancel', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-			await Billing.cancelChange(req.ctx.account, { version: req.body?.version });
-			res.json(await Billing.fragments(req.ctx.account, req.ctx));
+			const result = await Billing.cancelChange(req.ctx.account, { version: req.body?.version });
+			res.json({ ...result, ...await Billing.fragments(req.ctx.account, req.ctx) });
 		});
 		app.post('/api/v2/billing/checkout/cancel', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
@@ -294,7 +294,7 @@ export class Server {
 		});
 		app.get('/billing/cancel', (req, res) => res.redirect('/#settings-subscription'));
 		app.get('/api/v2/white-label', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.settings(req.ctx.account)); });
-		app.put('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.configure(req.ctx.account, req.body.hostname)); });
+		app.put('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.configure(req.ctx.account, req.body.hostname, { version: req.body.version })); });
 		app.post('/api/v2/white-label/domain/verify', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.verify(req.ctx.account)); });
 		app.post('/api/v2/white-label/domain/refresh', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.refresh(req.ctx.account)); });
 		app.delete('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.remove(req.ctx.account, { version: req.body?.version })); });
@@ -436,13 +436,13 @@ export class Server {
 		form.on('file', (name, file) => { if (file?.filepath) paths.add(file.filepath); });
 		const cleanup = () => Promise.allSettled([...paths].map(path => rm(path, { force: true })));
 		try {
-			const [, files] = await form.parse(req);
+			const [fields, files] = await form.parse(req);
 			for (const values of Object.values(files)) for (const value of (Array.isArray(values) ? values : [values])) if (value?.filepath) paths.add(value.filepath);
 			const names = Object.keys(files);
 			Support.assert(names.length === 1 && names[0] === 'file', 'Choose an image', 400);
 			const file = (Array.isArray(files.file) ? files.file : [files.file]).find(value => value?.filepath);
 			Support.assert(file, 'Choose an image', 400);
-			const settings = await WhiteLabel.upload(req.ctx.account, req.params.kind, file);
+			const settings = await WhiteLabel.upload(req.ctx.account, req.params.kind, file, fields.url?.[0]);
 			await cleanup();
 			Server.whiteLabelResult(res, settings);
 		} finally { await cleanup(); }

@@ -5,6 +5,7 @@ export class AdminUI {
 	static versions = new Map();
 	static deleted = new Set();
 	static polling = false;
+	static formVersion = 0;
 	static selectPanel(tab, updateHash = true) {
 		const group = tab.closest('[data-admin-panels]');
 		for (const item of group.querySelectorAll('[data-admin-panel]')) { const selected = item === tab; item.classList.toggle('active', selected); item.setAttribute('aria-selected', String(selected)); item.tabIndex = selected ? 0 : -1; }
@@ -82,6 +83,7 @@ export class AdminUI {
 		if (!form.matches('[data-admin-login], [data-admin-account], [data-admin-template], [data-admin-settings]')) return;
 		event.preventDefault();
 		const body = Object.fromEntries(new FormData(form));
+		const version = AdminUI.formVersion;
 		await AdminUI.busy(event.submitter, async () => {
 			if (form.hasAttribute('data-admin-login')) { const result = await AdminUI.request('/admin/login', 'POST', body); location.assign(result.redirect); return; }
 			if (form.hasAttribute('data-admin-account')) {
@@ -89,13 +91,14 @@ export class AdminUI {
 				if (id) { body.revision = Number(body.revision); body.is_active = body.is_active === 'true'; body.override = { plan: body.override_plan || null, limits: Object.fromEntries(['people', 'snippets', 'libraries', 'machines'].map(key => [key, body['limit_' + key] === '' ? null : Number(body['limit_' + key])])) }; }
 				else body.send_signup_email = body.send_signup_email === 'on';
 				const result = await AdminUI.request('/admin/api/accounts' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', body);
-				AdminUI.update(result); AdminUI.modal().hide();
+				AdminUI.update(result);
+				if (version === AdminUI.formVersion && form.isConnected) AdminUI.modal().hide();
 				if (!id && AdminUI.matches(result.account)) { const total = document.getElementById('account-total'); if (total) total.textContent = Number(total.textContent) + 1; }
 				if (result.warnings?.length) await Swal.fire({ icon: 'warning', title: 'Account created', text: result.warnings.join(' ') }); else AdminUI.toast('Account saved');
 			} else if (form.hasAttribute('data-admin-template')) {
 				const result = await AdminUI.request('/admin/api/email-templates/' + form.dataset.adminTemplate, 'PUT', body);
 				AdminUI.templateSaved(form, result.template || body);
-				if (form.closest('#admin-modal')) AdminUI.modal().hide();
+				if (version === AdminUI.formVersion && form.closest('#admin-modal')) AdminUI.modal().hide();
 				AdminUI.toast('Template saved');
 			} else {
 				const section = form.dataset.adminSettings;
@@ -111,7 +114,16 @@ export class AdminUI {
 		const button = event.target.closest('button'); if (!button) return;
 		if (button.dataset.adminPanel) AdminUI.selectPanel(button);
 		else if (button.hasAttribute('data-copy-password')) await AdminUI.busy(button, async () => PasswordField.copy(button.form.elements.password, button.form.querySelector('[data-password-status]'), () => AdminUI.toast('Password copied')));
-		else if (button.dataset.adminForm) await AdminUI.busy(button, async () => { document.getElementById('admin-modal-body').innerHTML = await AdminUI.request(button.dataset.adminForm); document.getElementById('admin-modal-title').textContent = button.dataset.adminForm.includes('email-templates') ? 'Email template' : button.dataset.adminForm.includes('/new/') ? 'Create account' : 'Account details'; AdminUI.modal().show(); });
+		else if (button.dataset.adminForm) await AdminUI.busy(button, async () => {
+			const version = ++AdminUI.formVersion;
+			let html;
+			try { html = await AdminUI.request(button.dataset.adminForm); }
+			catch (error) { if (version === AdminUI.formVersion) throw error; return; }
+			if (version !== AdminUI.formVersion) return;
+			document.getElementById('admin-modal-body').innerHTML = html;
+			document.getElementById('admin-modal-title').textContent = button.dataset.adminForm.includes('email-templates') ? 'Email template' : button.dataset.adminForm.includes('/new/') ? 'Create account' : 'Account details';
+			AdminUI.modal().show();
+		});
 		else if (button.hasAttribute('data-admin-logout')) await AdminUI.busy(button, async () => { const result = await AdminUI.request('/admin/logout', 'POST', {}); location.assign(result.redirect); });
 		else if (button.dataset.adminDelete) await AdminUI.busy(button, async () => {
 			const id = button.dataset.adminDelete; const { account } = await AdminUI.request('/admin/api/accounts/' + id);
@@ -128,7 +140,10 @@ export class AdminUI {
 		else if (button.dataset.templatePreview) await AdminUI.busy(button, async () => { const result = await AdminUI.request('/admin/api/email-templates/' + button.dataset.templatePreview + '/preview', 'POST', Object.fromEntries(new FormData(button.form))); const frame = button.form.querySelector('[data-template-preview-frame]'); frame.srcdoc = result.preview_html; frame.hidden = false; button.form.querySelector('[data-template-preview-output]').textContent = result.subject + '\n\n' + result.text; });
 		else if (button.dataset.templateTest) await AdminUI.busy(button, async () => { await AdminUI.request('/admin/api/email-templates/' + button.dataset.templateTest + '/test', 'POST', { email: button.form.elements.test_email.value }); AdminUI.toast('Test email sent'); });
 	}
-	static start() { document.addEventListener('submit', AdminUI.submit); document.addEventListener('click', AdminUI.click); document.addEventListener('keydown', AdminUI.panelKeys); window.addEventListener('hashchange', AdminUI.restorePanel); AdminUI.restorePanel(); if (document.getElementById('admin-accounts')) setInterval(AdminUI.poll, 3000); }
+	static start() {
+		document.getElementById('admin-modal')?.addEventListener('hide.bs.modal', () => AdminUI.formVersion++);
+		document.addEventListener('submit', AdminUI.submit); document.addEventListener('click', AdminUI.click); document.addEventListener('keydown', AdminUI.panelKeys); window.addEventListener('hashchange', AdminUI.restorePanel); AdminUI.restorePanel(); if (document.getElementById('admin-accounts')) setInterval(AdminUI.poll, 3000);
+	}
 }
 AdminUI.start();
 if (document.querySelector('[data-ai-settings]')) { AdminUI.ai = new AiClient({ admin: true, request: (path, method, body) => AdminUI.request('/admin/api/ai' + path, method, body), identity: () => 'installation:' + location.origin, notify: (message, icon = 'success') => Swal.fire({ toast: true, icon, title: message, timer: 4000, showConfirmButton: false }), manage: () => {} }); AdminUI.ai.loadSettings(document.querySelector('[data-ai-settings]')).catch(error => AdminUI.toast(error.message)); }

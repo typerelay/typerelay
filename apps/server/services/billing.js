@@ -575,6 +575,7 @@ export class Billing {
 	}
 
 	static async finishChange(account, scheduled, stripe) {
+		const changed = { canceled: false, warning: 'The schedule changed in Stripe. We did not cancel it. Review it in Stripe.' };
 		let request = scheduled.request;
 		const lock = { _id: account._id };
 		if (request) lock['billing.scheduled_change.request.key'] = request.key;
@@ -587,7 +588,7 @@ export class Billing {
 			schedule = await Billing.createChangeSchedule(request, stripe);
 			if (!schedule) {
 				await Account.updateOne(lock, { $set: { 'billing.scheduled_change': null } });
-				if (scheduled.cancel_requested) return { canceled: true };
+				if (scheduled.cancel_requested) return changed;
 				throw Billing.error(409, 'Another Stripe schedule is attached to this subscription', 'billing_change_scheduled');
 			}
 		}
@@ -608,7 +609,8 @@ export class Billing {
 		if (!stored || finished || scheduled.cancel_requested || external) {
 			if (!finished && !external) await stripe.subscriptionSchedules.release(id, {}, { idempotencyKey: 'release-' + (request?.key || id) });
 			await Account.updateOne(lock, { $set: { 'billing.scheduled_change': null } });
-			if (external && !scheduled.cancel_requested) throw Billing.error(409, 'The schedule was changed in Stripe. Review it there.', 'billing_change_scheduled');
+			if (external && scheduled.cancel_requested) return changed;
+			if (external) throw Billing.error(409, 'The schedule was changed in Stripe. Review it there.', 'billing_change_scheduled');
 			return { canceled: true };
 		}
 		if (!request) {
@@ -669,8 +671,7 @@ export class Billing {
 		const lock = scheduled.request ? { 'billing.scheduled_change.request.key': scheduled.request.key } : { 'billing.scheduled_change.schedule_id': scheduled.schedule_id };
 		const result = await Account.updateOne({ _id: account._id, ...lock }, { $set: { 'billing.scheduled_change.cancel_requested': true, 'billing.scheduled_change.pending': true, 'billing.scheduled_change.next_attempt_at': new Date(Date.now() + 300000) } });
 		if (!result.matchedCount) throw Billing.error(409, 'Scheduled change updated. Refresh and review it again.', 'billing_changed');
-		await Billing.finishChange(account, { ...scheduled, cancel_requested: true }, options.stripe || Billing.stripe());
-		return { canceled: true };
+		return Billing.finishChange(account, { ...scheduled, cancel_requested: true }, options.stripe || Billing.stripe());
 	}
 
 	static async retryScheduledChanges(now = new Date(), options = {}) {

@@ -363,7 +363,7 @@ class TypeRelay {
 	async whiteLabelUpload(input) {
 		const button = input;
 		button.disabled = true;
-		try { const data = new FormData(); data.append('file', input.files[0]); this.applyWhiteLabel(await this.upload('white-label/assets/' + input.dataset.whiteLabelFile, data)); this.toast('Brand asset saved'); } finally { button.disabled = false; }
+		try { const data = new FormData(); data.append('file', input.files[0]); data.append('url', input.dataset.url); this.applyWhiteLabel(await this.upload('white-label/assets/' + input.dataset.whiteLabelFile, data)); this.toast('Brand asset saved'); } finally { button.disabled = false; }
 	}
 	async tokens() {
 		await this.rows('access-tokens', 'data-access-token', '#access-tokens', 'tokensVersion');
@@ -599,7 +599,7 @@ class TypeRelay {
 				else { this.applyBilling(result); this.toast('Change scheduled'); }
 				return;
 			}
-			if (form.id === 'white-label-domain-form') { await this.whiteLabelRequest('white-label/domain', 'PUT', { hostname: data.get('hostname') }); this.toast('Domain saved'); return; }
+			if (form.id === 'white-label-domain-form') { await this.whiteLabelRequest('white-label/domain', 'PUT', { hostname: data.get('hostname'), version: form.dataset.version }); this.toast('Domain saved'); return; }
 			if (form.id === 'login') { await this.request('/auth/login', 'POST', { email: data.get('email') }); document.querySelector('#magic-link-form').classList.add('d-none'); document.querySelector('#magic-link-sent').classList.remove('d-none'); }
 			if (form.id === 'access-token-form') { ++this.tokensVersion; const row = await this.request('access-tokens', 'POST', { name: form.elements.name.value }); ++this.tokensVersion; this.update('[data-access-token="' + row.id + '"]', '#access-tokens', row.html); document.querySelector('#access-token-secret').replaceChildren(this.fragment(row.secret_html)); form.reset(); return; }
 			if (form.id === 'oauth-client-form') { ++this.oauthClientsVersion; const row = await this.request('oauth/clients', 'POST', { client_name: data.get('client_name'), client_uri: data.get('client_uri') || undefined, redirect_uris: String(data.get('redirect_uris')).split(/\n|,/).map(value => value.trim()).filter(Boolean), token_endpoint_auth_method: data.get('token_endpoint_auth_method') }); ++this.oauthClientsVersion; this.update('[data-oauth-client="' + row.id + '"]', '#oauth-clients', row.html, document.querySelector('#oauth-clients').firstElementChild); document.querySelector('#oauth-client-secret').replaceChildren(...(row.secret_html ? [this.fragment(row.secret_html)] : [])); form.reset(); return; }
@@ -750,7 +750,16 @@ class TypeRelay {
 		if (button.hasAttribute('data-billing-portal')) { button.disabled = true; try { location.assign((await this.request('billing/portal', 'POST', {})).url); } finally { button.disabled = false; } return; }
 		if (button.hasAttribute('data-cancel-checkout')) { button.closest('[data-billing-checkout]').hidden = true; return; }
 		if (button.hasAttribute('data-cancel-pending-checkout') && await this.confirm('Cancel the open checkout?')) { button.disabled = true; try { this.applyBilling(await this.request('billing/checkout/cancel', 'POST', { version: button.dataset.cancelPendingCheckout })); this.toast('Checkout canceled'); } finally { button.disabled = false; } return; }
-		if (button.hasAttribute('data-cancel-billing-change') && await this.confirm('Cancel the scheduled subscription change?')) { button.disabled = true; try { this.applyBilling(await this.request('billing/change/cancel', 'POST', { version: button.dataset.cancelBillingChange })); this.toast('Scheduled change canceled'); } finally { button.disabled = false; } return; }
+		if (button.hasAttribute('data-cancel-billing-change') && await this.confirm('Cancel the scheduled subscription change?')) {
+			button.disabled = true;
+			try {
+				const result = await this.request('billing/change/cancel', 'POST', { version: button.dataset.cancelBillingChange });
+				this.applyBilling(result);
+				if (result.warning) this.toast(result.warning, 'warning');
+				else this.toast('Scheduled change canceled');
+			} finally { button.disabled = false; }
+			return;
+		}
 		if (button.dataset.whiteLabelDelete && await this.confirm('Remove this brand asset?')) { await this.whiteLabelRequest('white-label/assets/' + button.dataset.whiteLabelDelete, 'DELETE', { url: button.dataset.url }, button); return; }
 		if (button.hasAttribute('data-white-label-verify')) { await this.whiteLabelRequest('white-label/domain/verify', 'POST', {}, button); this.toast('Domain verification started'); return; }
 		if (button.hasAttribute('data-white-label-refresh')) { await this.whiteLabelRequest('white-label/domain/refresh', 'POST', {}, button); return; }

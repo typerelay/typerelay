@@ -4,13 +4,17 @@ import { Account } from '../model/index.js';
 import { AccountAccess } from '../services/account_access.js';
 import { WhiteLabel } from '../services/white_label.js';
 
-test('a stale domain removal cannot release a replacement claim on the same hostname', async t => {
+test('a stale domain replacement or removal cannot release a replacement claim on the same hostname', async t => {
 	const account = { _id: 'owner', white_label: WhiteLabel.domainState('portal.example.test') };
 	const reviewed = WhiteLabel.domainSettings(account);
 	assert.doesNotMatch(JSON.stringify(reviewed), new RegExp(account.white_label.claim_token));
 	t.mock.method(WhiteLabel, 'mutation', async (_, action) => action({ ...account, white_label: WhiteLabel.domainState(account.white_label.hostname) }));
 	t.mock.method(WhiteLabel, 'releaseHostname', () => assert.fail('replacement released'));
-	for (const version of [undefined, reviewed.domain_version]) await assert.rejects(WhiteLabel.remove(account._id, { version }), error => error.status === 409 && error.code === 'domain_changed');
+	t.mock.method(WhiteLabel, 'claimed', () => assert.fail('stale replacement checked ownership'));
+	for (const version of [undefined, reviewed.domain_version]) {
+		await assert.rejects(WhiteLabel.remove(account._id, { version }), error => error.status === 409 && error.code === 'domain_changed');
+		await assert.rejects(WhiteLabel.configure(account._id, 'other.example.test', { version }), error => error.status === 409 && error.code === 'domain_changed');
+	}
 	await assert.rejects(WhiteLabel.configure(account._id, ''), error => error.code === 'hostname_invalid');
 });
 
