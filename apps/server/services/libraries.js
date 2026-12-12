@@ -128,8 +128,8 @@ export class Libraries {
 		Support.assert(includeTrash || library.state === 'active', 'Library not found', 404);
 		return (await Libraries.personalize(ctx, [await Libraries.hydrate(library, session)], session))[0];
 	}
-	static async editable(ctx) {
-		const libraries = await Library.find({ account: ctx.account, state: 'active' }).select('name shared account creator state editable members groups').lean();
+	static async editable(ctx, session = null) {
+		const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: 'active' }).select('name shared account creator state editable members groups revision').session(session).lean(), session);
 		return libraries.filter(item => Support.access(ctx, item).edit);
 	}
 	static async list(ctx, session) {
@@ -412,7 +412,11 @@ export class Libraries {
 		await Libraries.validateVisible(ctx, session, libraries.flatMap(library => library.snippets.map(entry => entry.id)));
 		return { libraries, import_summary: { imported: body.selected.length, skipped: preview.warnings || [], renamed } };
 	}
+	static checkSources(body) {
+		Support.assert(body.yaml === undefined || body.snippets === undefined, 'Supply either yaml or snippets');
+	}
 	static async create(ctx, body, session) {
+		Libraries.checkSources(body);
 		const sourceEntries = body[Libraries.preparedYaml] || (body.yaml !== undefined ? (await Yaml.run(body.yaml)).matches : (body.snippets || []));
 		const entries=[];for(const entry of sourceEntries)entries.push(await Libraries.prepared(ctx,entry,session));
 		Libraries.librarySize(await Libraries.validate(entries, ctx, session));
@@ -457,6 +461,7 @@ export class Libraries {
 	// Fetch remote and embedded images before the transaction locks the account.
 	static async stage(ctx, input, budget = Assets.budget()) {
 		if (!input || typeof input !== 'object') return;
+		Libraries.checkSources(input);
 		const prepare = async value => { if (value?.content?.type === 'rich_text' || value?.type === 'rich_text') { delete value[Libraries.preparedEntry]; value[Libraries.preparedEntry] = await Libraries.prepared(ctx, value, null, budget); } };
 		if (input.yaml !== undefined) input[Libraries.preparedYaml] = (await Yaml.run(input.yaml)).matches;
 		for (const entry of input[Libraries.preparedYaml] || (Array.isArray(input.snippets) ? input.snippets : [])) await prepare(entry);
@@ -475,22 +480,47 @@ export class Libraries {
 		Support.assert(!hasTabLibrary, 'Update TypeRelay to a version that supports Tab keypress snippets (desktop 1.4.2 or later), then sync again.', 412);
 	}
 
+	static mutateV2(req, action, options = {}) {
+		const v2 = { method: req.method, route: req.route.path, params: req.params };
+		return Libraries.mutate(req.ctx, req.body.operation_id, req.body, action, { ...options, input: req.body, v2 });
+	}
+	// Older v2 receipts hashed only the payload. Check the target and operation recorded in the result as well.
+	static legacyReceipt({ route, params }, body, prior) {
+		const result = prior.result;
+		const payload = route === '/api/v2/snippets/:id/personal-abbreviation' ? { ...body, snippet: params.id } : body;
+		if (result.api_scope || prior.fingerprint !== Support.hash(JSON.stringify(payload))) return false;
+		switch (route) {
+			case '/api/v2/libraries': return !!result.library_id && !result.conflicts && !result.resolved && !result.affected;
+			case '/api/v2/libraries/:id': return !!result.library_id && Support.equal(result.library_id, params.id) && !result.conflicts && !result.resolved && !!result.affected === (body.deleted === true);
+			case '/api/v2/libraries/:id/snippets': return Support.equal(result.library_id, params.id) && !!result.conflicts && !result.resolved;
+			case '/api/v2/snippets/:id/personal-abbreviation': return result.personal_snippet === params.id;
+			case '/api/v2/conflicts/:id': return result.resolved === params.id;
+			case '/api/v2/team/members/:id': return result.member === params.id;
+			case '/api/v2/team/groups/:id': return result.deleted === params.id || (!!result.group && Support.equal(result.group._id, params.id));
+			case '/api/v2/team/groups': return !!result.group;
+			case '/api/v2/team/accept': return !!result.account;
+			case '/api/v2/import/:format': return !!result.import_summary;
+			case '/api/v2/snippets/batch': return !!result.moved;
+			case '/api/v2/trash/action': return !!result.affected && !!(result.library_id || result.purged);
+			case '/api/v2/trash/empty': return !!result.affected && !result.library_id && !result.purged;
+			default: return false;
+		}
+	}
 	static async mutate(ctx, operation, body, action, options = {}) {
 		Support.assert(typeof operation === 'string' && /^[a-zA-Z0-9_-]{16,128}$/.test(operation), 'Stable operation ID required');
-		const fingerprint = Support.hash(JSON.stringify(body));
-		const replay = await Operation.findOne({ account: ctx.account, user: ctx.user, operation, ...Libraries.live() }).select('fingerprint').lean();
-		if (replay) Support.assert(replay.fingerprint === fingerprint, 'Operation ID already used with different content', 409);
+		const fingerprint = Support.hash(JSON.stringify(options.v2 ? { ...options.v2, body } : body));
+		const replay = await Operation.exists({ account: ctx.account, user: ctx.user, operation, ...Libraries.live() });
 		if (!replay) {
 			const input = options.input ?? body?.body ?? body;
 			const budget = Assets.budget();
-			const format = body?.operation === 'commit_import' ? body.params.format : options.format;
+			const format = !options.v2 && body?.operation === 'commit_import' ? body.params.format : options.format;
 			if (format) {
 				const preview = await Libraries.previewImport(format, input);
 				const selected = Libraries.importSelection(preview, input);
 				for (const [index, entry] of preview.entries.entries()) if (selected.has(entry.key) && !entry.error) preview.entries[index] = await Libraries.prepared(ctx, entry, null, budget);
 				input[Libraries.importPreview] = preview;
 			}
-			const conflictId = body?.operation === 'resolve_conflict' ? body.params.id : options.conflict;
+			const conflictId = !options.v2 && body?.operation === 'resolve_conflict' ? body.params.id : options.conflict;
 			if (conflictId && input.choice === 'local') {
 				const conflict = await Conflict.findOne({ _id: Support.id(conflictId), account: ctx.account, resolved: false }).lean();
 				if (conflict) { await Libraries.get(ctx, String(conflict.library), null, true); input[Libraries.conflictValue] = await Libraries.prepared(ctx, conflict.local); }
@@ -507,7 +537,10 @@ export class Libraries {
 			// An expired receipt can outlive its TTL by a minute; the same ID then starts a new operation.
 			if (prior?.expires <= new Date()) { await Operation.deleteOne({ _id: prior._id }, { session }); prior = null; }
 			if (prior) {
-				Support.assert(prior.fingerprint === fingerprint, 'Operation ID already used with different content', 409);
+				if (prior.fingerprint !== fingerprint) {
+					Support.assert(options.v2 && Libraries.legacyReceipt(options.v2, body, prior), 'Operation ID already used with different content', 409);
+					await Operation.updateOne({ _id: prior._id }, { $set: { fingerprint } }, { session });
+				}
 				result = await Libraries.receipt(ctx, prior.result, session);
 				Libraries.assertTabCompatibility(requested, result);
 				return;

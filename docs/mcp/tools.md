@@ -13,7 +13,7 @@ Start with library discovery and snippet search when an assistant needs approved
 
 For edits, use the current library and snippet revisions required by the operation. Save an operation ID with the exact intended mutation before sending it. A timeout does not prove that the edit failed; an identical retry must reuse the original ID. Read [API workflows](../api/workflows) for the sequence and conflict handling.
 
-Use `resolve_conflict` with the `base_library` ID and `base_revision` shown during review. If the library changes, fetch the current snippet and ask the user to review it again.
+Use `list_conflicts` to review the current `server` snippet alongside `local` and `base`. Any of these values can be `null`. Pass the reviewed row’s `library` as `base_library` and its `base_revision` to `resolve_conflict`. If the library changes, list the conflicts again and ask the user to review the latest version.
 
 When `preview_import` returns `trigger_error`, correct the abbreviation or clear it before sending that entry to `commit_import`.
 

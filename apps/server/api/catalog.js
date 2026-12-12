@@ -26,7 +26,7 @@ export const operations = [
 	['get', '/team', 'get_team', 'team:read', 'Team', 'List team and groups', false],
 	['post', '/team/groups', 'create_group', 'team:write', 'Team', 'Create group', false],
 	['patch', '/team/groups/:id', 'update_group', 'team:write', 'Team', 'Update or remove group', false],
-	['patch', '/team/members/:id', 'update_member', 'team:write', 'Team', 'Change role or remove member', false],
+	['patch', '/team/members/:id', 'update_member', 'team:write', 'Team', 'Change a member’s role or omit role to remove them', false],
 	['get', '/devices', 'list_devices', 'devices:read', 'Devices', 'List own connected devices', false],
 	['delete', '/devices/:id', 'revoke_device', 'devices:write', 'Devices', 'Revoke own device', false],
 ].map(([method, path, id, scope, tag, summary, mcp = true]) => ({ method, path, id, scope, tag, summary, mcp, mutation: method !== 'get' && id !== 'preview_import' }));

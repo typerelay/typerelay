@@ -45,6 +45,26 @@ before(async () => {
 });
 after(async () => { await TestDatabase.drop(mongoose.connection, 'typerelay_sync_test'); await mongoose.disconnect(); });
 
+test('v2 receipts bind the request to its route and target, including body-only legacy retries', async () => {
+	const ctx = Fixture.owner;
+	const id = new mongoose.Types.ObjectId().toString();
+	const other = new mongoose.Types.ObjectId().toString();
+	const req = { ctx, method: 'PATCH', route: { path: '/api/v2/team/members/:id' }, params: { id }, body: { operation_id: randomUUID(), role: 'member' } };
+	const stored = { member: id, role: 'member' };
+	const duplicate = () => assert.fail('retried the action');
+	for (const legacy of [false, true]) {
+		req.body.operation_id = randomUUID();
+		if (legacy) await Libraries.mutate(ctx, req.body.operation_id, req.body, () => stored);
+		else await Libraries.mutateV2(req, () => stored);
+		await assert.rejects(Libraries.mutateV2({ ...req, params: { id: other } }, duplicate), { status: 409 });
+		await assert.rejects(Libraries.mutateV2({ ...req, route: { path: '/api/v2/team/groups/:id' } }, duplicate), { status: 409 });
+		await assert.rejects(Libraries.mutateV2({ ...req, body: { ...req.body, role: 'admin' } }, duplicate), { status: 409 });
+		assert.deepEqual(await Libraries.mutateV2(req, duplicate), stored);
+		assert.deepEqual(await Libraries.mutateV2(req, duplicate), stored);
+		await assert.rejects(Libraries.mutateV2({ ...req, method: 'POST' }, duplicate), { status: 409 });
+	}
+});
+
 test('editing legacy snippets updates sort order while unchanged saves and retries preserve timestamps', async () => {
 	let { library } = await Fixture.create(Fixture.owner);
 	await Snippet.updateMany({ library: library._id }, { $unset: { createdAt: 1, updatedAt: 1 } }, { timestamps: false });

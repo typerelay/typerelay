@@ -304,13 +304,13 @@ export class Server {
 			Libraries.assertTabCompatibility(req.ctx, result);
 			res.json(result);
 		});
-		app.post('/api/v2/snippets/batch', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.batch(ctx, req.body, session))));
+		app.post('/api/v2/snippets/batch', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.batch(ctx, req.body, session))));
 		app.get('/api/v2/trash', async (req, res) => {
 			const items = await Libraries.trash(req.ctx);
 			res.render('ajax/trash', { items }, (error, html) => { if (error) return res.status(500).json({ error: 'Could not render Trash' }); res.json({ items, html }); });
 		});
-		app.post('/api/v2/trash/action', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.trashAction(ctx, req.body.target, req.body.action, session))));
-		app.post('/api/v2/trash/empty', async (req, res) => res.json(await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.empty(ctx, req.body.targets, session))));
+		app.post('/api/v2/trash/action', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.trashAction(ctx, req.body.target, req.body.action, session))));
+		app.post('/api/v2/trash/empty', async (req, res) => res.json(await Libraries.mutateV2(req, (ctx, session) => Libraries.empty(ctx, req.body.targets, session))));
 		app.get('/api/v2/libraries/:id/export', async (req, res) => {
 			const library = await Libraries.get(req.ctx, req.params.id);
 			const output = await Yaml.export(library.snippets.map(Libraries.exportEntry));
@@ -341,13 +341,13 @@ export class Server {
 		});
 		app.post('/api/v2/import/:format/preview', uploadLimit, async (req, res) => { const preview = await Libraries.previewImport(req.params.format, req.body); res.json({ ...preview, html: Support.render('./views/ajax/snippetslab.pug', preview) }); });
 		app.post('/api/v2/import/preview', uploadLimit, async (req, res) => res.json(await Yaml.run(req.body.yaml)));
-		app.post('/api/v2/import/:format', uploadLimit, async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.commitImport(ctx, req.params.format, req.body, session), { format: req.params.format })));
-		app.post('/api/v2/libraries', bulkCreateLimit, async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, async (ctx, session) => ({ library: await Libraries.create(ctx, req.body, session) }))));
-		app.patch('/api/v2/libraries/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.settings(ctx, req.params.id, req.body, session))));
-		app.post('/api/v2/libraries/:id/snippets', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.upload(ctx, req.params.id, req.body, session))));
+		app.post('/api/v2/import/:format', uploadLimit, async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.commitImport(ctx, req.params.format, req.body, session), { format: req.params.format })));
+		app.post('/api/v2/libraries', bulkCreateLimit, async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, async (ctx, session) => ({ library: await Libraries.create(ctx, req.body, session) }))));
+		app.patch('/api/v2/libraries/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.settings(ctx, req.params.id, req.body, session))));
+		app.post('/api/v2/libraries/:id/snippets', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.upload(ctx, req.params.id, req.body, session))));
 		app.get('/api/v2/personal-abbreviations', async (req, res) => res.json(await Server.personalPresentation(req.ctx)));
 		app.post('/api/v2/snippets/:id/personal-abbreviation', async (req, res) => {
-			const result = await Libraries.mutate(req.ctx, req.body.operation_id, { ...req.body, snippet: req.params.id }, (ctx, session) => Libraries.personal(ctx, req.params.id, req.body, session));
+			const result = await Libraries.mutateV2(req, (ctx, session) => Libraries.personal(ctx, req.params.id, req.body, session));
 			res.json(req.ctx.tabActions === false ? result : { ...result, ...await Server.personalPresentation(req.ctx) });
 		});
 		app.get('/api/v2/sync', async (req, res) => {
@@ -355,15 +355,15 @@ export class Server {
 			Libraries.assertTabCompatibility(req.ctx, result);
 			res.json({ ...result, statistics_identity: { account: req.ctx.account, user: req.ctx.user, device: req.ctx.device || null } });
 		});
-		app.post('/api/v2/conflicts/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.resolve(ctx, req.params.id, req.body, session), { conflict: req.params.id })));
+		app.post('/api/v2/conflicts/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.resolve(ctx, req.params.id, req.body, session), { conflict: req.params.id })));
 		app.get('/api/v2/team', async (req, res) => res.json(await Team.list(req.ctx)));
 		app.post('/api/v2/team/members', async (req, res) => { const result = await Team.add(req.ctx, req.body); res.json({ ...result, html: Support.render('./views/ajax/member.pug', { member: result.member, ctx: req.ctx, viewerAvatarStyle: (await User.findById(req.ctx.user).select('avatar_style').lean()).avatar_style }) }); });
 		app.post('/api/v2/team/invitations', async (req, res) => res.json(await Team.invite(req.ctx, req.body.email)));
 		app.delete('/api/v2/team/invitations/:id', async (req, res) => { await Team.adminWrite(req.ctx, session => Ticket.deleteOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite' }, { session })); res.json({ deleted: req.params.id }); });
-		app.post('/api/v2/team/accept', async (req, res) => { Support.assert(req.ctx.sso_revision == null, 'Sign in with password, Magic Link or passkey to accept account invitations', 403); res.json(await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.accept(ctx, req.body.token, session))); });
-		app.patch('/api/v2/team/members/:id', async (req, res) => res.json(await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.member(ctx, req.params.id, req.body, session))));
-		app.post('/api/v2/team/groups', async (req, res) => { const result = await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.group(ctx, null, req.body, session)); const team = await Team.list(req.ctx); res.json({ ...result, html: Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }) }); });
-		app.patch('/api/v2/team/groups/:id', async (req, res) => { const result = await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.group(ctx, req.params.id, req.body, session)); if (result.group) { const team = await Team.list(req.ctx); result.html = Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }); } res.json(result); });
+		app.post('/api/v2/team/accept', async (req, res) => { Support.assert(req.ctx.sso_revision == null, 'Sign in with password, Magic Link or passkey to accept account invitations', 403); res.json(await Libraries.mutateV2(req, (ctx, session) => Team.accept(ctx, req.body.token, session))); });
+		app.patch('/api/v2/team/members/:id', async (req, res) => res.json(await Libraries.mutateV2(req, (ctx, session) => Team.member(ctx, req.params.id, req.body, session))));
+		app.post('/api/v2/team/groups', async (req, res) => { const result = await Libraries.mutateV2(req, (ctx, session) => Team.group(ctx, null, req.body, session)); const team = await Team.list(req.ctx); res.json({ ...result, html: Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }) }); });
+		app.patch('/api/v2/team/groups/:id', async (req, res) => { const result = await Libraries.mutateV2(req, (ctx, session) => Team.group(ctx, req.params.id, req.body, session)); if (result.group) { const team = await Team.list(req.ctx); result.html = Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }); } res.json(result); });
 		app.delete('/api/v2/connection', async (req, res) => { Support.assert(req.ctx.device, 'Device authentication required', 401); await Device.updateOne({ _id: req.ctx.device, user: req.ctx.user, account: req.ctx.account }, { $set: { revoked: true } }); res.json({ disconnected: true }); });
 		app.get('/api/v2/devices', async (req, res) => res.json(await Device.find({ account: req.ctx.account, user: req.ctx.user, revoked: false }).select('_id name client_type os createdAt last_active').lean()));
 		app.delete('/api/v2/devices/:id', async (req, res) => { await Device.updateOne({ _id: Support.id(req.params.id), account: req.ctx.account, user: req.ctx.user }, { $set: { revoked: true } }); res.json({ deleted: req.params.id }); });

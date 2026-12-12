@@ -38,7 +38,7 @@ export class TypeRelayMcp {
 		permanently_delete_trash_items: 'Permanently delete only an explicit selection of Typerelay Trash items using each type, ID, library and current revision. Requires manage permission and trash:purge scope. Cannot be undone; does not implicitly empty all Trash.',
 		list_libraries: 'List libraries accessible to the connected TypeRelay account with current revisions and read, edit and manage permissions. Use returned IDs to select a library; page using next_cursor.',
 		get_library: 'Read metadata for one accessible TypeRelay library by ID, including revision, sharing grants and permissions. Use list_snippets to read its active snippets.',
-		create_library: 'Create a new private TypeRelay library with a name and optional snippets or YAML. Does not publish or share the library.',
+		create_library: 'Create a new private TypeRelay library with a name. Optionally supply either snippets or YAML. Does not publish or share the library.',
 		update_library: 'Rename a TypeRelay library or change its sharing and edit permissions for specified members or groups. Requires manage permission and the current library revision.',
 		list_snippets: 'List active snippets in one accessible TypeRelay library, including saved content and snippet revisions. Page using next_cursor.',
 		get_snippet: 'Read the saved content of one accessible TypeRelay snippet using both its library ID and snippet ID.',
@@ -54,7 +54,7 @@ export class TypeRelayMcp {
 		change_trash: 'Move one explicit TypeRelay library or snippet to Trash, or restore a trashed item, using its type, ID, library and current revision. Trash expires after 30 days; this tool does not permanently purge.',
 		purge_item: 'Permanently remove one explicit trashed TypeRelay library or snippet using its current revision. Requires manage permission and trash:purge scope. This cannot be undone.',
 		empty_trash: 'Permanently remove only an explicit selection of trashed TypeRelay items with their current revisions. Requires manage permission and trash:purge scope. This cannot be undone and does not implicitly empty all Trash.',
-		list_conflicts: 'List unresolved snippet edits in TypeRelay libraries the connected user can edit, including local, base and server values. Page using next_cursor to select a conflict for review.',
+		list_conflicts: 'List unresolved snippet edits in TypeRelay libraries the connected user can edit, including local, base and current server values. Each can be null. Review server, then use library as base_library and pass base_revision to resolve_conflict.',
 		resolve_conflict: 'Resolve one TypeRelay snippet edit conflict by accepting the server value, applying the local value or saving an explicit merged value. Pass the library ID and revision you reviewed as base_library and base_revision. Review again if either changed.',
 		get_operation: 'Look up a previously saved TypeRelay mutation receipt by its operation_id after an uncertain response. Returns found and the currently accessible result; requires the original mutation scope as well as content:read.',
 	};
@@ -65,7 +65,7 @@ export class TypeRelayMcp {
 		const fields = {
 			library: 'id name revision shared editable members groups state deleted permissions snippets', snippet: 'id library library_name title trigger content position revision state effective_trigger abbreviation_collision personal',
 			content: 'version type text markdown language assets variables', permissions: 'read edit manage', personal: 'snippet trigger revision conflicts', personal_conflict: 'id trigger base_revision',
-			conflict: 'id library snippet local base server', value: 'title trigger content', trash: 'type id library name library_name revision expires_at can_restore can_purge', target: 'type id library revision',
+			conflict: 'id library snippet base_revision local base server', value: 'title trigger content', trash: 'type id library name library_name revision expires_at can_restore can_purge', target: 'type id library revision',
 			preview: 'key folder name title trigger original_trigger trigger_error content warnings error review', asset: 'id mime_type size width height animated', summary: 'imported skipped renamed', renamed: 'key title original trigger',
 			result: 'library libraries conflicts moved trashed purged affected found resolved import_summary',
 		};
