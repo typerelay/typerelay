@@ -483,7 +483,7 @@ test('saving locks the editor and dismissal until completion or failure', async 
   for (const [id, value] of Object.entries({ title: 'Title', trigger: 'trigger', 'snippet-type': 'plain_text', language: 'plain_text', replace: 'Text', 'edit-library': 'library' })) { const field = dom.window.document.createElement('input'); field.id = id; field.value = value; dom.window.document.getElementById('editor-content').append(field); }
   const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
   const methods = source.slice(source.indexOf(' static async persistDraft('), source.indexOf(' static async use('));
-  const dismissal = source.split('\n').find(line => line.includes("MobileApp.$('form-modal').addEventListener('hide.bs.modal'"));
+  const dismissal = stripTypeScriptTypes(source.slice(source.indexOf("  MobileApp.$('form-modal').addEventListener('hide.bs.modal'"), source.indexOf("  const form = MobileApp.$('login-form')", source.indexOf(' static async start()'))));
   dom.window.TemplateRuntime = TemplateRuntime;
   let rejectSave; dom.window.Native = { call: async action => { if (action === 'save') return new Promise((_, reject) => { rejectSave = reject; }); return {}; } };
   dom.window.Modal = { getInstance: () => ({ hide() { throw Error('Must remain open'); } }) };
@@ -1211,4 +1211,20 @@ for (const isConfirmed of [false, true]) test('partial sync removes a Trash row 
  assert.equal(button.isConnected, false);
  assert.equal(app.$('trash-count').textContent, '');
  assert.equal(window.document.querySelector('[data-trash-list] .empty-state').hidden, false);
+});
+
+test('opening during the closing animation waits for the previous editor to finish', async t => {
+ const { app, window, library, drawer } = await mobileEditorFixture(t);
+ await app.openEditor(library);
+ // A successful save or delete clears its draft before hiding the drawer.
+ app.editing = null;
+ drawer.dispatchEvent(new window.Event('hide.bs.modal', { cancelable: true }));
+ drawer.classList.remove('show');
+ const opening = app.openEditor(library);
+ await new Promise(resolve => setImmediate(resolve));
+ assert.equal(app.editing, null);
+ drawer.dispatchEvent(new window.Event('hidden.bs.modal'));
+ await opening; await app.editorCloseJob;
+ assert.ok(drawer.classList.contains('show'));
+ assert.equal(app.editing.library, library._id);
 });

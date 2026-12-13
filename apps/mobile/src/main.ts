@@ -744,8 +744,15 @@ export class MobileApp {
    if (MobileApp.$('detail-content').firstElementChild) ++MobileApp.detailRequest;
    MobileApp.detailClosing = new Promise<void>(resolve => detail.addEventListener('hidden.bs.modal', () => { MobileApp.detailClosing = null; resolve(); }, { once: true }));
   });
-  MobileApp.$('form-modal').addEventListener('hide.bs.modal', event => { if (MobileApp.editorSaving || MobileApp.clearingDraft) event.preventDefault(); });
-  MobileApp.$('form-modal').addEventListener('hidden.bs.modal', () => { const modal = MobileApp.$('form-modal'); if (modal.dataset.preserveEditor === 'true') { delete modal.dataset.preserveEditor; return; } MobileApp.editorCloseJob = MobileApp.editorCloseJob.catch(() => undefined).then(MobileApp.finishEditorClose).catch(MobileApp.error); });
+  MobileApp.$('form-modal').addEventListener('hide.bs.modal', event => {
+   if (MobileApp.editorSaving || MobileApp.clearingDraft) return event.preventDefault();
+   const modal = MobileApp.$('form-modal');
+   if (event.defaultPrevented || modal.dataset.preserveEditor === 'true') return;
+   // A new editor must wait for both the closing animation and the draft write.
+   const hidden = new Promise<void>(resolve => modal.addEventListener('hidden.bs.modal', () => resolve(), { once: true }));
+   MobileApp.editorCloseJob = hidden.then(MobileApp.finishEditorClose).catch(MobileApp.error);
+  });
+  MobileApp.$('form-modal').addEventListener('hidden.bs.modal', () => { delete MobileApp.$('form-modal').dataset.preserveEditor; });
   const form = MobileApp.$('login-form') as HTMLFormElement;
   const advanced = MobileApp.$('advanced-server') as HTMLDetailsElement;
   const custom = MobileApp.input('server');
