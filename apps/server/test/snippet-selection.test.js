@@ -36,3 +36,16 @@ test('clicking a snippet selection label toggles once and leaves title and body 
 		assert.deepEqual(edits, ['one', 'two']);
 	} finally { dom.window.close(); }
 });
+
+test('a late batch response preserves a later selection in another library', async t => {
+	const dom = new JSDOM('<div data-editor="test"></div>', { runScripts: 'outside-only' });
+	t.after(() => dom.window.close());
+	dom.window.eval((await BrowserSource.script()).replace('export { client };', 'window.testClient = client;'));
+	const client = dom.window.testClient;
+	client.libraries.set('test', { permissions: { edit: true }, snippets: [{ id: 'later' }] });
+	client.selectedSnippets.add('later');
+	client.selectionAnchor = 'later';
+	await client.applyBatch({ updates: [] });
+	assert.deepEqual([...client.selectedSnippets], ['later']);
+	assert.equal(client.selectionAnchor, 'later');
+});

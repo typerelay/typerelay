@@ -46,7 +46,12 @@ impl Store {
         self.connection.execute_batch("CREATE TABLE IF NOT EXISTS passage_patterns(fingerprint TEXT PRIMARY KEY,characters INTEGER NOT NULL,first_at INTEGER NOT NULL,last_at INTEGER NOT NULL,total INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS passage_contexts(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS passage_receipts(context TEXT NOT NULL,revision INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,fingerprint TEXT NOT NULL REFERENCES passage_patterns(fingerprint) ON DELETE CASCADE,at INTEGER NOT NULL,committed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(context,revision,start,end,fingerprint));
-            CREATE INDEX IF NOT EXISTS passage_receipt_pattern ON passage_receipts(fingerprint,committed,at);
+            -- Committing a revision must not rewrite a fingerprint index for every receipt.
+            DROP INDEX IF EXISTS passage_receipt_pattern;
+            CREATE INDEX IF NOT EXISTS passage_receipt_time ON passage_receipts(fingerprint,at);
+            CREATE INDEX IF NOT EXISTS passage_expiry ON passage_receipts(at);
+            CREATE INDEX IF NOT EXISTS passage_priority ON passage_receipts(context,(end-start) DESC,start);
+            CREATE TEMP TABLE IF NOT EXISTS passage_affected(fingerprint TEXT PRIMARY KEY,seen INTEGER) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS passage_receipt_context ON passage_receipts(context,start,end);
             CREATE TABLE IF NOT EXISTS passage_rejections(context TEXT NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(context,start,end));
             CREATE TABLE IF NOT EXISTS passage_cards(id TEXT PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE);
@@ -59,44 +64,96 @@ impl Store {
         self.connection.execute("DELETE FROM candidates WHERE id IN (SELECT id FROM passage_cards) AND (SELECT COUNT(*) FROM occurrences WHERE candidate=candidates.id)<?1",[settings.threshold])?;
         self.connection.execute("INSERT OR REPLACE INTO private VALUES('passage-version','1')",[])?;transaction.commit()?;Ok(())
     }
-    pub fn recover_passages(&self)->Result<()>{self.connection.execute("DELETE FROM passage_receipts WHERE committed=0",[])?;self.connection.execute("DELETE FROM passage_patterns WHERE total=0 AND NOT EXISTS(SELECT 1 FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint)",[])?;Ok(())}
+    pub fn recover_passages(&self)->Result<()>{
+        let transaction=self.connection.unchecked_transaction()?;
+        transaction.execute("DELETE FROM passage_receipts WHERE committed=0",[])?;
+        transaction.execute("DELETE FROM passage_patterns WHERE total=0 AND NOT EXISTS(SELECT 1 FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint)",[])?;
+        transaction.execute("DELETE FROM private WHERE key='passage-pressure' AND (SELECT COUNT(*) FROM passage_patterns)<250000",[])?;
+        transaction.commit()?;
+        Ok(())
+    }
     pub fn discovery_status(&self)->Result<DiscoveryStatus>{let count=self.connection.query_row("SELECT COUNT(*) FROM passage_patterns",[],|r|r.get::<_,i64>(0))?;let pressure=self.connection.query_row("SELECT value='1' FROM private WHERE key='passage-pressure'",[],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false);Ok(DiscoveryStatus{fingerprints:count as u64,capacity:250_000,capacity_reached:pressure||count>=250_000})}
-    pub fn begin_passage(&self,revision:PassageRevision)->Result<PassageWork>{ensure!(!revision.id.is_empty()&&revision.id.len()<=128&&revision.text.chars().count()<=4096&&revision.revision>0&&revision.base>=0&&revision.changed_from>=0,"Invalid passage revision");let key:String=self.connection.query_row("SELECT value FROM private WHERE key='key'",[],|r|r.get(0))?;let count=self.connection.query_row("SELECT COUNT(*) FROM passage_patterns",[],|r|r.get::<_,i64>(0))?;Ok(PassageWork::new(revision,key.into_bytes(),count as usize))}
-    pub fn cancel_passage(&self,work:&PassageWork)->Result<()>{self.connection.execute("DELETE FROM passage_receipts WHERE context=?1 AND revision=?2 AND committed=0",params![work.revision.id,work.revision.revision])?;Ok(())}
+    pub fn begin_passage(&self,revision:PassageRevision)->Result<PassageWork>{
+        // Let the analysis connection cache up to 16 MiB of SQLite pages during large revisions.
+        self.connection.pragma_update(None,"cache_size",-16384)?;
+        ensure!(!revision.id.is_empty()&&revision.id.len()<=128&&revision.text.chars().count()<=4096&&revision.revision>0&&revision.base>=0&&revision.changed_from>=0,"Invalid passage revision");let key:String=self.connection.query_row("SELECT value FROM private WHERE key='key'",[],|r|r.get(0))?;let count=self.connection.query_row("SELECT COUNT(*) FROM passage_patterns",[],|r|r.get::<_,i64>(0))?;Ok(PassageWork::new(revision,key.into_bytes(),count as usize))
+    }
+    fn discard_staged(&self,id:&str,revision:Option<i64>)->Result<usize>{
+        let transaction=self.connection.unchecked_transaction()?;
+        transaction.execute("INSERT OR IGNORE INTO passage_affected(fingerprint) SELECT fingerprint FROM passage_receipts WHERE context=?1 AND (?2 IS NULL OR revision=?2) AND committed=0",params![id,revision])?;
+        transaction.execute("DELETE FROM passage_receipts WHERE context=?1 AND (?2 IS NULL OR revision=?2) AND committed=0",params![id,revision])?;
+        let freed=transaction.execute("DELETE FROM passage_patterns WHERE fingerprint IN (SELECT fingerprint FROM passage_affected) AND total=0 AND NOT EXISTS(SELECT 1 FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint)",[])?;
+        if freed>0 {transaction.execute("DELETE FROM private WHERE key='passage-pressure' AND (SELECT COUNT(*) FROM passage_patterns)<250000",[])?;}
+        transaction.execute("DELETE FROM passage_affected",[])?;
+        transaction.commit()?;
+        Ok(freed)
+    }
+    pub fn cancel_passage(&self,work:&PassageWork)->Result<()>{self.discard_staged(&work.revision.id,Some(work.revision.revision))?;Ok(())}
     pub fn advance_passage(&self,work:&mut PassageWork,settings:&Settings,now:i64)->Result<PassageProgress>{
         if !settings.enabled{self.cancel_passage(work)?;return Ok(PassageProgress::Complete(vec![]));}
-        if !work.prepared{let previous=self.connection.query_row("SELECT revision FROM passage_contexts WHERE id=?1",[&work.revision.id],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0);if previous>=work.revision.revision{return Ok(PassageProgress::Complete(vec![]));}self.connection.execute("DELETE FROM passage_receipts WHERE context=?1 AND committed=0",[&work.revision.id])?;work.prepared=true;}
+        if !work.prepared{let previous=self.connection.query_row("SELECT revision FROM passage_contexts WHERE id=?1",[&work.revision.id],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0);if previous>=work.revision.revision{return Ok(PassageProgress::Complete(vec![]));}work.index_size=work.index_size.saturating_sub(self.discard_staged(&work.revision.id,None)?);work.prepared=true;}
         let transaction=self.connection.unchecked_transaction()?;let mut exhausted=false;
-        for _ in 0..256{let Some(span)=work.next()else{exhausted=true;break;};let known=self.connection.query_row("SELECT 1 FROM passage_patterns WHERE fingerprint=?1",[&span.fingerprint],|_|Ok(())).optional()?.is_some();
+        let mut check_rejected=self.connection.prepare_cached("SELECT 1 FROM passage_rejections WHERE context=?1 AND start<=?2 AND end>=?3 LIMIT 1")?;
+        let mut check_known=self.connection.prepare_cached("SELECT 1 FROM passage_patterns WHERE fingerprint=?1")?;
+        let mut insert_pattern=self.connection.prepare_cached("INSERT INTO passage_patterns VALUES(?1,?2,?3,?3,0)")?;
+        let mut prior_time=self.connection.prepare_cached("SELECT MIN(at) FROM passage_receipts WHERE context=?1 AND start=?2 AND end=?3 AND fingerprint=?4 AND committed=1")?;
+        let mut insert_receipt=self.connection.prepare_cached("INSERT OR IGNORE INTO passage_receipts VALUES(?1,?2,?3,?4,?5,?6,0)")?;
+        for _ in 0..256{let Some(span)=work.next()else{exhausted=true;break;};
+            if work.last_end.get(&span.fingerprint).is_some_and(|previous|*previous>span.start){continue;}
+            let rejected=check_rejected.query_row(params![work.revision.id,span.start,span.end],|_|Ok(())).optional()?.is_some();if rejected{work.last_end.insert(span.fingerprint,span.end);continue;}
+            let known=check_known.query_row([&span.fingerprint],|_|Ok(())).optional()?.is_some();
             if !known{
                 if work.saturated{continue;}
                 if work.index_size>=work.limit{let expired=self.connection.execute("DELETE FROM passage_patterns WHERE last_at<=?1 AND fingerprint NOT IN (SELECT fingerprint FROM candidates)",[now-i64::from(settings.retention_days)*86400])?;work.index_size=work.index_size.saturating_sub(expired);let empty=self.connection.execute("DELETE FROM passage_patterns WHERE total=0 AND NOT EXISTS(SELECT 1 FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint)",[])?;work.index_size=work.index_size.saturating_sub(empty);let evicted=self.connection.execute("DELETE FROM passage_patterns WHERE fingerprint IN (SELECT fingerprint FROM passage_patterns WHERE total=1 AND fingerprint NOT IN (SELECT fingerprint FROM candidates) AND NOT EXISTS(SELECT 1 FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint AND r.committed=0) ORDER BY last_at LIMIT 256)",[])?;work.index_size=work.index_size.saturating_sub(evicted);}
                 if work.index_size>=work.limit{self.connection.execute("INSERT OR REPLACE INTO private VALUES('passage-pressure','1')",[])?;work.saturated=true;continue;}
-                self.connection.execute("INSERT INTO passage_patterns VALUES(?1,?2,?3,?3,0)",params![span.fingerprint,span.characters as i64,work.revision.at_ms/1000])?;work.index_size+=1;
+                insert_pattern.execute(params![span.fingerprint,span.characters as i64,work.revision.at_ms/1000])?;work.index_size+=1;
             }
-            if work.last_end.get(&span.fingerprint).is_some_and(|previous|*previous>span.start){continue;}work.last_end.insert(span.fingerprint.clone(),span.end);
-            let rejected=self.connection.query_row("SELECT 1 FROM passage_rejections WHERE context=?1 AND start<=?2 AND end>=?3 LIMIT 1",params![work.revision.id,span.start,span.end],|_|Ok(())).optional()?.is_some();if rejected{continue;}
-            let prior=self.connection.query_row("SELECT MIN(at) FROM passage_receipts WHERE context=?1 AND start=?2 AND end=?3 AND fingerprint=?4 AND committed=1",params![work.revision.id,span.start,span.end,span.fingerprint],|r|r.get::<_,Option<i64>>(0))?.unwrap_or(work.revision.at_ms/1000);
-            self.connection.execute("INSERT OR IGNORE INTO passage_receipts VALUES(?1,?2,?3,?4,?5,?6,0)",params![work.revision.id,work.revision.revision,span.start,span.end,span.fingerprint,prior])?;work.samples.entry(span.fingerprint).or_insert((span.raw_start,span.raw_end));
+            work.last_end.insert(span.fingerprint.clone(),span.end);
+            let prior=prior_time.query_row(params![work.revision.id,span.start,span.end,span.fingerprint],|r|r.get::<_,Option<i64>>(0))?.unwrap_or(work.revision.at_ms/1000);
+            insert_receipt.execute(params![work.revision.id,work.revision.revision,span.start,span.end,span.fingerprint,prior])?;work.samples.entry(span.fingerprint).or_insert((span.raw_start,span.raw_end));
         }
         transaction.commit()?;
         if !exhausted{return Ok(PassageProgress::Pending);}
         let transaction=self.connection.unchecked_transaction()?;
-        self.connection.execute("DELETE FROM passage_receipts WHERE context=?1 AND committed=1 AND (start>=?2 OR end>?3)",params![work.revision.id,work.revision.base,work.revision.changed_from])?;
-        self.connection.execute("UPDATE passage_receipts SET committed=1 WHERE context=?1 AND revision=?2",params![work.revision.id,work.revision.revision])?;
-        self.connection.execute("INSERT INTO passage_contexts VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,at=excluded.at",params![work.revision.id,work.revision.revision,now])?;
-        // Recount committed receipts; staged revisions never affect visible counts.
-        self.connection.execute("UPDATE passage_patterns SET total=(SELECT COUNT(*) FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint AND r.committed=1 AND r.at>?1)",params![now-i64::from(settings.retention_days)*86400])?;
-        self.connection.execute("UPDATE passage_patterns SET last_at=MAX(last_at,?1) WHERE fingerprint IN (SELECT fingerprint FROM passage_receipts WHERE context=?2 AND committed=1)",params![work.revision.at_ms/1000,work.revision.id])?;
-        let changes=self.reconcile_passages(Some(work),settings,now)?;transaction.commit()?;Ok(PassageProgress::Complete(changes))
+        // Recount only replaced ranges, new receipts and fingerprints crossing the retention cutoff.
+        let cutoff=now-i64::from(settings.retention_days)*86400;
+        let prior=transaction.query_row("SELECT CAST(value AS INTEGER) FROM private WHERE key='passage-cutoff'",[],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(i64::MIN);
+        transaction.execute("INSERT OR IGNORE INTO passage_affected SELECT fingerprint,?3 FROM passage_receipts WHERE context=?1 AND revision=?2",params![work.revision.id,work.revision.revision,work.revision.at_ms/1000])?;
+        transaction.execute("INSERT OR IGNORE INTO passage_affected(fingerprint) SELECT fingerprint FROM passage_receipts WHERE at>?1 AND at<=?2",params![prior.min(cutoff),prior.max(cutoff)])?;
+        transaction.execute("INSERT OR REPLACE INTO private VALUES('passage-cutoff',?1)",[cutoff])?;
+        transaction.execute("INSERT OR IGNORE INTO passage_affected(fingerprint) SELECT fingerprint FROM passage_receipts WHERE context=?1 AND committed=1 AND (start>=?2 OR end>?3)",params![work.revision.id,work.revision.base,work.revision.changed_from])?;
+        transaction.execute("DELETE FROM passage_receipts WHERE context=?1 AND committed=1 AND (start>=?2 OR end>?3)",params![work.revision.id,work.revision.base,work.revision.changed_from])?;
+        transaction.execute("UPDATE passage_receipts SET committed=1 WHERE context=?1 AND revision=?2",params![work.revision.id,work.revision.revision])?;
+        transaction.execute("INSERT INTO passage_contexts VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,at=excluded.at",params![work.revision.id,work.revision.revision,now])?;
+        transaction.execute("UPDATE passage_patterns AS p SET total=(SELECT COUNT(*) FROM passage_receipts r WHERE r.fingerprint=p.fingerprint AND r.committed=1 AND r.at>?1),
+            last_at=MAX(p.last_at,COALESCE((SELECT seen FROM passage_affected WHERE fingerprint=p.fingerprint),p.last_at)) WHERE p.fingerprint IN (SELECT fingerprint FROM passage_affected)",[cutoff])?;
+        let changes=self.reconcile_passages(Some(work),settings,now)?;
+        transaction.execute("DELETE FROM passage_affected",[])?;
+        transaction.commit()?;
+        Ok(PassageProgress::Complete(changes))
     }
     pub(super) fn set_existing_passages(&self,existing:&HashSet<String>)->Result<()>{let transaction=self.connection.unchecked_transaction()?;self.connection.execute("DELETE FROM passage_existing",[])?;for text in existing{self.connection.execute("INSERT OR IGNORE INTO passage_existing VALUES(?1)",[self.fingerprint(text)?])?;}transaction.commit()?;Ok(())}
     fn reconcile_passages(&self,work:Option<&PassageWork>,settings:&Settings,now:i64)->Result<Vec<Change>>{
-        let cutoff=now-i64::from(settings.retention_days)*86400;let mut independent=HashMap::<String,u32>::new();let mut context=String::new();let mut covered=Vec::<(i64,i64)>::new();
-        let mut statement=self.connection.prepare("SELECT r.context,r.start,r.end,r.fingerprint,EXISTS(SELECT 1 FROM ignored i WHERE i.fingerprint=r.fingerprint) OR EXISTS(SELECT 1 FROM passage_existing e WHERE e.fingerprint=r.fingerprint) FROM passage_receipts r JOIN passage_patterns p ON p.fingerprint=r.fingerprint WHERE r.committed=1 AND r.at>?1 AND (p.total>=?2 OR EXISTS(SELECT 1 FROM ignored i WHERE i.fingerprint=r.fingerprint) OR EXISTS(SELECT 1 FROM passage_existing e WHERE e.fingerprint=r.fingerprint)) ORDER BY r.context,(r.end-r.start) DESC,r.start")?;
-        let rows=statement.query_map(params![cutoff,settings.threshold],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?)))?;
-        for row in rows{let(id,start,end,fp,blocked)=row?;if id!=context{context=id;covered.clear();}
-        if !covered.iter().any(|&(left,right)|start<right&&end>left){if !blocked{*independent.entry(fp).or_default()+=1;}covered.push((start,end));}}
+        let cutoff=now-i64::from(settings.retention_days)*86400;let mut independent=HashMap::<String,u32>::new();
+        // Only a current sample or an existing card has displayable text. Include every
+        // overlapping interval in its contexts, including ignored and saved snippets.
+        let mut contexts=self.connection.prepare("SELECT DISTINCT context FROM passage_receipts WHERE committed=1 AND at>?1 AND fingerprint IN (
+            SELECT fingerprint FROM candidates UNION ALL
+            SELECT a.fingerprint FROM passage_affected a CROSS JOIN passage_patterns p ON p.fingerprint=a.fingerprint WHERE a.seen IS NOT NULL AND p.total>=?2)")?;
+        let mut intervals=self.connection.prepare("SELECT r.start,r.end,r.fingerprint,r.fingerprint IN ignored OR r.fingerprint IN passage_existing
+            FROM passage_receipts r JOIN passage_patterns p ON p.fingerprint=r.fingerprint
+            WHERE r.context=?1 AND r.committed=1 AND r.at>?2 AND (p.total>=?3 OR r.fingerprint IN ignored OR r.fingerprint IN passage_existing)
+            ORDER BY r.end-r.start DESC,r.start")?;
+        for context in contexts.query_map(params![cutoff,settings.threshold],|r|r.get::<_,String>(0))? {
+            let mut covered=Vec::<(i64,i64)>::new();
+            let mut rows=intervals.query(params![context?,cutoff,settings.threshold])?;
+            while let Some(row)=rows.next()? {
+                let (start,end)=(row.get::<_,i64>(0)?,row.get::<_,i64>(1)?);
+                if covered.iter().any(|&(left,right)|start<right&&end>left){continue;}
+                if !row.get::<_,bool>(3)? {*independent.entry(row.get(2)?).or_default()+=1;}
+                covered.push((start,end));
+            }
+        }
         let visible:HashSet<_>=independent.into_iter().filter_map(|(fp,count)|(count>=settings.threshold).then_some(fp)).collect();
         let old=self.connection.prepare("SELECT c.id,c.fingerprint,c.text,c.revision,c.notified FROM candidates c JOIN passage_cards p ON p.id=c.id")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let normalized_old:HashMap<_,_>=old.iter().map(|(id,_,text,_,_)|(id.clone(),Detector::normalize(text))).collect();let extension_ids=self.connection.prepare("SELECT c.id FROM candidates c JOIN passage_patterns p ON p.fingerprint=c.fingerprint WHERE p.total>=?1 AND p.last_at>?2")?.query_map(params![settings.threshold,cutoff],|r|r.get::<_,String>(0))?.collect::<std::result::Result<HashSet<_>,_>>()?;
@@ -117,7 +174,7 @@ impl Store {
         Ok(changes)
     }
     pub(super) fn reject_passage(&self,fingerprint:&str,action:&str)->Result<()>{if !["delete","ignore","saved"].contains(&action){return Ok(());}self.connection.execute("INSERT OR IGNORE INTO passage_rejections SELECT context,start,end,at FROM passage_receipts WHERE fingerprint=?1 AND committed=1",[fingerprint])?;
-        self.connection.execute("DELETE FROM passage_receipts WHERE EXISTS(SELECT 1 FROM passage_rejections r WHERE r.context=passage_receipts.context AND r.start<=passage_receipts.start AND r.end>=passage_receipts.end)",[])?;self.connection.execute("UPDATE passage_patterns SET total=(SELECT COUNT(*) FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint AND r.committed=1)",[])?;Ok(())}
+        self.connection.execute("DELETE FROM passage_receipts WHERE EXISTS(SELECT 1 FROM passage_rejections r WHERE r.context=passage_receipts.context AND r.start<=passage_receipts.start AND r.end>=passage_receipts.end)",[])?;self.connection.execute("UPDATE passage_patterns SET total=(SELECT COUNT(*) FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint AND r.committed=1 AND r.at>COALESCE((SELECT CAST(value AS INTEGER) FROM private WHERE key='passage-cutoff'),?1))",[i64::MIN])?;Ok(())}
     pub(super) fn prune_passages(&self,now:i64,settings:&Settings)->Result<Vec<Change>>{let cutoff=now-i64::from(settings.retention_days)*86400;let transaction=self.connection.unchecked_transaction()?;self.connection.execute("DELETE FROM passage_receipts WHERE at<=?1",[cutoff])?;self.connection.execute("DELETE FROM passage_patterns WHERE last_at<=?1 AND fingerprint NOT IN (SELECT fingerprint FROM candidates)",[cutoff])?;self.connection.execute("DELETE FROM passage_rejections WHERE at<=?1",[cutoff])?;self.connection.execute("DELETE FROM passage_contexts WHERE at<=?1",[cutoff])?;self.connection.execute("UPDATE passage_patterns SET total=(SELECT COUNT(*) FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint AND r.committed=1)",[])?;self.connection.execute("INSERT OR REPLACE INTO private SELECT 'passage-pressure','0' WHERE (SELECT COUNT(*) FROM passage_patterns)<250000",[])?;let changes=self.reconcile_passages(None,settings,now)?;transaction.commit()?;Ok(changes)}
 }
 
@@ -151,6 +208,70 @@ mod tests {
     #[test]
     fn migration_seeds_only_exact_known_occurrences(){let mut h=Harness::new();h.store.observe(CLOSING,h.now,&h.settings,&HashSet::new()).unwrap();h.store.observe(CLOSING,h.now+1,&h.settings,&HashSet::new()).unwrap();let id=h.ready()[0].id.clone();h.store.connection.execute("DELETE FROM private WHERE key='passage-version'",[]).unwrap();h.store=Store::open(h.root.path()).unwrap();assert_eq!(h.ready()[0].id,id);assert_eq!(h.store.discovery_status().unwrap().fingerprints,1);h.write("later",1,"I hope this help.");assert!(h.ready().iter().all(|row|row.text==CLOSING));}
     #[test]
+    fn cancel_frees_only_orphaned_fingerprints(){
+        let mut h=Harness::new();
+        h.write("one",1,CLOSING);
+        h.write("two",1,CLOSING);
+        let baseline=h.store.discovery_status().unwrap().fingerprints;
+        let partial=|id:&str,label:&str|{
+            let text=format!("{CLOSING} {}",(0..80).map(|i|format!("{label}{i}")).collect::<Vec<_>>().join(" "));
+            let mut work=h.store.begin_passage(PassageRevision{id:id.into(),revision:2,base:0,changed_from:0,text,at_ms:h.now*1000}).unwrap();
+            assert!(matches!(h.store.advance_passage(&mut work,&h.settings,h.now).unwrap(),PassageProgress::Pending));
+            work
+        };
+        let other=partial("three","shared");
+        let staged=h.store.discovery_status().unwrap().fingerprints;
+        assert!(staged>baseline);
+        let duplicate=partial("one","shared");
+        h.store.cancel_passage(&duplicate).unwrap();
+        assert_eq!(h.store.discovery_status().unwrap().fingerprints,staged);
+        let distinct=partial("one","different");
+        assert!(h.store.discovery_status().unwrap().fingerprints>staged);
+        h.store.cancel_passage(&distinct).unwrap();
+        assert_eq!(h.store.discovery_status().unwrap().fingerprints,staged);
+        h.store.cancel_passage(&other).unwrap();
+        assert_eq!(h.store.discovery_status().unwrap().fingerprints,baseline);
+        assert_eq!(h.ready()[0].count,2);
+    }
+    #[test]
+    fn disabling_analysis_releases_capacity_without_waiting_for_pruning(){
+        let h=Harness::new();
+        let text=(0..80).map(|i|format!("different{i}")).collect::<Vec<_>>().join(" ");
+        let mut work=h.store.begin_passage(PassageRevision{id:"limited".into(),revision:1,base:0,changed_from:0,text,at_ms:h.now*1000}).unwrap();
+        work.limit=3;
+        assert!(matches!(h.store.advance_passage(&mut work,&h.settings,h.now).unwrap(),PassageProgress::Pending));
+        assert!(h.store.discovery_status().unwrap().capacity_reached);
+        assert!(matches!(h.store.advance_passage(&mut work,&Settings::default(),h.now).unwrap(),PassageProgress::Complete(_)));
+        let status=h.store.discovery_status().unwrap();
+        assert_eq!(status.fingerprints,0);
+        assert!(!status.capacity_reached);
+        let mut interrupted=h.store.begin_passage(work.revision).unwrap();
+        interrupted.limit=3;
+        assert!(matches!(h.store.advance_passage(&mut interrupted,&h.settings,h.now).unwrap(),PassageProgress::Pending));
+        assert!(h.store.discovery_status().unwrap().capacity_reached);
+        h.store.recover_passages().unwrap();
+        assert!(!h.store.discovery_status().unwrap().capacity_reached);
+    }
+    #[test]
+    fn unrelated_revisions_skip_unchanged_patterns_but_recount_expired_receipts(){
+        let mut h=Harness::new();
+        h.settings.retention_days=7;
+        h.write("one",1,CLOSING);
+        h.write("two",1,CLOSING);
+        let id=h.ready()[0].id.clone();
+        h.store.connection.execute_batch("CREATE TEMP TRIGGER guard_recount BEFORE UPDATE ON passage_patterns WHEN OLD.total>0 BEGIN SELECT RAISE(FAIL,'recounted unrelated pattern'); END;").unwrap();
+        assert!(h.write("unrelated",1,"A different phrase").is_empty());
+        h.store.connection.execute_batch("DROP TRIGGER guard_recount").unwrap();
+        h.now+=7*86400-30;
+        let expired=h.write("unrelated",2,"Another different phrase");
+        assert!(expired.iter().any(|change|change.id==id&&change.candidate.is_none()));
+        assert!(h.ready().is_empty());
+        h.write("three",1,CLOSING);
+        assert!(h.ready().is_empty());
+        h.write("four",1,CLOSING);
+        assert_eq!(h.ready()[0].count,2);
+    }
+    #[test]
     fn retention_and_discovery_capacity_are_bounded(){let mut h=Harness::new();let mut work=h.store.begin_passage(PassageRevision{id:"large".into(),revision:1,base:0,changed_from:0,text:"Several different words provide enough combinations for a bounded discovery test.".into(),at_ms:h.now*1000}).unwrap();work.limit=3;while matches!(h.store.advance_passage(&mut work,&h.settings,h.now).unwrap(),PassageProgress::Pending){}assert!(h.store.discovery_status().unwrap().fingerprints<=3);assert!(h.store.discovery_status().unwrap().capacity_reached);h.now+=31*86400;h.store.prune(h.now,&h.settings).unwrap();assert_eq!(h.store.discovery_status().unwrap().fingerprints,0);}
     #[test]
     fn whitespace_unicode_are_normalized_but_case_and_words_are_exact(){let mut h=Harness::new();h.write("one",1,"Heute geht es über alles");h.write("two",1,"Heute  geht\nes u\u{308}ber alles");assert_eq!(h.ready().len(),1);assert_eq!(h.ready()[0].count,2);let mut h=Harness::new();h.write("one",1,"Confirmation");h.write("two",1,"confirmation");assert!(h.ready().is_empty());}
@@ -158,11 +279,16 @@ mod tests {
     fn idle_and_backspace_revise_the_same_observed_range(){let mut h=Harness::new();h.write("previous",1,"Heute geht es uber alles");let mut detector=Detector::default();for c in "Heute geht es uber allex".chars(){detector.event(Event{epoch:1,field:"editor".into(),app:"obsidian".into(),safe:true,direct:true,edit:Edit::Text(c.to_string())},&h.settings,1,h.now*1000);}detector.idle(h.now*1000+5000);let first=detector.take_passages().pop().unwrap();let id=first.id.clone();h.write(&id,first.revision,&first.text);detector.event(Event{epoch:1,field:"editor".into(),app:"obsidian".into(),safe:true,direct:true,edit:Edit::Backspace},&h.settings,1,h.now*1000+6000);detector.event(Event{epoch:1,field:"editor".into(),app:"obsidian".into(),safe:true,direct:true,edit:Edit::Text("s".into())},&h.settings,1,h.now*1000+6100);detector.idle(h.now*1000+12000);let corrected=detector.take_passages().pop().unwrap();assert_eq!(corrected.id,id);h.write(&id,corrected.revision,&corrected.text);assert!(h.ready().iter().any(|row|row.text=="Heute geht es uber alles"&&row.count==2));}
 }
 
+// Keep the two large SQLite workloads from competing during the per-batch timing check.
+#[cfg(test)]
+static LONG_PASSAGE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod bounds_tests {
     use super::*;
     #[test]
     fn long_documents_are_processed_in_batches_and_do_not_flood_cards(){
+        let _guard = LONG_PASSAGE_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let root=tempfile::tempdir().unwrap();let store=Store::open(root.path()).unwrap();let settings=Settings{enabled:true,native_capture:true,threshold:2,..Default::default()};let text=(0..420).map(|index|format!("word{index:04}")).collect::<Vec<_>>().join(" ");let mut longest=std::time::Duration::ZERO;let mut batches=0;
         for id in ["first","second"]{let mut work=store.begin_passage(PassageRevision{id:id.into(),revision:1,base:0,changed_from:0,text:text.clone(),at_ms:100000}).unwrap();loop{let start=std::time::Instant::now();let step=store.advance_passage(&mut work,&settings,100).unwrap();longest=longest.max(start.elapsed());batches+=1;if matches!(step,PassageProgress::Complete(_)){break;}}}
         assert!(batches>10);let rows=store.list(100,&settings).unwrap();assert!(!rows.is_empty());assert!(rows.len()<=5,"overlapping long windows produced {} cards",rows.len());assert!(longest<std::time::Duration::from_secs(2),"batch took {longest:?}");println!("passage batches={batches}, slowest={longest:?}");
@@ -194,6 +320,7 @@ mod rollover_tests {
     use super::*;
     #[test]
     fn passage_crossing_rolling_windows_counts_once_per_message(){
+        let _guard = LONG_PASSAGE_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let root=tempfile::tempdir().unwrap();let store=Store::open(root.path()).unwrap();let settings=Settings{enabled:true,threshold:2,..Default::default()};let closing="I hope this help. Just reply and I'll help.";
         for (index,label) in ["alpha","bravo"].iter().enumerate(){let mut detector=Detector::default();let mut text=(0..480).map(|i|format!("{label}{i:03}")).collect::<Vec<_>>().join(" ");text.push('\n');text.push_str(closing);let mut revisions=vec![];for c in text.chars(){detector.event(Event{epoch:1,field:"editor".into(),app:"obsidian".into(),safe:true,direct:true,edit:Edit::Text(c.into())},&settings,1,100000+index as i64*10000);revisions.extend(detector.take_passages());}detector.idle(116000+index as i64*10000);revisions.extend(detector.take_passages());for revision in revisions{assert!(revision.text.chars().count()<=4096);let mut work=store.begin_passage(revision).unwrap();while matches!(store.advance_passage(&mut work,&settings,130).unwrap(),PassageProgress::Pending){}}}
         let rows=store.list(130,&settings).unwrap();let row=rows.iter().find(|row|row.text==closing).expect("closing across rolling window");assert_eq!(row.count,2);

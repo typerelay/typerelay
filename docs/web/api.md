@@ -1,3 +1,8 @@
+---
+title: "TypeRelay API v2"
+description: "Use the TypeRelay API to sign in, sync snippets, resolve conflicts, manage team groups and revoke device access."
+---
+
 # TypeRelay API v2
 
 Browser requests use the TypeRelay session cookie, `X-Account-Id`, and `X-CSRF-Token` for mutations.
@@ -16,15 +21,19 @@ Private libraries are creator-only. Shared libraries are visible to their creato
 
 ## Libraries and snippets
 
-Mutations below require `operation_id` (16–128 alphanumeric, underscore or hyphen characters; UUID recommended). Persist it before sending. Identical retries return the committed result; different payloads with a reused ID return 409.
+Mutations below require `operation_id` (16–128 alphanumeric, underscore or hyphen characters; UUID recommended). Persist it before sending. Identical retries return the committed result. Reusing the ID with a different method, path, target or body returns 409.
+
+Older receipts may lack the import format or the distinction between creating and editing a group. If the server cannot match the original operation, it returns 409. Check the current state before submitting a new operation.
 
 - `GET /api/v2/libraries`: accessible libraries.
 - `POST /api/v2/import/preview {yaml}`: Rust validation and parsed matches; does not persist.
-- `POST /api/v2/libraries {operation_id,name,yaml}`: new private library; filenames never identify existing libraries.
+- `POST /api/v2/libraries {operation_id,name,yaml?}` creates a private library. Supply `yaml` or `snippets`. Omit both for an empty library. Sending both returns 400.
 - `PATCH /api/v2/libraries/:id {operation_id,base_revision,name,shared,editable,members[],groups[]}`: rename/permissions. `deleted:true` explicitly deletes a library.
 - `POST /api/v2/libraries/:id/snippets {operation_id,base_revision,changes[],yaml?}`: merge changes atomically. Each change: `{id,base_revision,base?,value}`; value is `{trigger,replace}` or null for deletion; new snippets have null base_revision. Web edits retain IDs; desktop trigger renames delete/create.
 - Normal sync uploads structured content only. YAML is accepted for import and generated for export, with a managed-file header.
 - Responses include `library` and optional conflict IDs. Browser responses additionally include Pug-rendered per-item fragments.
+- `GET /api/v2/personal-abbreviations` returns your `personal_abbreviations` and the corresponding `personal_sequence`. When sync includes the same list, use its cursor to order updates.
+- `POST /api/v2/snippets/:id/personal-abbreviation` accepts `operation_id`, `base_revision`, and `trigger`. Set `trigger` to `null` to use the shared abbreviation. The response includes your updated overrides. Apply them to the existing rows and check for collisions across visible libraries.
 - `GET /api/v2/library-view/:id`, `/editor/:id`, `/forms/:kind`, `/fragments/:type/:id`: permission-checked browser representations.
 
 Library metadata/grants and individual snippet documents are separate. Snippets use a versioned content envelope, ordering, revision and lifecycle state. Writes, conflicts, content-free receipts and change events commit transactionally.
@@ -40,7 +49,7 @@ Library metadata/grants and individual snippet documents are separate. Snippets 
 `accessible` is the complete current access manifest; remove previously managed IDs no longer present. `libraries` contains changed visible libraries, or all on cursor 0 / membership change. Commit the returned cursor locally only after activation succeeds. The client reads SQLite. Changes to exported YAML never alter database records.
 Changes to separate snippet IDs merge. Divergent changes to one ID retain local/base/server values in a conflict record.
 
-`POST /api/v2/conflicts/:id {operation_id,base_revision,choice,value?}`: choice `local`, `server`, or `merged`; merged value is a snippet or null. Current edit access and current library revision are required.
+Send `POST /api/v2/conflicts/:id {operation_id,base_library,base_revision,choice,value?}` with the library ID and revision shown during review. Choose `local`, `server`, or `merged`. A merged value is a snippet or null. The server checks edit access and rejects a changed library or revision. Older v2 clients can omit `base_library` only if the conflict has stayed in its original library.
 
 ## Account/team/devices
 
@@ -50,7 +59,8 @@ Changes to separate snippet IDs merge. Divergent changes to one ID retain local/
 - `DELETE /api/v2/team/invitations/:id`: admin/owner revokes a pending invitation.
 - `POST /api/v2/team/accept {operation_id,token}`: signed-in matching email.
 - `PATCH /api/v2/team/members/:id {operation_id,role?}`: owner changes admin/member role; omitted role removes member and revokes their devices, access tokens and OAuth grants for the account. Owners cannot be removed; admins cannot alter other admins.
-- `POST /api/v2/team/groups {operation_id,name,users[]}`, `PATCH /api/v2/team/groups/:id {operation_id,name,users[],deleted?}`: admin/owner.
+- Owners and admins can create a group with `POST /api/v2/team/groups {operation_id,name,users[]}`.
+- To update a group, send `PATCH /api/v2/team/groups/:id {operation_id,base_revision,name,users[]}`. To delete it, send `{operation_id,base_revision,deleted:true}` to the same endpoint. Set `base_revision` to the group's `revision` from `GET /api/v2/team`, including zero. If you receive HTTP 409, reload the group and review its membership before submitting a new operation.
 - `PATCH /api/v2/profile {name}`, `PATCH /api/v2/account {name}` (admin/owner).
 - `GET /api/v2/devices`: own connected devices in this account.
 - `DELETE /api/v2/devices/:id`: revoke own device.
@@ -107,11 +117,11 @@ Web abbreviation forms display a static semicolon prefix. Leading semicolons or 
 
 ## Bulk selection and moves
 
-POST /api/v2/snippets/batch accepts operation_id, action (move or trash), source_library, optional destination_library, and items [{id,base_revision,value?}].
+POST /api/v2/snippets/batch accepts operation_id, action (move or trash), source_library, optional destination_library and destination_audience, and items [{id,base_revision,value?}].
 A value is allowed only for a single edit-and-move; it uses the existing abbreviation/content validation.
-Both libraries must be active, in the same account, and editable by the actor. Moved snippets inherit destination permissions.
+Both libraries must be active, in the same account, and editable by the actor. Moved snippets inherit destination permissions. The web app sends the selected library’s audience as destination_audience. A change to sharing or grants blocks the move with HTTP 409. Review sharing before trying again.
 The transaction preserves IDs and relative order, appends to the destination, updates both library revisions/change events, and rejects the whole batch on stale selection or duplicates.
-Replies include libraries and item-level Pug updates; receipts retain IDs only.
+Replies include libraries and item-level Pug updates.
 
 Desktop bearer requests require `X-TypeRelay-Sync-Protocol: 6`. Older clients receive 426 before reads/writes; browser session routes remain v2.
 Sync responses use protocol 6 and include content-free source departure IDs plus asset metadata, filtered to readable libraries. Stale source edits cannot recreate moved records. Image bytes use separate authenticated, hash-addressed transfers and never appear in library JSON.

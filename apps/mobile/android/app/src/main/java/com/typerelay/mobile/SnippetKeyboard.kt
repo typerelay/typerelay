@@ -27,9 +27,15 @@ import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.text.BreakIterator
 
 class SnippetKeyboard: InputMethodService() {
+	companion object {
+		internal fun returnAction(imeOptions: Int): Int? {
+			if (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) return null
+			val action = imeOptions and EditorInfo.IME_MASK_ACTION
+			return action.takeUnless { it == EditorInfo.IME_ACTION_NONE || it == EditorInfo.IME_ACTION_UNSPECIFIED }
+		}
+	}
 	private enum class KeyboardMode { TYPING, SEARCH, PREVIEW, FIELD_EDITING }
 	private data class SnippetMatch(val id: String, val library: String, val title: String, val trigger: String, val preview: String)
 	private data class KeyboardPalette(val surface: Int, val key: Int, val special: Int, val text: Int, val muted: Int, val specialText: Int)
@@ -55,6 +61,8 @@ class SnippetKeyboard: InputMethodService() {
 	private var snapshot = JSONObject()
 	private var selected: JSONObject? = null
 	private var selectedLibrary = ""
+	private var selectionKey = ""
+	private var renderedGeneration = ""
 	private var values = JSONObject()
 	private var activeField: EditText? = null
 	private var matches = emptyList<SnippetMatch>()
@@ -62,10 +70,14 @@ class SnippetKeyboard: InputMethodService() {
 	private var anchorContext: String? = null
 	private var anchorAfter: String? = null
 	private var anchorFragment = ""
+	private var anchorCursor = -1
 	private var anchorValid = false
 	private var lastSelectionStart = -1
 	private var lastSelectionEnd = -1
+	private var returnKey: Button? = null
+	private val returnTitle: String get() = if (mode == KeyboardMode.FIELD_EDITING && editingField?.third == false) "Done" else "Return"
 	private var mode = KeyboardMode.TYPING
+		set(value) { field = value; returnKey?.text = returnTitle }
 	private var browseAll = false
 	private var previewReturnMode = KeyboardMode.TYPING
 	private var shifted = false
@@ -119,7 +131,8 @@ class SnippetKeyboard: InputMethodService() {
 	override fun onFinishInputView(finishingInput: Boolean) { super.onFinishInputView(finishingInput); values = JSONObject(); selected = null; snapshot = JSONObject(); activeField = null; matches = emptyList(); fragment = ""; anchorValid = false; mode = KeyboardMode.TYPING }
 	override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
 		super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-		if (mode != KeyboardMode.TYPING && (hostContext() != anchorContext || hostAfter() != anchorAfter || newSelStart != newSelEnd)) anchorValid = false
+		if (mode != KeyboardMode.TYPING && (hostContext() != anchorContext || hostAfter() != anchorAfter || !KeyboardSelection.sameCursor(anchorCursor, newSelStart, newSelEnd))) anchorValid = false
+		if (anchorValid && anchorCursor < 0 && newSelStart == newSelEnd) anchorCursor = newSelStart
 		lastSelectionStart = newSelStart; lastSelectionEnd = newSelEnd
 		if (mode == KeyboardMode.TYPING && ::root.isInitialized) updateMatches()
 	}
@@ -149,13 +162,11 @@ class SnippetKeyboard: InputMethodService() {
 		ViewCompat.requestApplyInsets(root)
 	}
 	private fun erase() {
-		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { val field = activeField ?: search; val start = field.selectionStart.coerceAtLeast(0); if (start > 0) { field.text.delete(previousGrapheme(field.text, start), start) }; return }
+		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { val field = activeField ?: search; val (start, end) = KeyboardSelection.range(field.text, field.selectionStart, field.selectionEnd, erase = true); field.text.delete(start, end); return }
 		val connection = currentInputConnection ?: return
-		if (!connection.getSelectedText(0).isNullOrEmpty()) connection.commitText("", 1) else { val before = connection.getTextBeforeCursor(32, 0); if (before.isNullOrEmpty()) connection.deleteSurroundingTextInCodePoints(1, 0) else connection.deleteSurroundingText(before.length - previousGrapheme(before, before.length), 0) }
+		if (!connection.getSelectedText(0).isNullOrEmpty()) connection.commitText("", 1) else { val before = connection.getTextBeforeCursor(32, 0); if (before.isNullOrEmpty()) connection.deleteSurroundingTextInCodePoints(1, 0) else connection.deleteSurroundingText(before.length - KeyboardSelection.previousGrapheme(before, before.length), 0) }
 		updateMatches()
 	}
-	// Code points split emoji such as 👍🏽, 🇺🇸 and 👩‍💻; delete one user-perceived character.
-	private fun previousGrapheme(text: CharSequence, end: Int) = BreakIterator.getCharacterInstance().run { setText(text.toString()); preceding(end).coerceAtLeast(0) }
 	private fun drawKeys() {
 		keys.removeAllViews()
 		val rows = if (numbers) listOf("1234567890", "@#%&*()-+=", ".,!?/:;_'\"") else listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
@@ -169,20 +180,29 @@ class SnippetKeyboard: InputMethodService() {
 			keys.addView(row)
 		}
 		val controls = LinearLayout(this)
-		val controlKeys = if (numbers) listOf<Pair<Pair<String, Float>, () -> Unit>>(Pair("ABC", 1.4f) to { numbers = false; drawKeys() }, Pair("Space", 4f) to { type(" ") }, Pair("Delete", 1.4f) to { erase() }, Pair("Return", 1.4f) to { type("\n") }) else listOf(Pair("?123", 1.4f) to { numbers = true; shifted = false; drawKeys() }, Pair(",", 1f) to { type(",") }, Pair("Space", 4f) to { type(" ") }, Pair(".", 1f) to { type(".") }, Pair("Return", 1.4f) to { type("\n") })
+		val controlKeys = if (numbers) listOf<Pair<Pair<String, Float>, () -> Unit>>(Pair("ABC", 1.4f) to { numbers = false; drawKeys() }, Pair("Space", 4f) to { type(" ") }, Pair("Delete", 1.4f) to { erase() }) else listOf(Pair("?123", 1.4f) to { numbers = true; shifted = false; drawKeys() }, Pair(",", 1f) to { type(",") }, Pair("Space", 4f) to { type(" ") }, Pair(".", 1f) to { type(".") })
 		for ((definition, action) in controlKeys) controls.addView(key(definition.first, true, action), keyParams(definition.second))
+		returnKey = key(returnTitle, true) { type("\n") }
+		controls.addView(returnKey, keyParams(1.4f))
 		keys.addView(controls)
 	}
 	private fun type(text: String) {
-		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { if (mode == KeyboardMode.SEARCH && text == "\n") return; val field = activeField ?: search; field.text.replace(field.selectionStart.coerceAtLeast(0), field.selectionEnd.coerceAtLeast(0), text); return }
+		if (mode == KeyboardMode.FIELD_EDITING && text == "\n" && editingField?.third == false) return showPreview()
+		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { if (mode == KeyboardMode.SEARCH && text == "\n") return; val field = activeField ?: search; val (start, end) = KeyboardSelection.range(field.text, field.selectionStart, field.selectionEnd); field.text.replace(start, end, text); return }
 		val connection = currentInputConnection ?: return
-		if (text == "\n") { val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE; if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) connection.performEditorAction(action) else connection.commitText("\n", 1) }
-		else connection.commitText(text, 1)
+		val action = if (text == "\n") currentInputEditorInfo?.imeOptions?.let(::returnAction) else null
+		if (action != null) connection.performEditorAction(action) else connection.commitText(text, 1)
 		updateMatches(text.length == 1 && (text[0].isLetterOrDigit() || text == "-"))
 	}
 	private fun refresh() {
-		try { snapshot = NativeCore.execute(this, JSONObject().put("action", "keyboard"), true).getJSONObject("data"); selected = null; values = JSONObject(); showTyping() }
-		catch (error: Exception) { matches = emptyList(); candidateStrip.removeAllViews(); allButton.visibility = View.GONE; showTyping(false); status.text = "Open TypeRelay and sync. ${error.message}"; status.visibility = View.VISIBLE }
+		try { loadSnapshot(); selected = null; values = JSONObject(); showTyping() }
+		catch (error: Exception) { snapshot = JSONObject(); matches = emptyList(); candidateStrip.removeAllViews(); allButton.visibility = View.GONE; showTyping(false); status.text = "Open TypeRelay and sync. ${error.message}"; status.visibility = View.VISIBLE }
+	}
+	private fun loadSnapshot() { snapshot = NativeCore.execute(this, JSONObject().put("action", "keyboard"), true).getJSONObject("data") }
+	private fun clearStaleSelection(error: Exception): Boolean {
+		if ((error as? NativeCore.CoreException)?.status != 409) return false
+		values = JSONObject(); refresh(); status.text = error.message; status.visibility = View.VISIBLE
+		return true
 	}
 	private fun parseMatch(value: JSONObject) = SnippetMatch(value.getString("id"), value.getString("library"), value.optString("title"), value.optString("trigger"), value.optString("preview"))
 	private fun resultRow(match: SnippetMatch): View {
@@ -193,11 +213,32 @@ class SnippetKeyboard: InputMethodService() {
 		row.addView(TextView(this).apply { text = match.preview; setTextColor(palette.text); setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f); maxLines = 1; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(0, -1, 1f))
 		return row
 	}
-	private fun matchRequest(kind: String, input: String): JSONObject = NativeCore.execute(this, JSONObject().put("action", "keyboard_matches").put("generation", snapshot.getString("generation")).put("mode", kind).put(if (kind == "typing") "context" else "query", input), true).getJSONObject("data")
+	private fun matchRequest(kind: String, input: String): JSONObject {
+		val request = JSONObject().put("action", "keyboard_matches").put("mode", kind).put(if (kind == "typing") "context" else "query", input)
+		fun match() = NativeCore.execute(this, request.put("generation", snapshot.optString("generation")), true).getJSONObject("data")
+		return try { match() } catch (error: NativeCore.CoreException) { if (error.status != 409) throw error; loadSnapshot(); match() }
+	}
 	private fun hostContext() = currentInputConnection?.getTextBeforeCursor(128, 0)?.toString()
 	private fun hostAfter() = currentInputConnection?.getTextAfterCursor(128, 0)?.toString()
-	private fun captureAnchor(part: String) { anchorContext = hostContext(); anchorAfter = hostAfter(); anchorFragment = part; anchorValid = anchorContext != null && currentInputConnection?.getSelectedText(0).isNullOrEmpty() && anchorContext!!.endsWith(part, ignoreCase = true) }
-	private fun validAnchor() = anchorValid && hostContext() == anchorContext && hostAfter() == anchorAfter && currentInputConnection?.getSelectedText(0).isNullOrEmpty() && (lastSelectionStart == -1 || lastSelectionStart == lastSelectionEnd)
+	private fun hostSelection(): Pair<Int, Int> {
+		if (Build.VERSION.SDK_INT >= 31) {
+			val text = currentInputConnection?.getSurroundingText(0, 0, 0)
+			if (text != null && text.offset >= 0) return text.offset + text.selectionStart to text.offset + text.selectionEnd
+		}
+		val request = android.view.inputmethod.ExtractedTextRequest().apply { hintMaxChars = 1; hintMaxLines = 1 }
+		val text = currentInputConnection?.getExtractedText(request, 0)
+		if (text != null && text.startOffset >= 0 && text.selectionStart >= 0 && text.selectionEnd >= 0) return text.startOffset + text.selectionStart to text.startOffset + text.selectionEnd
+		return lastSelectionStart to lastSelectionEnd
+	}
+	private fun captureAnchor(part: String) {
+		val (start, end) = hostSelection()
+		anchorCursor = start; anchorContext = hostContext(); anchorAfter = hostAfter(); anchorFragment = part
+		anchorValid = start == end && anchorContext != null && currentInputConnection?.getSelectedText(0).isNullOrEmpty() && anchorContext!!.endsWith(part, ignoreCase = true)
+	}
+	private fun validAnchor(): Boolean {
+		val (start, end) = hostSelection()
+		return anchorValid && KeyboardSelection.sameCursor(anchorCursor, start, end) && hostContext() == anchorContext && hostAfter() == anchorAfter && currentInputConnection?.getSelectedText(0).isNullOrEmpty()
+	}
 	private fun recordFor(match: SnippetMatch): JSONObject? { val libraries = snapshot.optJSONArray("libraries") ?: return null; for (index in 0 until libraries.length()) { val library = libraries.getJSONObject(index); if (library.optString("_id") != match.library) continue; val records = library.optJSONArray("records") ?: continue; for (recordIndex in 0 until records.length()) { val record = records.getJSONObject(recordIndex); if (record.optString("id") == match.id) return record } }; return null }
 	private fun updateMatches(autoExpand: Boolean = false) {
 		if (mode != KeyboardMode.TYPING) return
@@ -205,18 +246,19 @@ class SnippetKeyboard: InputMethodService() {
 		if (blocked) { matches = emptyList(); fragment = ""; stripRow.visibility = View.GONE; return }
 		stripRow.visibility = View.VISIBLE; allButton.visibility = View.VISIBLE; allDivider.visibility = View.VISIBLE; allButton.text = "All"; allButton.setOnClickListener { showSearch(true) }
 		try {
+			val generation = snapshot.optString("generation")
 			val result = matchRequest("typing", hostContext() ?: "")
 			fragment = result.optString("fragment")
 			val found = result.getJSONArray("matches"); matches = (0 until found.length()).map { parseMatch(found.getJSONObject(it)) }
 			for (match in matches) candidateStrip.addView(button("${match.trigger}  ${match.title}") { select(match, KeyboardMode.TYPING) }, LinearLayout.LayoutParams(dp(148), dp(44)).apply { marginEnd = dp(4) })
 			candidateScroll.visibility = if (matches.isEmpty()) View.INVISIBLE else View.VISIBLE
-			if (autoExpand && !result.isNull("exact")) select(parseMatch(result.getJSONObject("exact")), KeyboardMode.TYPING)
+			if (autoExpand && generation == snapshot.optString("generation") && !result.isNull("exact")) select(parseMatch(result.getJSONObject("exact")), KeyboardMode.TYPING)
 		} catch (error: Exception) { candidateScroll.visibility = View.INVISIBLE; status.text = error.message ?: "Snippets unavailable"; status.visibility = View.VISIBLE }
 	}
 	private fun showTyping(update: Boolean = true) { mode = KeyboardMode.TYPING; selected = null; activeField = null; anchorValid = false; browseAll = false; typingLayer.visibility = View.VISIBLE; overlayLayer.visibility = View.GONE; searchPanel.visibility = View.GONE; search.setText(""); if (update) updateMatches() }
 	private fun showSearch(browse: Boolean, newSearch: Boolean = true) {
 		if (blocked) return
-		if (newSearch) { captureAnchor(fragment); browseAll = browse }
+		if (newSearch) { captureAnchor(""); browseAll = browse }
 		mode = KeyboardMode.SEARCH; selected = null; activeField = search; typingLayer.visibility = View.VISIBLE; overlayLayer.visibility = View.GONE; stripRow.visibility = View.GONE; searchPanel.visibility = View.VISIBLE; status.visibility = View.GONE
 		if (newSearch) search.setText("")
 		updateSearch()
@@ -244,17 +286,31 @@ class SnippetKeyboard: InputMethodService() {
 	private fun select(match: SnippetMatch, returnMode: KeyboardMode) {
 		if (returnMode == KeyboardMode.TYPING) captureAnchor(fragment)
 		if (!validAnchor()) { if (mode == KeyboardMode.SEARCH) showTyping(); status.text = "Text changed. Select the snippet again."; status.visibility = View.VISIBLE; return }
-		selected = recordFor(match) ?: return; selectedLibrary = match.library; values = JSONObject(); previewReturnMode = returnMode
+		selected = recordFor(match) ?: return; selectedLibrary = match.library; selectionKey = ""; values = JSONObject(); previewReturnMode = returnMode
 		try { val rendered = render(true); if ((rendered.optJSONArray("fields")?.length() ?: 0) > 0 || rendered.has("html") || (rendered.optJSONArray("assets")?.length() ?: 0) > 0 || keyActions(rendered).isNotEmpty()) showPreview() else insert(false) }
-		catch (error: Exception) { status.text = error.message ?: "This snippet could not be rendered."; status.visibility = View.VISIBLE }
+		catch (error: Exception) { if (!clearStaleSelection(error)) { status.text = error.message ?: "This snippet could not be rendered."; status.visibility = View.VISIBLE } }
 	}
-	private fun render(preview: Boolean): JSONObject = NativeCore.execute(this, JSONObject().put("action", "keyboard_render").put("generation", snapshot.getString("generation")).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("values", values).put("preview", preview), true).getJSONObject("data")
+	private fun render(preview: Boolean, answers: JSONObject = values): JSONObject {
+		val request = JSONObject().put("action", "keyboard_render").put("generation", snapshot.getString("generation")).put("selection_key", selectionKey).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("values", answers).put("preview", preview)
+		val rendered = NativeCore.execute(this, request, true).getJSONObject("data")
+		selectionKey = rendered.getString("selection_key")
+		renderedGeneration = rendered.getString("generation")
+		return rendered
+	}
 	private fun keyActions(rendered: JSONObject): String = listOfNotNull("Enter".takeIf { rendered.optInt("enter_actions") > 0 }, "Tab".takeIf { rendered.optInt("tab_actions") > 0 }).joinToString(" and ")
 	private fun previewText(rendered: JSONObject): String {
 		val source = rendered.optString("text"); val cursor = rendered.optJSONObject("cursor")
 		if (cursor != null) return source.substring(0, cursor.getInt("utf16")) + "▏ [Cursor position]" + source.substring(cursor.getInt("utf16"))
 		val steps = rendered.optJSONArray("steps") ?: return source
 		return (0 until steps.length()).joinToString("") { index -> val step = steps.getJSONObject(index); when (step.optString("kind")) { "enter" -> "⏎ [Enter key]"; "tab" -> "⇥ [Tab key]"; else -> step.optString("text") } }
+	}
+	private fun showFields(rendered: JSONObject) {
+		val definitions = rendered.optJSONObject("variables") ?: rendered.optJSONObject("template")?.optJSONObject("variables") ?: JSONObject(); val fields = rendered.optJSONArray("fields") ?: JSONArray()
+		for (index in 0 until fields.length()) {
+			val name = fields.getString(index); val definition = definitions.optJSONObject(name) ?: JSONObject(); val label = definition.optString("label").ifEmpty { name }
+			if (!values.has(name)) values.put(name, definition.optString("default"))
+			overlayBody.addView(button("$label: ${values.optString(name)}") { showFieldEditing(name, label, definition.optBoolean("multiline")) }, LinearLayout.LayoutParams(-1, dp(48)))
+		}
 	}
 	private fun showPreview(message: String? = null, messageIsError: Boolean = true) {
 		val record = selected ?: return showTyping()
@@ -263,12 +319,8 @@ class SnippetKeyboard: InputMethodService() {
 		prepareOverlay(title) { if (previewReturnMode == KeyboardMode.SEARCH) showSearch(browseAll, false) else showTyping() }
 		previewScroll = ScrollView(this).apply { isFillViewport = true; addView(overlayBody) }
 		try {
-			val rendered = render(true); val definitions = rendered.optJSONObject("variables") ?: rendered.optJSONObject("template")?.optJSONObject("variables") ?: JSONObject(); val fields = rendered.optJSONArray("fields") ?: JSONArray()
-			for (index in 0 until fields.length()) {
-				val name = fields.getString(index); val definition = definitions.optJSONObject(name) ?: JSONObject(); val label = definition.optString("label").ifEmpty { name }
-				if (!values.has(name)) values.put(name, definition.optString("default"))
-				overlayBody.addView(button("$label: ${values.optString(name)}") { showFieldEditing(name, label, definition.optBoolean("multiline")) }, LinearLayout.LayoutParams(-1, dp(48)))
-			}
+			val rendered = render(true)
+			showFields(rendered)
 			if (message != null) overlayBody.addView(TextView(this).apply { text = message; setTextColor(if (messageIsError) Color.RED else palette.muted); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setPadding(dp(8), dp(4), dp(8), dp(4)) })
 			overlayBody.addView(TextView(this).apply { text = previewText(rendered); setTextColor(palette.text); setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setPadding(dp(8), dp(8), dp(8), dp(8)) })
 			val keys = keyActions(rendered); val supported = keys.isEmpty()
@@ -289,20 +341,22 @@ class SnippetKeyboard: InputMethodService() {
 			val insert = button("Insert text") { insert(false) }.apply { isEnabled = supported }
 			overlayFooter.addView(insert, LinearLayout.LayoutParams(0, dp(48), 1.4f))
 		} catch (error: Exception) {
+			if (clearStaleSelection(error)) return
+			runCatching { render(true, JSONObject()) }.getOrNull()?.let { showFields(it) }
 			overlayBody.addView(TextView(this).apply { text = error.message ?: "This snippet could not be rendered."; setTextColor(palette.text); setPadding(dp(8), dp(8), dp(8), dp(8)) })
 			overlayFooter.addView(button("Cancel") { values = JSONObject(); showTyping() }, LinearLayout.LayoutParams(-1, dp(48)))
 		}
 		overlayLayer.addView(previewScroll, LinearLayout.LayoutParams(-1, 0, 1f)); overlayLayer.addView(overlayFooter)
 	}
 	private fun showFieldEditing(name: String, label: String, multiline: Boolean) {
-		mode = KeyboardMode.FIELD_EDITING; editingField = Triple(name, label, multiline); typingLayer.visibility = View.VISIBLE; overlayLayer.visibility = View.GONE; searchPanel.visibility = View.GONE; stripRow.visibility = View.VISIBLE; candidateStrip.removeAllViews(); candidateScroll.visibility = View.VISIBLE; status.visibility = View.GONE
+		editingField = Triple(name, label, multiline); mode = KeyboardMode.FIELD_EDITING; typingLayer.visibility = View.VISIBLE; overlayLayer.visibility = View.GONE; searchPanel.visibility = View.GONE; stripRow.visibility = View.VISIBLE; candidateStrip.removeAllViews(); candidateScroll.visibility = View.VISIBLE; status.visibility = View.GONE
 		val field = input(label).apply { isSingleLine = !multiline; setText(values.optString(name)); setSelection(text.length); addTextChangedListener(object: android.text.TextWatcher { override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}; override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { values.put(name, s.toString()) }; override fun afterTextChanged(s: android.text.Editable?) {} }) }
 		candidateStrip.addView(TextView(this).apply { text = label; setTextColor(palette.text); gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, dp(8), 0) }, LinearLayout.LayoutParams(-2, dp(44)))
 		candidateStrip.addView(field, LinearLayout.LayoutParams(dp(220), dp(44))); activeField = field; field.requestFocus()
 		allButton.visibility = View.VISIBLE; allButton.text = "Done"; allButton.setOnClickListener { showPreview() }
 	}
 	private fun recordUsage(characters: Int) {
-		try { NativeCore.execute(this, JSONObject().put("action", "keyboard_usage").put("generation", snapshot.getString("generation")).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("kind", "insert").put("characters", characters.coerceAtLeast(0)), true) } catch (_: Exception) { }
+		try { NativeCore.recordUsage(this, JSONObject().put("action", "keyboard_usage").put("generation", renderedGeneration).put("selection_key", selectionKey).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("kind", "insert").put("characters", characters.coerceAtLeast(0))) } catch (_: Exception) { }
 	}
 	private fun insert(rich: Boolean) {
 		try {
@@ -316,17 +370,21 @@ class SnippetKeyboard: InputMethodService() {
 			finally { connection.endBatchEdit() }
 			recordUsage(rendered.optInt("characters", rendered.getString("text").codePointCount(0, rendered.getString("text").length)) - anchorFragment.codePointCount(0, anchorFragment.length))
 			selected = null; values = JSONObject(); showTyping()
-		} catch (error: Exception) { if (selected == null) { showTyping(); status.text = error.message; status.visibility = View.VISIBLE } else showPreview(error.message ?: "The snippet could not be inserted.") }
+		} catch (error: Exception) { if (clearStaleSelection(error)) return; if (selected == null) { showTyping(); status.text = error.message; status.visibility = View.VISIBLE } else showPreview(error.message ?: "The snippet could not be inserted.") }
 	}
 	private fun insertImage(id: String) {
 		try {
 			if (Build.VERSION.SDK_INT < 25 || blocked) throw Exception("Use copy/paste from TypeRelay for this field.")
-			val rendered = render(false); if (keyActions(rendered).isNotEmpty()) { showPreview(); return }
-			require(id.matches(Regex("[a-f0-9]{64}")))
-			val data = File(NativeCore.shared(this), "assets/$id").readText(); val mime = data.substringAfter("data:").substringBefore(';')
-			if (currentInputEditorInfo.contentMimeTypes?.any { ClipDescription.compareMimeTypes(mime, it) } != true) throw Exception("This app does not accept this image type. Insert plain text instead.")
-			val directory = File(cacheDir, "keyboard").apply { mkdirs() }; val extension = when (mime) { "image/png" -> "png"; "image/jpeg" -> "jpg"; "image/webp" -> "webp"; "image/gif" -> "gif"; else -> throw Exception("Unsupported image type") }; val output = File(directory, "$id.$extension"); output.writeBytes(Base64.decode(data.substringAfter(','), Base64.DEFAULT))
-			val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", output)
+			val (uri, mime) = synchronized(NativeCore.keyboardCacheLock) {
+				val rendered = render(false); if (keyActions(rendered).isNotEmpty()) { showPreview(); return }
+				val assets = rendered.optJSONArray("assets") ?: JSONArray()
+				require(id.matches(Regex("[a-f0-9]{64}")) && (0 until assets.length()).any { assets.optString(it) == id })
+				val data = File(NativeCore.shared(this), "assets/$id").readText(); val mime = data.substringAfter("data:").substringBefore(';')
+				if (currentInputEditorInfo.contentMimeTypes?.any { ClipDescription.compareMimeTypes(mime, it) } != true) throw Exception("This app does not accept this image type. Insert plain text instead.")
+				val directory = File(cacheDir, "keyboard").apply { mkdirs() }; val extension = when (mime) { "image/png" -> "png"; "image/jpeg" -> "jpg"; "image/webp" -> "webp"; "image/gif" -> "gif"; else -> throw Exception("Unsupported image type") }; val output = File(directory, "$id.$extension"); output.writeBytes(Base64.decode(data.substringAfter(','), Base64.DEFAULT))
+				try { render(false) } catch (error: Exception) { output.delete(); throw error }
+				FileProvider.getUriForFile(this, "$packageName.fileprovider", output) to mime
+			}
 			if (!validAnchor()) throw Exception("Text changed. Select the snippet again.")
 			val connection = currentInputConnection ?: throw Exception("This field cannot accept the image.")
 			connection.beginBatchEdit()
@@ -334,6 +392,6 @@ class SnippetKeyboard: InputMethodService() {
 			finally { connection.endBatchEdit() }
 			recordUsage(0)
 			selected = null; values = JSONObject(); showTyping()
-		} catch (error: Exception) { showPreview(error.message ?: "The image could not be inserted.") }
+		} catch (error: Exception) { if (!clearStaleSelection(error)) showPreview(error.message ?: "The image could not be inserted.") }
 	}
 }

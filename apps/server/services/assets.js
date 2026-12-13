@@ -14,8 +14,15 @@ export class Assets {
 	static maximumStored = 2 * 1048576;
 	static maximumDimension = 2048;
 	static types = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+	static metadataFields = 'id mime_type size width height animated';
 	static id(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
-	static metadata(asset) { return { id: asset.id, mime_type: asset.mime_type, size: asset.size, width: asset.width, height: asset.height, animated: asset.animated, source_urls: asset.source_urls || [] }; }
+	static metadata(asset, sources = []) { return { id: asset.id, mime_type: asset.mime_type, size: asset.size, width: asset.width, height: asset.height, animated: asset.animated, source_urls: sources }; }
+	static ownerField(user) { return 'sources_by_user.' + Support.id(String(user)); }
+	static sourceField(user, library) { return Assets.ownerField(user) + (library ? '.libraries.' + Support.id(String(library)) : '.urls'); }
+	static ownedSources(ctx, asset, library) {
+		const owner = asset.sources_by_user?.[ctx.user];
+		return (library ? owner?.libraries?.[library] : owner?.urls) || [];
+	}
 	static async normalize(input) {
 		Support.assert(Buffer.isBuffer(input) && input.length > 0 && input.length <= Assets.maximumInput, 'Choose an image up to 5 MiB', 400);
 		const detected = await fileTypeFromBuffer(input);
@@ -24,24 +31,38 @@ export class Assets {
 		const metadata = await image.metadata();
 		Support.assert(metadata.width && metadata.height && metadata.width <= 16384 && (metadata.pageHeight || metadata.height) <= 16384, 'Invalid image dimensions', 400);
 		const animated = detected.mime === 'image/gif' && Number(metadata.pages || 1) > 1;
-		let data; let mimeType;
-		if (animated) { Support.assert(metadata.width <= Assets.maximumDimension && (metadata.pageHeight || metadata.height) <= Assets.maximumDimension, 'Animated image dimensions exceed 2048', 400); data = input; mimeType = 'image/gif'; }
-		else {
-			const pipeline = sharp(input, { limitInputPixels: 4096 * 4096 * 4 }).rotate().resize({ width: Assets.maximumDimension, height: Assets.maximumDimension, fit: 'inside', withoutEnlargement: true });
-			if (metadata.hasAlpha) { data = await pipeline.png({ compressionLevel: 9 }).toBuffer(); mimeType = 'image/png'; }
-			else { data = await pipeline.jpeg({ quality: 86, mozjpeg: true }).toBuffer(); mimeType = 'image/jpeg'; }
+		if (animated) {
+			Support.assert(metadata.width <= Assets.maximumDimension && (metadata.pageHeight || metadata.height) <= Assets.maximumDimension, 'Animated image dimensions exceed 2048', 400);
+			return Assets.accepted(input);
 		}
+		const pipeline = sharp(input, { limitInputPixels: 4096 * 4096 * 4 }).rotate().resize({ width: Assets.maximumDimension, height: Assets.maximumDimension, fit: 'inside', withoutEnlargement: true });
+		const data = metadata.hasAlpha ? await pipeline.png({ compressionLevel: 9 }).toBuffer() : await pipeline.jpeg({ quality: 86, mozjpeg: true }).toBuffer();
 		Support.assert(data.length <= Assets.maximumStored, 'Normalized image exceeds 2 MiB', 413);
-		const normalized = await sharp(data, { animated }).metadata();
-		return { id: Assets.id(data), data, mime_type: mimeType, size: data.length, width: normalized.width, height: normalized.pageHeight || normalized.height, animated };
+		const normalized = await sharp(data).metadata();
+		return { id: Assets.id(data), data, mime_type: metadata.hasAlpha ? 'image/png' : 'image/jpeg', size: data.length, width: normalized.width, height: normalized.height, animated: false };
 	}
 	static async put(ctx, input, sourceUrl = '', session = null) {
 		const asset = await Assets.normalize(input);
 		return Assets.save(ctx, asset, sourceUrl, session);
 	}
-	static async accept(ctx,input,expectedId='',sourceUrl='') {
-		Support.assert(Buffer.isBuffer(input)&&input.length>0&&input.length<=Assets.maximumStored,'Asset exceeds 2 MiB',413);const detected=await fileTypeFromBuffer(input);Support.assert(detected&&Assets.types.has(detected.mime),'Invalid image asset',415);const metadata=await sharp(input,{animated:true,limitInputPixels:4096*4096*4}).metadata();const height=metadata.pageHeight||metadata.height;Support.assert(metadata.width&&height&&metadata.width<=Assets.maximumDimension&&height<=Assets.maximumDimension,'Invalid normalized image dimensions',400);const asset={id:Assets.id(input),data:input,mime_type:detected.mime,size:input.length,width:metadata.width,height,animated:detected.mime==='image/gif'&&Number(metadata.pages||1)>1};Support.assert(!expectedId||asset.id===expectedId,'Asset hash does not match its URL',409);return Assets.save(ctx,asset,sourceUrl);
+	static async accepted(input, expectedId = '') {
+		Support.assert(Buffer.isBuffer(input) && input.length > 0 && input.length <= Assets.maximumStored, 'Asset exceeds 2 MiB', 413);
+		const id = Assets.id(input);
+		Support.assert(!expectedId || id === expectedId, 'Asset hash does not match its URL', 409);
+		const detected = await fileTypeFromBuffer(input).catch(() => null);
+		Support.assert(detected && Assets.types.has(detected.mime), 'Invalid image asset', 415);
+		// The GIF decoder can fill in missing pixels in an unterminated animation.
+		Support.assert(detected.mime !== 'image/gif' || input.at(-1) === 0x3b, 'Invalid image asset', 422);
+		const image = sharp(input, { animated: true, limitInputPixels: 4096 * 4096 * 4 });
+		const metadata = await image.metadata().catch(() => null);
+		Support.assert(metadata, 'Invalid image asset', 422);
+		const height = metadata.pageHeight || metadata.height;
+		Support.assert(metadata.width && height && metadata.width <= Assets.maximumDimension && height <= Assets.maximumDimension, 'Invalid normalized image dimensions', 400);
+		// Metadata only reads the headers. Stats consumes the pixels without retaining a decoded buffer.
+		await image.stats().catch(() => Support.assert(false, 'Invalid image asset', 422));
+		return { id, data: input, mime_type: detected.mime, size: input.length, width: metadata.width, height, animated: detected.mime === 'image/gif' && Number(metadata.pages || 1) > 1 };
 	}
+	static async accept(ctx, input, expectedId = '', sourceUrl = '') { return Assets.save(ctx, await Assets.accepted(input, expectedId), sourceUrl); }
 	static quota = { assets: 1000, bytes: 256 * 1048576 };
 	static maxSources = 10;
 	// Client-supplied source URLs are untrusted: bound their number and length.
@@ -56,9 +77,10 @@ export class Assets {
 		Support.assert(!used || (used.count < Assets.quota.assets && used.bytes < Assets.quota.bytes), `Image storage is full (${Assets.quota.assets} images or ${Assets.quota.bytes / 1048576} MiB per account); remove unused images or snippets first`, 413);
 	}
 	// Merges into the capped list in one update; $addToSet cannot bound the array.
-	static async addSources(account, id, sources, session) {
-		const existing = { $ifNull: ['$source_urls', []] };
-		return SnippetAsset.updateOne({ account, id }, [{ $set: { source_urls: { $slice: [{ $concatArrays: [existing, { $filter: { input: { $literal: [...new Set(sources)] }, cond: { $not: [{ $in: ['$$this', existing] }] } } }] }, Assets.maxSources] } } }], { session, updatePipeline: true });
+	static async addSources(ctx, id, sources, session, library) {
+		const field = Assets.sourceField(ctx.user, library);
+		const existing = { $ifNull: ['$' + field, []] };
+		return SnippetAsset.updateOne({ account: ctx.account, id }, [{ $set: { [field]: { $slice: [{ $concatArrays: [existing, { $filter: { input: { $literal: [...new Set(sources)] }, cond: { $not: [{ $in: ['$$this', existing] }] } } }] }, Assets.maxSources] } } }], { session, updatePipeline: true });
 	}
 	static async save(ctx,asset,sourceUrl='',session=null) {
 		const sources = Assets.sources(Array.isArray(sourceUrl) ? sourceUrl : sourceUrl ? [sourceUrl] : []);
@@ -66,10 +88,10 @@ export class Assets {
 		const write = async transaction => {
 			await Assets.admit(ctx, asset.id, transaction);
 			await SnippetAsset.updateOne({ account: ctx.account, id: asset.id }, update, { upsert: true, session: transaction });
-			if (sources.length) await Assets.addSources(ctx.account, asset.id, sources, transaction);
+			if (sources.length) await Assets.addSources(ctx, asset.id, sources, transaction);
 		};
 		if (session) await write(session); else await AccountAccess.write(ctx.account, write);
-		return Assets.metadata({ ...asset, source_urls: sources });
+		return Assets.metadata(asset, sources);
 	}
 	static async visible(ctx, ids, session = null) {
 		Support.assert(Array.isArray(ids) && ids.every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)), 'Invalid asset IDs', 400);
@@ -89,24 +111,24 @@ export class Assets {
 	static async get(ctx, id, includeData = false) {
 		Support.assert(typeof id === 'string' && /^[a-f0-9]{64}$/.test(id), 'Invalid asset ID', 400);
 		Support.assert((await Assets.visible(ctx, [id])).length, 'Asset not found', 404);
-		let query = SnippetAsset.findOne({ account: ctx.account, id });
-		if (includeData) query = query.select('+data');
-		const asset = await query.lean();
+		const asset = await SnippetAsset.findOne({ account: ctx.account, id }).select(Assets.metadataFields + ' ' + (includeData ? 'data' : Assets.sourceField(ctx.user))).lean();
 		Support.assert(asset, 'Asset not found', 404);
-		if (includeData) { const data = Buffer.isBuffer(asset.data) ? asset.data : Buffer.from(asset.data?.buffer || asset.data || []); asset.data = data; asset.size = data.length; }
-		return asset;
+		const metadata = Assets.metadata(asset, Assets.ownedSources(ctx, asset));
+		if (!includeData) return metadata;
+		const data = Buffer.isBuffer(asset.data) ? asset.data : Buffer.from(asset.data?.buffer || asset.data || []);
+		return { ...metadata, data, size: data.length };
 	}
 	static async presence(ctx, ids) {
 		Support.assert(Array.isArray(ids) && ids.length <= 1000 && ids.every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)), 'Invalid asset IDs', 400);
-		const assets = await SnippetAsset.find({ account: ctx.account, id: { $in: await Assets.visible(ctx, [...new Set(ids)]) } }).lean();
+		const assets = await SnippetAsset.find({ account: ctx.account, id: { $in: await Assets.visible(ctx, [...new Set(ids)]) } }).select(Assets.metadataFields + ' ' + Assets.sourceField(ctx.user)).lean();
 		const found = new Set(assets.map(asset => asset.id));
-		return { assets: assets.map(Assets.metadata), missing: [...new Set(ids)].filter(id => !found.has(id)) };
+		return { assets: assets.map(asset => Assets.metadata(asset, Assets.ownedSources(ctx, asset))), missing: [...new Set(ids)].filter(id => !found.has(id)) };
 	}
 	static async mergeSources(ctx, id, sources) {
 		Assets.sources(sources);
 		await AccountAccess.write(ctx.account, async session => {
 			Support.assert((await Assets.visible(ctx, [id], session)).includes(id), 'Image not found', 404);
-			const result = await Assets.addSources(ctx.account, id, sources, session);
+			const result = await Assets.addSources(ctx, id, sources, session);
 			Support.assert(result.matchedCount === 1, 'Image not found', 404);
 		});
 		return { saved: true };
@@ -133,7 +155,7 @@ export class Assets {
 	static budget() { return { assets: new Map(), remote: 0, embedded: 0, deadline: Date.now() + 60000 }; }
 	static maximumRemote = 32;
 	static maximumEmbedded = 64;
-	static async remote(ctx, value, session = null, deadline = Infinity) {
+	static async remote(ctx, value, session = null, deadline = Infinity, put = Assets.put) {
 		let url; try { url = new URL(value); } catch { Support.assert(false, 'Invalid remote image URL', 400); }
 		for (let redirects = 0; redirects <= 3; redirects++) {
 			const addresses = await Assets.publicHost(url);
@@ -149,7 +171,7 @@ export class Assets {
 				Support.assert(!length || length <= Assets.maximumInput, 'Remote image exceeds 5 MiB', 413);
 				const chunks = []; let total = 0;
 				for await (const chunk of response) { total += chunk.length; Support.assert(total <= Assets.maximumInput, 'Remote image exceeds 5 MiB', 413); chunks.push(chunk); }
-				return await Assets.put(ctx, Buffer.concat(chunks), url.href.length <= 2048 ? url.href : '', session);
+				return await put(ctx, Buffer.concat(chunks), url.href.length <= 2048 ? url.href : '', session);
 			} finally { response.destroy(); }
 		}
 		Support.assert(false, 'Remote image could not be downloaded', 422);

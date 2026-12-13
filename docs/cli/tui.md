@@ -45,6 +45,10 @@ F9 cycles Text, Code and Rich text. Text and Rich text support variables through
 
 Ctrl+M or F8 chooses another editable library with the same sync status. A save-and-move is one operation. Local-only and synchronized libraries cannot be mixed in an offline move because their server identities differ.
 
+In the image dialog, press Tab or F2 to move between fields. Press Ctrl+S to insert the image or Esc to cancel. Then save or close the snippet.
+
+When you resolve a conflict, Ctrl+S updates the original snippet. If you select another library, use **Save as New** to create a copy there.
+
 ## Variables
 
 F11 opens the variable picker/settings. Ctrl+S inserts the selected variable; F4 saves settings for an existing variable without inserting a duplicate reference. Copy opens **Fill and copy** when the snippet needs values. In the fill form, Tab/F2 changes fields, Ctrl+T inserts a tab and Ctrl+C copies the result.
@@ -58,6 +62,8 @@ Ctrl+S saves locally. Changes to enrolled libraries are queued for background sy
 Press Ctrl+P and type to find commands for connection, enrollment, import, export, conflict resolution, personal abbreviations, validation, and legacy migration. Espanso conversion produces YAML; import that YAML to create a library. Use the web app for billing and team administration, and the desktop app for OS permissions and autostart. `typerelay doctor` remains a CLI command.
 
 ## Concurrent changes
+
+If the library’s sharing settings change while you edit, TypeRelay keeps the draft and stops the save. Check who has access. To confirm the destination, press Ctrl+P, choose **Draft destination library**, enter the library name and press Enter. You can choose the same library or a different one. Press Ctrl+S to save.
 
 External database changes refresh lists without discarding an active draft. If the highlighted snippet disappears from the open library or from search results, select another snippet before pressing Enter. Saving a stale editor is rejected so it cannot overwrite a newer revision. Use Commands to review the saved version, export the draft, or save it as a new snippet. On Windows, continuous expansion is paused while the TUI is focused; on Omarchy only the registered TUI terminal window is suppressed.
 

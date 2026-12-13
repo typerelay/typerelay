@@ -17,6 +17,14 @@ enum Destination { Files, Browse, Settings, Trash, Recovery, Quit }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GlobalHit { library_id: String, snippet_id: String, file_index: usize, entry_index: usize }
 
+impl GlobalHit {
+    fn resolve<'a>(&self, files: &'a [OpenFile]) -> Option<(&'a OpenFile, &'a Match)> {
+        let file = files.get(self.file_index)?;
+        if file.id != self.library_id || file.ids.get(self.entry_index)? != &self.snippet_id { return None; }
+        Some((file, file.entries.get(self.entry_index)?))
+    }
+}
+
 struct SyncDetails {
     recovery: Option<String>,
     failure: Option<String>,
@@ -58,6 +66,7 @@ pub struct App {
     settings: SettingsStore,
     pub screen: Screen,
     files: Vec<OpenFile>,
+    pending_merges: std::collections::BTreeSet<String>,
     file_state: ListState,
     global_search: TextArea<'static>,
     global_search_focused: bool,
@@ -101,12 +110,13 @@ pub struct App {
     selected_ids: std::collections::BTreeSet<String>,
     selection_anchor: Option<String>,
     move_destination: Option<String>,
+    move_audience: Option<String>,
     move_choices: Vec<serde_json::Value>,
     move_state: ListState,
     move_from: Screen,
     move_items: Vec<serde_json::Value>,
     pending_batch: Option<(String, Option<String>, Vec<serde_json::Value>)>,
-	pending_merge:Option<(String,String,usize)>,
+	pending_merge:Option<(String,String,usize,String,String)>,
     bulk_buttons: Vec<Rect>,
     pending_trash: Option<(String, Vec<serde_json::Value>)>,
     recovery_text: TextArea<'static>,
@@ -129,15 +139,16 @@ pub struct App {
 impl App {
     const EDITOR_ACTIONS: [&'static str;4] = ["Cancel (esc)","Refine with AI (ctrl+g)","Undo (ctrl+z)","Save (ctrl+s)"];
     pub fn new(store: EditorStore, settings: SettingsStore) -> Result<Self> {
-        let files = Self::load_files(&store)?;
+        let db = Database::open(&store.directory)?;
+        let (files, pending_merges) = Self::load_files(&db)?;
         let mut file_state = ListState::default();
         file_state.select(Some(0));
         let identity = Draft::identity(settings.config_dir())?;
-        let db = Database::open(&store.directory)?;
+        db.restore_draft_identity(settings.config_dir(), &identity)?;
         let drafts = Draft::available(&store.directory, db.drafts(&identity)?)?;
         let sync_details = SyncDetails::load(&db)?;
         let draft_gate = !drafts.is_empty();
-        Ok(Self { workflow: draft_gate.then(||Workflow::drafts(drafts)), draft_record: None, sync_details, draft_lock: None, identity, draft_gate, operation: None, indent: "\t".into(), ai_dialog:None, writing:None, writing_undo:Vec::new(), writing_buttons:Vec::new(), editor_buttons:Vec::new(), model_button:Rect::default(), selection_buttons:Vec::new(), move_buttons:Vec::new(), search_query:String::new(), search_scope:None,  search_hits:Vec::new(), search_selection:None,  search_done:true, store, settings, screen: Screen::Files, files, file_state, global_search: TextArea::default(), global_search_focused: false, global_hits: Vec::new(), global_state: ListState::default(), global_edit: false, snippets_state: ListState::default(), file: None, search: TextArea::default(), search_focused: false, trigger: TextArea::default(), title: TextArea::default(), language: "plain_text".into(), code: false, template:false, rich:false, rich_preview:false,rich_image:None,image_source:TextArea::default(),image_alt:TextArea::default(),image_title:TextArea::default(),image_width:Self::text("640"),image_focus:0, variables:Default::default(), template_dialog:None, fill_base:None, copy_identity:None, rich_fill:None, preview_x: 0, expansion: TextArea::default(), name: TextArea::default(), url: TextArea::default(), editor_focus: 0, editing: None, original_entry: None, original_url: String::new(), prefix: TextArea::default(), original_prefix: String::new(), pending: None, pending_delete: None, selected_ids: std::collections::BTreeSet::new(), selection_anchor: None, move_destination: None, move_choices: Vec::new(), move_state: ListState::default(), move_from: Screen::Browse, move_items: Vec::new(), pending_batch: None,pending_merge:None, bulk_buttons: Vec::new(), pending_trash: None, recovery_text: TextArea::default(), trash_rows: Vec::new(), trash_state: ListState::default(), trash_buttons: Vec::new(), confirm_from: Screen::Files, status: "Choose a file, or create a new one".into(), error: false, quit: false, toolbar: Vec::new(), list_area: Rect::default(), field_areas: Vec::new(), save_area: Rect::default(), cancel_area: Rect::default(), confirm_buttons: Vec::new(),merge_button:Rect::default() })
+        Ok(Self { workflow: draft_gate.then(||Workflow::drafts(drafts)), draft_record: None, sync_details, draft_lock: None, identity, draft_gate, operation: None, indent: "\t".into(), ai_dialog:None, writing:None, writing_undo:Vec::new(), writing_buttons:Vec::new(), editor_buttons:Vec::new(), model_button:Rect::default(), selection_buttons:Vec::new(), move_buttons:Vec::new(), search_query:String::new(), search_scope:None,  search_hits:Vec::new(), search_selection:None,  search_done:true, store, settings, screen: Screen::Files, files, pending_merges, file_state, global_search: TextArea::default(), global_search_focused: false, global_hits: Vec::new(), global_state: ListState::default(), global_edit: false, snippets_state: ListState::default(), file: None, search: TextArea::default(), search_focused: false, trigger: TextArea::default(), title: TextArea::default(), language: "plain_text".into(), code: false, template:false, rich:false, rich_preview:false,rich_image:None,image_source:TextArea::default(),image_alt:TextArea::default(),image_title:TextArea::default(),image_width:Self::text("640"),image_focus:0, variables:Default::default(), template_dialog:None, fill_base:None, copy_identity:None, rich_fill:None, preview_x: 0, expansion: TextArea::default(), name: TextArea::default(), url: TextArea::default(), editor_focus: 0, editing: None, original_entry: None, original_url: String::new(), prefix: TextArea::default(), original_prefix: String::new(), pending: None, pending_delete: None, selected_ids: std::collections::BTreeSet::new(), selection_anchor: None, move_destination: None, move_audience: None, move_choices: Vec::new(), move_state: ListState::default(), move_from: Screen::Browse, move_items: Vec::new(), pending_batch: None,pending_merge:None, bulk_buttons: Vec::new(), pending_trash: None, recovery_text: TextArea::default(), trash_rows: Vec::new(), trash_state: ListState::default(), trash_buttons: Vec::new(), confirm_from: Screen::Files, status: "Choose a file, or create a new one".into(), error: false, quit: false, toolbar: Vec::new(), list_area: Rect::default(), field_areas: Vec::new(), save_area: Rect::default(), cancel_area: Rect::default(), confirm_buttons: Vec::new(),merge_button:Rect::default() })
     }
     fn cancel_writing(&mut self) {
         if let Some((id,_,_,_))=self.writing.take(){let root=self.settings.config_dir().to_path_buf();std::thread::spawn(move||{let _=typerelay_client::native_ai::NativeAi::request(&root,serde_json::json!({"op":"cancel","id":id}));});self.message("Refinement cancelled",false);}
@@ -164,7 +175,13 @@ impl App {
         if query!=self.search_query||scope!=self.search_scope {self.rebuild_global_hits();changed=true;}
         changed
     }
-    fn load_files(store: &EditorStore) -> Result<Vec<OpenFile>> { store.files()?.iter().map(|name| store.open(name)).collect() }
+    fn load_files(db: &Database) -> Result<(Vec<OpenFile>, std::collections::BTreeSet<String>)> {
+        let transaction = db.connection.unchecked_transaction()?;
+        let files = db.names()?.iter().map(|name| db.editor(name)).collect::<Result<_>>()?;
+        let pending_merges = db.pending_merges()?;
+        transaction.commit()?;
+        Ok((files, pending_merges))
+    }
     fn text(value: &str) -> TextArea<'static> { TextArea::new(value.split('\n').map(str::to_owned).collect()) }
     fn value(field: &TextArea<'_>) -> String { field.lines().join("\n") }
     fn global_active(&self) -> bool { !Self::value(&self.global_search).is_empty() }
@@ -193,16 +210,22 @@ impl App {
         match rows {Ok(rows)=>self.publish_search(rows, preserve_selection),Err(error)=>{self.publish_search(Vec::new(), preserve_selection);self.message(error.to_string(),true);}}
     }
     fn reload_files(&mut self, preserve_selection: bool) -> Result<()> {
-        self.files = Self::load_files(&self.store)?;
+        (self.files, self.pending_merges) = Self::load_files(&Database::open(&self.store.directory)?)?;
         if self.file_state.selected().is_some_and(|index| index > self.files.len()) { self.file_state.select(Some(self.files.len())); }
         self.rebuild_search(preserve_selection);
         Ok(())
     }
     fn library_label(&self, file: &OpenFile) -> String {
-        let label = typerelay_client::sync::Sync::label(self.settings.config_dir(), &self.store.directory, &file.name);
-        format!("{} ({}){}", file.name, file.entries.len(), label.strip_prefix(&file.name).unwrap_or(""))
+        let suffix = if self.pending_merges.contains(&file.id) { " · Merge pending" } else { "" };
+        format!("{} ({}){suffix}", file.name, file.entries.len())
     }
-    fn draft(&self) -> Match { let replacement=Self::value(&self.expansion);let dynamic=self.template||(!self.code&&!self.rich&&(!self.variables.is_empty()||replacement.contains("{{")));Match { variables: self.variables.clone(), trigger: Self::value(&self.trigger), replace: replacement, title: Self::value(&self.title), kind: if self.rich { "rich_text" } else if self.code { "code" } else if dynamic { "template" } else { "plain_text" }.into(), language: self.language.clone() } }
+    fn draft(&self) -> Match {
+        let replacement = Self::value(&self.expansion);
+        let literal = self.original_entry.iter().chain(self.draft_record.iter().map(|draft| &draft.entry)).any(|entry| entry.kind == "plain_text" && entry.replace == replacement);
+        let dynamic = self.template || !self.variables.is_empty() || (!literal && replacement.contains("{{"));
+        let kind = if self.rich { "rich_text" } else if self.code { "code" } else if dynamic { "template" } else { "plain_text" };
+        Match { variables: self.variables.clone(), trigger: Self::value(&self.trigger), replace: replacement, title: Self::value(&self.title), kind: kind.into(), language: self.language.clone() }
+    }
     fn next_editor_field(&mut self, backwards: bool) {
         let order = [2, 0, 1, 5, 6, 7, 8, 9, 3, 4];
         let index = order.iter().position(|field| *field == self.editor_focus).unwrap_or(0);
@@ -216,9 +239,8 @@ impl App {
 	fn image(&mut self)->Result<()>{let db=typerelay_client::database::Database::open(&self.store.directory)?;let asset=typerelay_client::assets::Assets::import(&db,&Self::value(&self.image_source))?;let alt=Self::html(&Self::value(&self.image_alt));let title=Self::html(&Self::value(&self.image_title));let width=Self::value(&self.image_width);anyhow::ensure!(width.parse::<u16>().is_ok_and(|value|(32..=2048).contains(&value)),"Image width must be 32–2048");self.expansion.insert_str(format!("<img src=\"typerelay-asset:{}\" alt=\"{alt}\" title=\"{title}\" width=\"{width}\">",asset["id"].as_str().context("Missing asset ID")?));self.screen=Screen::Edit;self.rich_preview=false;self.message("Image cached locally; synced devices download it automatically",false);Ok(())}
     fn dirty(&self) -> bool {
         match self.effective_screen() {
-            Screen::Edit => self.draft_record.is_some() || self.original_entry.as_ref() != Some(&self.draft()) || self.move_destination.is_some(),
+            Screen::Edit | Screen::Image => self.draft_record.is_some() || self.original_entry.as_ref() != Some(&self.draft()) || self.move_destination.is_some(),
             Screen::Settings => Self::value(&self.url) != self.original_url || Self::value(&self.prefix) != self.original_prefix,
-            Screen::Image=>true,
 			_ => false,
         }
     }
@@ -234,7 +256,12 @@ impl App {
             Destination::Recovery => { self.show_recovery()?; }
             Destination::Trash => { self.load_trash()?; self.screen = Screen::Trash; }
             Destination::Quit => self.quit_preserving()?,
-            Destination::Files => { self.reload_files(false)?; self.file_state.select(Some(0)); self.global_edit = false; self.screen = Screen::Files; }
+            Destination::Files => {
+                self.screen = Screen::Files;
+                self.reload_files(self.global_edit)?;
+                self.file_state.select(Some(0));
+                self.global_edit = false;
+            }
             Destination::Browse => self.screen = if self.file.is_some() { Screen::Browse } else { Screen::Files },
             Destination::Settings => {
                 self.settings.reload()?;
@@ -249,6 +276,7 @@ impl App {
         Ok(())
     }
     fn leave(&mut self, destination: Destination) -> Result<()> {
+        anyhow::ensure!(self.effective_screen() != Screen::Image, "Finish adding the image or press Esc to cancel");
         self.cancel_writing();
         if self.dirty() {
             self.confirm_from = self.screen;
@@ -260,8 +288,8 @@ impl App {
     fn open_selected_file(&mut self) -> Result<()> {
         let index = self.file_state.selected().unwrap_or(0);
         if index == 0 { self.name = TextArea::default(); self.screen = Screen::NewFile; return Ok(()); }
-        let name = &self.files.get(index - 1).context("Select a file")?.name;
-        let next = self.store.open(name)?;
+        let id = &self.files.get(index - 1).context("Select a file")?.id;
+        let next = Database::open(&self.store.directory)?.editor_id(id)?;
         if self.file.as_ref().is_none_or(|file| file.id != next.id) { self.selected_ids.clear(); self.selection_anchor = None; }
         self.file = Some(next);
         self.search = TextArea::default();
@@ -274,9 +302,7 @@ impl App {
     }
     fn open_global_hit(&mut self) -> Result<()> {
         let hit = self.selected_global().cloned().context("Select a snippet")?;
-        let name = self.files.get(hit.file_index).context("Library is no longer available")?.name.clone();
-        let current = self.store.open(&name)?;
-        anyhow::ensure!(current.id == hit.library_id, "Library changed; search again");
+        let current = Database::open(&self.store.directory)?.editor_id(&hit.library_id).context("Library changed; search again")?;
         let index = current.ids.iter().position(|id| id == &hit.snippet_id).context("Snippet moved or was removed; search again")?;
         let previous_file = self.file.replace(current);
         let previous_search = std::mem::take(&mut self.search);
@@ -288,10 +314,12 @@ impl App {
         }
     }
     fn edit(&mut self, new: bool) -> Result<()> {
+        anyhow::ensure!(self.draft_record.is_none(), "Save or discard the active draft before editing another snippet");
         self.ensure_idle()?;
         self.settings.reload()?;
         self.move_destination = None;
         let file = self.file.as_ref().context("Choose a file first")?;
+        self.move_audience = file.audience.clone();
         typerelay_client::sync::Sync::editable(self.settings.config_dir(), &self.store.directory, &file.name)?;
         self.editing = if new { None } else { Some(self.selected().context("Select a snippet")?) };
         let entry = self.editing.map(|index| file.entries[index].clone()).unwrap_or(Match { variables: Default::default(), trigger: String::new(), replace: String::new(), ..Match::default() });
@@ -392,14 +420,16 @@ impl App {
         self.screen = Screen::Move;
         Ok(())
     }
-	fn request_merge(&mut self)->Result<()>{anyhow::ensure!(self.screen==Screen::Files,"Open the library picker first");anyhow::ensure!(!self.global_active(),"Clear search before merging a library");let index=self.file_state.selected().unwrap_or(0);anyhow::ensure!(index>0,"Choose a library to merge");let name=&self.files.get(index-1).context("Choose a source library")?.name;let db=typerelay_client::database::Database::open(&self.store.directory)?;let source=db.editor(name)?;let mut choices=db.merge_destinations(&source.id)?;for library in &mut choices{let id=library["_id"].as_str().context("Missing destination ID")?.to_owned();library["merge_sync"]=serde_json::json!(if db.synced(&id)?{"Synced"}else{"Local only"});library["merge_count"]=serde_json::json!(db.records(&id)?.iter().filter(|record|record["state"]=="active").count());}anyhow::ensure!(!choices.is_empty(),"No eligible destination. Upload a local destination before merging a synced library into it.");self.move_choices=choices;self.move_items=vec![serde_json::json!({"source":source.id,"name":source.name,"count":source.entries.len()})];self.move_state.select(Some(0));self.move_from=Screen::Files;self.screen=Screen::Move;Ok(())}
+	fn request_merge(&mut self)->Result<()>{anyhow::ensure!(self.screen==Screen::Files,"Open the library picker first");anyhow::ensure!(!self.global_active(),"Clear search before merging a library");let index=self.file_state.selected().unwrap_or(0);anyhow::ensure!(index>0,"Choose a library to merge");let id=&self.files.get(index-1).context("Choose a source library")?.id;let db=typerelay_client::database::Database::open(&self.store.directory)?;let transaction=db.connection.unchecked_transaction()?;let source=db.editor_id(id)?;let source_version=db.merge_version(&source.id)?;let mut choices=db.merge_destinations(&source.id)?;for library in &mut choices{let id=library["_id"].as_str().context("Missing destination ID")?.to_owned();library["merge_version"]=serde_json::json!(db.merge_version(&id)?);library["merge_sync"]=serde_json::json!(if db.synced(&id)?{"Synced"}else{"Local only"});library["merge_count"]=serde_json::json!(db.records(&id)?.iter().filter(|record|record["state"]=="active").count());}transaction.commit()?;anyhow::ensure!(!choices.is_empty(),"No eligible destination. Upload a local destination before merging a synced library into it.");self.move_choices=choices;self.move_items=vec![serde_json::json!({"source":source.id,"version":source_version,"name":source.name,"count":source.entries.len()})];self.move_state.select(Some(0));self.move_from=Screen::Files;self.screen=Screen::Move;Ok(())}
     fn choose_move(&mut self) -> Result<()> {
-        let destination = self.move_choices.get(self.move_state.selected().unwrap_or(0)).context("Choose a destination")?["_id"].as_str().context("Missing destination")?.to_owned();
+        let choice = self.move_choices.get(self.move_state.selected().unwrap_or(0)).context("Choose a destination")?;
+        let destination = choice["_id"].as_str().context("Missing destination")?.to_owned();
 		let source=if self.move_from==Screen::Files{self.move_items.first().and_then(|item|item["source"].as_str()).context("Missing merge source")?.to_owned()}else{self.file.as_ref().context("Choose a source")?.id.clone()};
         if self.move_from == Screen::Edit {
-            self.move_destination = if destination == source { None } else { Some(destination) };
+            self.move_destination = (destination != source).then_some(destination);
+            self.move_audience = Some(Database::audience(choice).to_owned());
             self.screen = Screen::Edit;
-		}else if self.move_from==Screen::Files{let count=self.move_items.first().and_then(|item|item["count"].as_u64()).unwrap_or(0)as usize;self.pending_merge=Some((source,destination,count));self.confirm_from=Screen::Move;self.screen=Screen::Confirm;
+		}else if self.move_from==Screen::Files{let count=self.move_items.first().and_then(|item|item["count"].as_u64()).unwrap_or(0)as usize;self.pending_merge=Some((source,destination,count,self.move_items[0]["version"].as_str().context("Missing source version")?.to_owned(),choice["merge_version"].as_str().context("Missing destination version")?.to_owned()));self.confirm_from=Screen::Move;self.screen=Screen::Confirm;
 		}else {
             self.pending_batch = Some((source, Some(destination), self.move_items.clone()));
             self.confirm_from = Screen::Move;
@@ -422,12 +452,13 @@ impl App {
         Ok(())
     }
     fn confirm(&mut self, choice: usize) -> Result<()> {
-		if let Some((source,destination,_))=self.pending_merge.clone(){if choice==0{let queued=typerelay_client::database::Database::open(&self.store.directory)?.merge(&source,&destination)?;if queued{let _=typerelay_client::sync::Sync::trigger(self.settings.config_dir());}self.reload_files(false)?;self.file_state.select(Some(0));self.screen=Screen::Files;self.message(if queued{"Merge queued"}else{"Libraries merged"},false);}else{self.screen=Screen::Files;}self.pending_merge=None;return Ok(());}
+		if let Some((source,destination,_,source_version,destination_version))=self.pending_merge.clone(){if choice==0{let queued=typerelay_client::database::Database::open(&self.store.directory)?.merge_reviewed(&source,&destination,&source_version,&destination_version)?;if queued{let _=typerelay_client::sync::Sync::trigger(self.settings.config_dir());}self.reload_files(false)?;self.file_state.select(Some(0));self.screen=Screen::Files;self.message(if queued{"Merge queued"}else{"Libraries merged"},false);}else{self.screen=Screen::Files;}self.pending_merge=None;return Ok(());}
         if let Some((source, destination, items)) = self.pending_batch.clone() {
             if choice == 0 {
-                typerelay_client::database::Database::open(&self.store.directory)?.batch(&source, destination.as_deref(), &items)?;
-                let name = self.file.as_ref().unwrap().name.clone();
-                self.file = Some(self.store.open(&name)?);
+                let db = Database::open(&self.store.directory)?;
+                let reviewed = destination.as_ref().map(|id| self.move_choices.iter().find(|row| row["_id"] == *id).context("Choose a destination again")).transpose()?;
+                db.batch_reviewed(&source, reviewed, &items)?;
+                self.file = Some(db.editor_id(&source)?);
                 self.selected_ids.clear(); self.selection_anchor = None; self.snippets_state.select(Some(0));
                 self.screen = Screen::Browse;self.rebuild_global_hits();
                 self.message(if destination.is_some() { "Selected snippets moved" } else { "Selected snippets moved to Trash" }, false);
@@ -487,15 +518,15 @@ impl App {
         self.copy_identity=match self.screen { Screen::Edit=>self.file.as_ref().and_then(|file|self.editing.and_then(|index|file.ids.get(index)).map(|id|(file.id.clone(),id.clone()))), Screen::Browse=>self.file.as_ref().and_then(|file|self.selected().and_then(|index|file.ids.get(index)).map(|id|(file.id.clone(),id.clone()))), Screen::Files=>self.selected_global().map(|hit|(hit.library_id.clone(),hit.snippet_id.clone())), _=>None };
 
         let (entry, base) = match self.screen {
-            Screen::Edit => (self.draft(), self.file.as_ref().map(|file| (file.name.clone(), file.revision))),
+            Screen::Edit => (self.draft(), self.file.as_ref().map(|file| (file.id.clone(), file.revision))),
             Screen::Browse => {
                 let file = self.file.as_ref().context("Choose a library")?;
-                (file.entries[self.selected().context("Select a snippet")?].clone(), Some((file.name.clone(), file.revision)))
+                (file.entries[self.selected().context("Select a snippet")?].clone(), Some((file.id.clone(), file.revision)))
             }
             Screen::Files => {
                 let hit = self.selected_global().context("Select a snippet")?;
-                let file = &self.files[hit.file_index];
-                (file.entries[hit.entry_index].clone(), Some((file.name.clone(), file.revision)))
+                let (file, entry) = hit.resolve(&self.files).context("Snippet changed. Search again")?;
+                (entry.clone(), Some((file.id.clone(), file.revision)))
             }
             _ => return Ok(()),
         };
@@ -529,7 +560,7 @@ impl App {
     }
     fn can_copy(&self) -> bool {
         match self.screen {
-            Screen::Files => self.selected_global().is_some(),
+            Screen::Files => self.selected_global().and_then(|hit| hit.resolve(&self.files)).is_some(),
             Screen::Browse => self.selected().is_some(),
             Screen::Edit | Screen::Recovery => true,
             _ => false,
@@ -578,15 +609,6 @@ impl App {
     }
     fn handle_inner(&mut self, event: Event) -> Result<()> {
         if self.workflow.is_some() { return self.workflow_event(event); }
-        if matches!(&event, Event::Key(key) if key.kind!=KeyEventKind::Release && key.modifiers.contains(KeyModifiers::CONTROL) && key.code==KeyCode::Char('p')) { self.workflow=Some(if self.draft_gate||self.screen==Screen::Edit||self.effective_screen()==Screen::Edit{Workflow::editor_commands()}else{Workflow::commands()}); return Ok(()); }
-
-        if let Some(dialog)=&mut self.ai_dialog {if dialog.event(event).is_some(){self.ai_dialog=None;}return Ok(());}
-        if matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.code==KeyCode::Esc)&&self.writing.is_some(){self.cancel_writing();return Ok(());}
-        if matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('g')) {
-            if self.screen==Screen::Edit{return self.write_action(0);}
-            if self.screen==Screen::Settings{self.ai_dialog=Some(crate::ai_dialog::Dialog::new(self.settings.config_dir().to_path_buf()));return Ok(());}
-        }
-        if self.screen==Screen::Edit&&matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('z')){return self.write_action(1);}
         if let Some(dialog)=&mut self.template_dialog {
             if let Some(outcome)=dialog.event(event) { match outcome {
                 crate::template_dialog::Outcome::Cancel=>(),
@@ -607,11 +629,22 @@ impl App {
                     }
                 },
 				crate::template_dialog::Outcome::Copy{rendered,values}=>{
-					if let Some((name,revision))=&self.fill_base{let current=self.store.open(name)?;anyhow::ensure!(current.revision==*revision,"Library changed; reopen the template before copying");}
-					if let Some(content)=self.rich_fill.take(){let(result,payload)=typerelay_client::panel::Panel::rich_payload(&self.store.directory,&content,values,false)?;typerelay_client::clipboard::PasteJob::copy_payload(payload)?;self.record_copy(result.characters);self.message(Self::copy_status(true,false,result.enter_actions,result.tab_actions),false);}else{let characters=rendered.text.chars().count();typerelay_client::clipboard::PasteJob::copy_text(rendered.text)?;self.record_copy(characters);self.message(Self::copy_status(false,rendered.cursor.is_some(),rendered.enter_actions,rendered.tab_actions),false);}
+					if let Some((id,revision))=&self.fill_base{let current=Database::open(&self.store.directory)?.editor_id(id)?;anyhow::ensure!(current.revision==*revision,"Library changed; reopen the template before copying");}
+					if let Some(content)=&self.rich_fill{let(result,payload)=typerelay_client::panel::Panel::rich_payload(&self.store.directory,content,values,false)?;typerelay_client::clipboard::PasteJob::copy_payload(payload)?;self.record_copy(result.characters);self.message(Self::copy_status(true,false,result.enter_actions,result.tab_actions),false);}else{let characters=rendered.text.chars().count();typerelay_client::clipboard::PasteJob::copy_text(rendered.text)?;self.record_copy(characters);self.message(Self::copy_status(false,rendered.cursor.is_some(),rendered.enter_actions,rendered.tab_actions),false);}
 				}
 			} self.template_dialog=None; self.fill_base=None;self.rich_fill=None; } return Ok(());
         }
+        if matches!(&event, Event::Key(key) if key.kind!=KeyEventKind::Release && key.modifiers.contains(KeyModifiers::CONTROL) && key.code==KeyCode::Char('p')) {
+            anyhow::ensure!(self.screen != Screen::Image, "Finish adding the image or press Esc to cancel");
+            self.workflow=Some(if self.draft_gate||self.screen==Screen::Edit||self.effective_screen()==Screen::Edit{Workflow::editor_commands()}else{Workflow::commands()}); return Ok(()); }
+
+        if let Some(dialog)=&mut self.ai_dialog {if dialog.event(event).is_some(){self.ai_dialog=None;}return Ok(());}
+        if matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.code==KeyCode::Esc)&&self.writing.is_some(){self.cancel_writing();return Ok(());}
+        if matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('g')) {
+            if self.screen==Screen::Edit{return self.write_action(0);}
+            if self.screen==Screen::Settings{self.ai_dialog=Some(crate::ai_dialog::Dialog::new(self.settings.config_dir().to_path_buf()));return Ok(());}
+        }
+        if self.screen==Screen::Edit&&matches!(&event,Event::Key(key) if key.kind!=KeyEventKind::Release&&key.modifiers.contains(KeyModifiers::CONTROL)&&key.code==KeyCode::Char('z')){return self.write_action(1);}
         if let Event::Key(key) = event {
             if key.kind == KeyEventKind::Release { return Ok(()); }
             if self.screen == Screen::Move {
@@ -662,7 +695,7 @@ impl App {
 				KeyCode::F(12) if self.screen==Screen::Edit&&self.rich=>{self.rich_preview = !self.rich_preview;self.rich_image=if self.rich_preview{self.preview_image()?}else{None};self.message(if self.rich_preview{"Rich-text preview"}else{"Rich-text Markdown source"},false);return Ok(());}
 				KeyCode::F(11) if self.screen == Screen::Edit && !self.code => { self.template_dialog=Some(crate::template_dialog::Dialog::variables(typerelay_core::template::Template{text:Self::value(&self.expansion),variables:self.variables.clone()})?);return Ok(()); }
                 KeyCode::F(10) if matches!(self.screen, Screen::Edit | Screen::Browse) || (self.screen == Screen::Files && self.global_active()) => return self.copy_current(),
-                KeyCode::F(2) => return self.toolbar_action(1),
+                KeyCode::F(2) if self.screen != Screen::Image => return self.toolbar_action(1),
                 KeyCode::F(5) => return self.toolbar_action(2),
                 KeyCode::F(6) => return self.toolbar_action(3),
                 KeyCode::F(8) => return self.request_move(),
@@ -837,7 +870,7 @@ impl App {
         else if self.screen == Screen::Files { let _ = self.reload_files(true); }
         else if self.screen == Screen::Browse && let Some(file) = &self.file {
             let selected = self.selected().and_then(|index| file.ids.get(index)).cloned();
-            match self.store.open(&file.name) {
+            match Database::open(&self.store.directory).and_then(|db| db.editor_id(&file.id)) {
                 Ok(current) => {
                     if typerelay_client::database::Database::open(&self.store.directory).and_then(|db|db.editable(&current.id)).is_err() { self.selected_ids.clear(); self.selection_anchor = None; }
                     self.search_selection = selected.map(|id| (current.id.clone(), id));
@@ -853,7 +886,7 @@ impl App {
     fn sync_status(&self, brief: bool) -> String {
         let worker = std::fs::read_to_string(self.settings.config_dir().join("sync/status")).ok();
         let failure = self.sync_details.failure.as_deref().unwrap_or_default();
-        let draft = if self.draft_record.as_ref().is_some_and(|draft|draft.entry==self.draft()&&draft.destination==self.move_destination) { "Draft stored locally · " } else if self.draft_record.is_some() { "Latest changes NOT stored · " } else { "" };
+        let draft = if self.draft_record.as_ref().is_some_and(|draft|draft.entry==self.draft()&&draft.destination==self.move_destination&&draft.destination_audience==self.move_audience) { "Draft stored locally · " } else if self.draft_record.is_some() { "Latest changes NOT stored · " } else { "" };
         if let Some(reason) = &self.sync_details.recovery {
             let editing = self.effective_screen() == Screen::Edit;
             let duplicate_failure = self.sync_details.recovery_reports_failure && failure == reason;
@@ -932,11 +965,13 @@ impl App {
                     let columns = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).split(parts[1]);
                     self.list_area = columns[0];
                     let items = self.global_hits.iter().filter(|_|self.search_done).map(|hit| {
-                        let file = &self.files[hit.file_index];
-                        ListItem::new(format!("{} · {}", file.name, file.entries[hit.entry_index].label()))
+                        match hit.resolve(&self.files) {
+                            Some((file, entry)) => ListItem::new(format!("{} · {}", file.name, entry.label())),
+                            None => ListItem::new("Snippet unavailable"),
+                        }
                     }).collect::<Vec<_>>();
                     frame.render_stateful_widget(List::new(items).block(Self::border(if !self.search_done{"Searching…".into()}else{format!("{} snippets — enter to edit", self.global_hits.len())}, !self.global_search_focused)).highlight_style(Style::default().bg(Color::DarkGray)).highlight_symbol("› "), columns[0], &mut self.global_state);
-                    let preview = self.selected_global().map(|hit| self.files[hit.file_index].entries[hit.entry_index].replace.clone()).unwrap_or_else(||if !self.search_done{"Searching…".into()}else if self.global_hits.is_empty(){"No matching snippets.".into()}else{"Select a snippet.".into()});
+                    let preview = self.selected_global().and_then(|hit| hit.resolve(&self.files)).map(|(_, entry)| entry.replace.clone()).unwrap_or_else(||if !self.search_done{"Searching…".into()}else if self.global_hits.is_empty(){"No matching snippets.".into()}else{"Select a snippet.".into()});
                     frame.render_widget(Paragraph::new(preview).scroll((0, self.preview_x)).block(Self::border("Preview · ←/→ scroll · ctrl+c Copy", false)), columns[1]);
                 } else {
                     let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).split(parts[1]);
@@ -949,7 +984,7 @@ impl App {
             }
             Screen::Move => {
                 let move_parts=Layout::vertical([Constraint::Min(3),Constraint::Length(3)]).split(body);self.list_area=move_parts[0];self.move_buttons=Self::button_layout(move_parts[1],&["Choose (enter)","Cancel (esc)"]);Self::button(frame,self.move_buttons[0],"Choose (enter)",!self.move_choices.is_empty());Self::button(frame,self.move_buttons[1],"Cancel (esc)",true);
-				let items=self.move_choices.iter().map(|library|ListItem::new(if self.move_from==Screen::Files{format!("{} · {} snippets · {}",library["merge_sync"].as_str().unwrap_or("Local only"),library["merge_count"].as_u64().unwrap_or(0),library["name"].as_str().unwrap_or("Library"))}else{format!("{} · {}",if library["shared"]==true{"Shared"}else{"Personal"},library["name"].as_str().unwrap_or("Library"))})).collect::<Vec<_>>();let title=if self.move_from==Screen::Files{"Merge destination"}else{"Destination"};frame.render_stateful_widget(List::new(items).block(Self::border(title,true)).highlight_style(Style::default().bg(Color::DarkGray)).highlight_symbol("› "),move_parts[0],&mut self.move_state);
+				let items=self.move_choices.iter().map(|library|ListItem::new(if self.move_from==Screen::Files{format!("{} · {} · {} snippets · {}",if library["shared"]==true{"Shared"}else{"Personal"},library["merge_sync"].as_str().unwrap_or("Local only"),library["merge_count"].as_u64().unwrap_or(0),library["name"].as_str().unwrap_or("Library"))}else{format!("{} · {}",if library["shared"]==true{"Shared"}else{"Personal"},library["name"].as_str().unwrap_or("Library"))})).collect::<Vec<_>>();let title=if self.move_from==Screen::Files{"Merge destination"}else{"Destination"};frame.render_stateful_widget(List::new(items).block(Self::border(title,true)).highlight_style(Style::default().bg(Color::DarkGray)).highlight_symbol("› "),move_parts[0],&mut self.move_state);
             }
             Screen::Browse => {
                 let parts=Layout::vertical([Constraint::Length(3),Constraint::Length(browse_height),Constraint::Min(3)]).split(body);let actions=Self::button_layout(parts[1],&browse_labels);self.selection_buttons=actions[..4].to_vec();self.bulk_buttons=actions[4..].to_vec();for(index,label)in browse_labels.iter().enumerate(){Self::button(frame,actions[index],label,index==2||self.selected().is_some());}
@@ -979,8 +1014,10 @@ impl App {
 				frame.render_widget(&self.trigger, trigger_row[2]);if self.rich&&self.rich_preview{if let Some(image)=&self.rich_image{let preview=Layout::horizontal([Constraint::Percentage(65),Constraint::Percentage(35)]).split(parts[2]);frame.render_widget(Paragraph::new(tui_markdown::from_str(&Self::value(&self.expansion))).wrap(Wrap{trim:false}).block(Self::border("Rich preview",false)),preview[0]);frame.render_widget(ratatui_image::Image::new(image),preview[1]);}else{frame.render_widget(Paragraph::new(tui_markdown::from_str(&Self::value(&self.expansion))).wrap(Wrap{trim:false}).block(Self::border("Rich preview",false)),parts[2]);}}else{frame.render_widget(&self.expansion, parts[2]);}
                 self.field_areas.extend([trigger_row[2], parts[2], title_area]);
                 frame.render_widget(Paragraph::new(self.status.as_str()).wrap(Wrap{trim:false}).style(Style::default().fg(if self.error{Color::Red}else{Color::Gray})),parts[3]);
-                let destination = self.move_destination.as_ref().and_then(|id| self.move_choices.iter().find(|library|library["_id"] == *id)).and_then(|library|library["name"].as_str()).unwrap_or("Current library");
-                frame.render_widget(Paragraph::new(format!("Library: {destination}")),parts[4]);
+                let destination = self.move_destination.as_ref().map(|id| self.move_choices.iter().find(|library|library["_id"] == *id).and_then(|library|library["name"].as_str()).unwrap_or(id)).unwrap_or("Current library");
+                let sharing = match self.move_audience.as_deref() { Some("personal") => "Personal", Some(_) => "Shared", None => "Review sharing" };
+                let label = if self.conflict_copy() { "Save as New only" } else { "Library" };
+                frame.render_widget(Paragraph::new(format!("{label}: {sharing} · {destination}")),parts[4]);
                 self.editor_buttons=Self::button_layout(parts[5],&editor_labels);for(index,label)in editor_labels.iter().enumerate(){Self::button(frame,self.editor_buttons[index],label,match index{2=>!self.code,3|4=>self.rich,_=>true});if self.editor_focus==index+5{frame.render_widget(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan)),self.editor_buttons[index]);}}
                 self.form_buttons(frame,parts[6]);
             }
@@ -1012,7 +1049,7 @@ impl App {
         if self.screen == Screen::Confirm {
             let dialog = Rect::new(area.x + (area.width - 56) / 2, area.y + (area.height - 7) / 2, 56, 7);
             frame.render_widget(Clear, dialog);
-			let prompt=if let Some((source,destination,count))=&self.pending_merge{let db=typerelay_client::database::Database::open(&self.store.directory);let source_name=db.as_ref().ok().and_then(|db|db.library(source).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"source".into());let destination_name=db.as_ref().ok().and_then(|db|db.library(destination).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"destination".into());format!("Merge {count} snippets from {source_name} into {destination_name}?\nDestination sharing applies. Source moves to Trash.")}else if let Some((_, destination, items)) = &self.pending_batch {
+			let prompt=if let Some((source,destination,count,..))=&self.pending_merge{let db=typerelay_client::database::Database::open(&self.store.directory);let source_name=db.as_ref().ok().and_then(|db|db.library(source).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"source".into());let destination_name=db.as_ref().ok().and_then(|db|db.library(destination).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"destination".into());format!("Merge {count} snippets from {source_name} into {destination_name}?\nDestination sharing applies. Source moves to Trash.")}else if let Some((_, destination, items)) = &self.pending_batch {
                 if let Some(id) = destination {
                     let name = self.move_choices.iter().find(|library|library["_id"] == *id).and_then(|library|library["name"].as_str()).unwrap_or("destination");
                     format!("Move {} snippets to {name}?\nDestination sharing permissions apply.", items.len())
@@ -1281,6 +1318,114 @@ mod tests {
         fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) { app.handle(Event::Key(KeyEvent::new(code, modifiers))); }
     }
     #[test]
+    fn image_dialog_cannot_leave_a_draft_attached_to_the_next_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Fixture::app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.import("Local", "matches: [{type: rich_text, replace: First}, {replace: Second}]").unwrap();
+        app.file = Some(file.clone());
+        app.screen = Screen::Browse;
+        app.snippets_state.select(Some(0));
+        app.edit(false).unwrap();
+        Fixture::key(&mut app, KeyCode::F(4), KeyModifiers::NONE);
+        assert!(app.draft_record.is_none());
+        Fixture::key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.expansion = App::text("First edit");
+        for key in [KeyCode::F(4), KeyCode::F(1), KeyCode::Char('s')] {
+            Fixture::key(&mut app, key, KeyModifiers::NONE);
+            assert_eq!(app.screen, Screen::Image);
+        }
+        assert!(app.pending.is_none());
+        assert!(app.edit(true).is_err());
+        Fixture::key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert!(app.workflow.is_none());
+        Fixture::key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        assert_eq!(app.image_focus, 1);
+        Fixture::key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editing = Some(1);
+        app.expansion = App::text("Wrong target");
+        assert!(app.save().is_err());
+        assert_eq!(db.drafts(&app.identity).unwrap()[0].entry.replace, "First edit");
+        app.editing = Some(0);
+        app.expansion = App::text("First edit");
+        Fixture::key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        Fixture::key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        Fixture::key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.draft().replace, "Second");
+        app.expansion = App::text("Second edit");
+        Fixture::key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let saved = db.editor_id(&file.id).unwrap();
+        assert_eq!(saved.entries[0].replace, "First edit");
+        assert_eq!(saved.entries[1].replace, "Second edit");
+        assert!(db.drafts(&app.identity).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unchanged_plain_text_stays_literal_and_new_template_syntax_is_recognized() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Fixture::app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.import("Local", "matches: [{trigger: demo, type: plain_text, replace: 'Literal {{key:enter}}'}]").unwrap();
+        app.file = Some(file.clone());
+        app.screen = Screen::Browse;
+        app.snippets_state.select(Some(0));
+        for title in ["", "New title"] {
+            app.edit(false).unwrap();
+            assert!(!app.dirty());
+            app.title = App::text(title);
+            Fixture::key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            let saved = db.editor_id(&file.id).unwrap().entries.remove(0);
+            assert_eq!(saved.title, title);
+            assert_eq!(saved.kind, "plain_text");
+            assert_eq!(saved.replace, "Literal {{key:enter}}");
+        }
+        app.edit(false).unwrap();
+        app.expansion = App::text(r"Escaped \{{key:enter}} then {{key:enter}}");
+        Fixture::key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let saved = db.editor_id(&file.id).unwrap().entries.remove(0);
+        assert_eq!(saved.kind, "template");
+        let rendered = typerelay_client::templates::Templates::render(&saved.value()["content"], Default::default(), false).unwrap();
+        assert_eq!(rendered.enter_actions, 1);
+        assert_eq!(rendered.text, "Escaped {{key:enter}} then ");
+    }
+
+    #[test]
+    fn global_search_rebuilds_after_sync_removes_an_open_hit_and_rejects_stale_indices() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Fixture::app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.import("Synced", "matches: [{trigger: find, replace: First}, {trigger: other, replace: Second}]").unwrap();
+        let mut remote = db.library(&file.id).unwrap();
+        remote["records"] = json!(db.records(&file.id).unwrap());
+        db.apply(&json!({"library": remote}), None).unwrap();
+        app.refresh();
+        Fixture::key(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.handle(Event::Paste("find".into()));
+        let hit = app.selected_global().unwrap().clone();
+        Fixture::key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        Fixture::key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.screen, Screen::Edit);
+        remote["revision"] = json!(2);
+        remote["records"][0]["state"] = json!("trashed");
+        db.apply(&json!({"library": remote}), None).unwrap();
+        app.refresh();
+        Fixture::key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.screen, Screen::Files);
+        assert!(app.global_hits.is_empty());
+        assert!(app.selected_global().is_none());
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        for stale in [hit.clone(), GlobalHit { entry_index: 9, ..hit.clone() }, GlobalHit { file_index: 9, ..hit }] {
+            app.global_hits = vec![stale];
+            app.global_state.select(Some(0));
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            assert!(!app.can_copy());
+            assert!(app.copy_current().is_err());
+        }
+    }
+
+    #[test]
     fn global_search_renders_counts_results_preview_and_returns_after_save() {
         let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
         let alpha = app.store.create("Alpha").unwrap();
@@ -1391,6 +1536,8 @@ mod tests {
         assert_eq!(app.library_label(&app.files[1]), "Second (0)");
         let db = typerelay_client::database::Database::open(&app.store.directory).unwrap();
         db.queue(&serde_json::json!({"kind":"merge_local","source":first.id})).unwrap();
+        assert_eq!(app.library_label(&app.files[0]), "First (0)");
+        app.refresh();
         assert_eq!(app.library_label(&app.files[0]), "First (0) · Merge pending");
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -1429,6 +1576,60 @@ mod tests {
         assert_eq!(App::value(&app.global_search), "");
     }
     #[test]
+    fn undo_in_fill_dialog_only_changes_the_answer() {
+        let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
+        app.file = Some(app.store.create("Templates").unwrap()); app.screen = Screen::Browse;
+        app.edit(true).unwrap();
+        app.expansion.insert_str("Hello {{name}}");
+        Fixture::key(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+        app.handle(Event::Paste("Alice".into()));
+        Fixture::key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(App::value(&app.expansion), "Hello {{name}}");
+        app.handle(Event::Paste("Bob".into()));
+        let dialog = app.template_dialog.as_mut().unwrap();
+        let result = dialog.event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(matches!(result, Some(crate::template_dialog::Outcome::Copy { rendered, .. }) if rendered.text=="Hello Bob"));
+    }
+
+    #[test]
+    fn invalid_link_keeps_rich_copy_mode_for_retry() {
+        let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
+        app.file = Some(app.store.create("Templates").unwrap()); app.screen = Screen::Browse;
+        app.edit(true).unwrap(); app.rich = true;
+        app.expansion = App::text("[Profile]({{url}})");
+        app.variables.insert("url".into(), typerelay_core::template::Variable { default:"https://example.test".into(), ..Default::default() });
+        Fixture::key(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+        assert!(app.rich_fill.is_some(), "{}", app.status);
+        app.handle(Event::Paste("oops".into()));
+        for _ in 0..2 {
+            Fixture::key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+            assert!(app.status.contains("Template link values"), "{}", app.status);
+            assert!(app.template_dialog.is_some() && app.rich_fill.is_some());
+        }
+    }
+
+    #[test]
+    fn fill_and_refresh_stay_with_original_library_after_name_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = Fixture::app(temp.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.create("Templates").unwrap();
+        let file = db.edit(&file, None, Some(Match { replace: "Hello {{name}}".into(), kind: "template".into(), ..Match::default() })).unwrap();
+        app.file = Some(file.clone());
+        app.screen = Screen::Browse;
+        app.snippets_state.select(Some(0));
+        app.copy_current().unwrap();
+        app.handle(Event::Paste("Alice".into()));
+        db.connection.execute("UPDATE libraries SET name='Renamed',version=version+1 WHERE id=?1", [&file.id]).unwrap();
+        let replacement = db.create("Templates").unwrap();
+        let replacement = db.edit(&replacement, None, Some(Match { replace: "Unrelated".into(), ..Match::default() })).unwrap();
+        assert_eq!(replacement.revision, file.revision);
+        app.refresh();
+        assert_eq!(app.file.as_ref().unwrap().id, file.id);
+        let result = app.handle_inner(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(result.unwrap_err().to_string().contains("Library changed"));
+    }
+    #[test]
     fn global_search_f10_opens_the_existing_fill_dialog() {
         let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
         let file = app.store.create("Templates").unwrap();
@@ -1438,7 +1639,7 @@ mod tests {
         app.handle(Event::Paste("welcome".into()));
         Fixture::key(&mut app, KeyCode::F(10), KeyModifiers::NONE);
         assert!(app.template_dialog.is_some());
-        assert_eq!(app.fill_base.as_ref().unwrap().0, "Templates");
+        assert_eq!(app.fill_base.as_ref().unwrap().0, file.id);
         assert_eq!(app.screen, Screen::Files);
     }
     #[test]
@@ -1456,7 +1657,7 @@ mod tests {
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::SUPER, KeyModifiers::META] {
             Fixture::key(&mut app, KeyCode::Char('c'), modifiers);
             assert!(app.template_dialog.is_some());
-            assert_eq!(app.fill_base.as_ref().unwrap().0, "Beta");
+            assert_eq!(app.fill_base.as_ref().unwrap().0, beta.id);
             assert_eq!(app.screen, Screen::Files);
             assert_eq!(app.global_state.selected(), Some(1));
             assert_eq!(App::value(&app.global_search), "shared");
@@ -1469,7 +1670,7 @@ mod tests {
         assert!(screen.contains("Copy (ctrl+c)"));
         let button = app.toolbar[6];
         app.handle(Event::Mouse(ratatui::crossterm::event::MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: button.x + 1, row: button.y + 1, modifiers: KeyModifiers::NONE }));
-        assert_eq!(app.fill_base.as_ref().unwrap().0, "Beta");
+        assert_eq!(app.fill_base.as_ref().unwrap().0, beta.id);
     }
     #[test]
     fn copy_uses_highlighted_filtered_row_not_checked_rows() {
@@ -1779,6 +1980,30 @@ mod tests {
         assert_eq!(app.screen, Screen::NewFile);
     }
     #[test]
+    fn batch_confirmation_rejects_same_revision_peer_replacements() {
+        for moving in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut app = Fixture::app(temp.path());
+            let peer = Database::open(&app.store.directory).unwrap();
+            let source = peer.import("Source", "matches: [{trigger: a, replace: Alpha}, {trigger: b, replace: Beta}]").unwrap();
+            peer.create("Destination").unwrap();
+            app.file = Some(source.clone());
+            app.screen = Screen::Browse;
+            app.selected_ids.extend(source.ids.clone());
+            if moving { app.request_move().unwrap(); app.choose_move().unwrap(); }
+            else { app.request_delete().unwrap(); }
+            assert_eq!(app.screen, Screen::Confirm);
+            peer.connection.execute("UPDATE snippets SET data=json_set(data,'$.content.text','Peer replacement') WHERE id=?1", [&source.ids[1]]).unwrap();
+            assert!(app.confirm(0).unwrap_err().to_string().contains("changed"));
+            assert!(app.selected_items().is_err());
+            let retained = peer.editor("Source").unwrap();
+            assert_eq!(retained.ids, source.ids);
+            assert_eq!(retained.entries[1].replace, "Peer replacement");
+            assert!(peer.editor("Destination").unwrap().entries.is_empty());
+            assert!(peer.pending().unwrap().is_empty());
+        }
+    }
+    #[test]
     fn selection_range_filtered_all_move_and_edit_destination() {
         let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
         let db = typerelay_client::database::Database::open(&app.store.directory).unwrap();
@@ -1818,7 +2043,23 @@ mod tests {
         assert_eq!(db.snapshot().unwrap().len(), 3);
     }
 	#[test]
-	fn library_picker_merges_selected_source_and_supports_confirmation_cancel() {
+    fn library_picker_refuses_to_merge_after_destination_changes() {
+        let temp=tempfile::tempdir().unwrap();let mut app=Fixture::app(temp.path());let db=typerelay_client::database::Database::open(&app.store.directory).unwrap();
+        let destination=db.import("Destination","matches: [{trigger: first, replace: First}]").unwrap();
+        let source=db.import("Source","matches: [{trigger: second, replace: Second}]").unwrap();
+        app.refresh();
+        let index=app.files.iter().position(|file|file.name=="Source").unwrap()+1;
+        app.file_state.select(Some(index));
+        Fixture::key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);
+        Fixture::key(&mut app,KeyCode::Enter,KeyModifiers::NONE);
+        assert_eq!(app.screen,Screen::Confirm);
+        db.edit(&destination,Some(0),None).unwrap();
+        assert!(app.confirm(0).unwrap_err().to_string().contains("Library changed"));
+        assert_eq!(db.library(&source.id).unwrap()["state"],"active");
+        assert!(db.editor("Destination").unwrap().entries.is_empty());
+    }
+    #[test]
+    fn library_picker_merges_selected_source_and_supports_confirmation_cancel() {
 		let temp=tempfile::tempdir().unwrap();let mut app=Fixture::app(temp.path());let db=typerelay_client::database::Database::open(&app.store.directory).unwrap();db.import("Destination","matches: [{trigger: first, replace: First}]").unwrap();let source=db.import("Recovered","matches: [{trigger: second, replace: Second}]").unwrap();app.refresh();let index=app.files.iter().position(|file|file.name=="Recovered").unwrap()+1;app.file_state.select(Some(index));Fixture::key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Move);Fixture::key(&mut app,KeyCode::Enter,KeyModifiers::NONE);assert_eq!(app.screen,Screen::Confirm);Fixture::key(&mut app,KeyCode::Esc,KeyModifiers::NONE);assert_eq!(app.screen,Screen::Files);app.file_state.select(Some(index));let mut terminal=ratatui::Terminal::new(ratatui::backend::TestBackend::new(100,30)).unwrap();terminal.draw(|frame|app.draw(frame)).unwrap();app.handle(Event::Mouse(ratatui::crossterm::event::MouseEvent{kind:MouseEventKind::Down(MouseButton::Left),column:app.merge_button.x+1,row:app.merge_button.y+1,modifiers:KeyModifiers::NONE}));assert_eq!(app.screen,Screen::Move);Fixture::key(&mut app,KeyCode::Enter,KeyModifiers::NONE);Fixture::key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Files);assert_eq!(app.status,"Libraries merged");assert_eq!(db.library(&source.id).unwrap()["state"],"trashed");assert_eq!(db.editor("Destination").unwrap().entries.len(),2);
 	}
     #[test]

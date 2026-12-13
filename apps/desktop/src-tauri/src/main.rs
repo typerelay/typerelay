@@ -6,7 +6,7 @@ mod tray;
 mod update;
 use anyhow::{Context, Result, ensure};
 use serde_json::{json,Value};
-use std::{sync::{Mutex,atomic::{AtomicBool,Ordering}},path::PathBuf};
+use std::{sync::{Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},path::PathBuf};
 use tauri::{Manager,Emitter};
 use typerelay_client::{clipboard_payload::ClipboardStep,panel::{Panel,PanelSettings,Hit},editor::Paths,database::Database,sync::Sync};
 use tauri_plugin_autostart::ManagerExt as _;
@@ -17,8 +17,9 @@ use typerelay_client::clipboard_payload::ClipboardPayload;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 #[derive(Default)]
-struct Runtime { root:PathBuf, #[cfg(any(target_os="windows",target_os="macos"))] usage:Option<std::sync::mpsc::SyncSender<(Hit,&'static str,usize)>>, target:Mutex<Option<platform::Target>>, last:Mutex<Option<platform::Target>>, erase:Mutex<usize>, confirm_enter:Mutex<bool>, #[cfg(target_os="macos")] deferred:Mutex<Option<platform::DeferredInput>>, #[cfg(target_os="windows")] cancelled:Mutex<Option<std::sync::Arc<AtomicBool>>>, busy:AtomicBool, syncing:AtomicBool, authenticating:AtomicBool, cancel_auth:AtomicBool, auth_error:Mutex<String>, prompting:AtomicBool, prompt_hit:Mutex<Option<Hit>>, settings:AtomicBool, suggestions:AtomicBool, status:Mutex<String>, capture_status:Mutex<String>, #[cfg(any(target_os="windows",target_os="macos"))] expansion_started:AtomicBool, #[cfg(target_os="linux")] registration:Mutex<Option<typerelay_client::desktop::Registration>>, #[cfg(target_os="linux")] engine:Mutex<Option<std::process::Child>>, #[cfg(target_os="linux")] closing:AtomicBool, #[cfg(target_os="linux")] linux_setup:AtomicBool, #[cfg(target_os="linux")] keyboard_change:Mutex<()> }
+struct Runtime { generation:AtomicU64, prompt_transition:Mutex<()>, root:PathBuf, #[cfg(any(target_os="windows",target_os="macos"))] usage:Option<std::sync::mpsc::SyncSender<(Hit,&'static str,usize)>>, target:Mutex<Option<platform::Target>>, last:Mutex<Option<platform::Target>>, erase:Mutex<usize>, confirm_enter:Mutex<bool>, #[cfg(target_os="macos")] deferred:Mutex<Option<platform::DeferredInput>>, #[cfg(target_os="windows")] cancelled:Mutex<Option<std::sync::Arc<AtomicBool>>>, busy:AtomicBool, syncing:AtomicBool, sync_stamp:Mutex<Option<std::time::SystemTime>>, authenticating:AtomicBool, cancel_auth:AtomicBool, auth_error:Mutex<String>, prompting:AtomicBool, prompt_hit:Mutex<Option<Hit>>, settings:AtomicBool, suggestions:AtomicBool, status:Mutex<String>, capture_status:Mutex<String>, #[cfg(any(target_os="windows",target_os="macos"))] expansion_started:AtomicBool, #[cfg(target_os="linux")] registration:Mutex<Option<typerelay_client::desktop::Registration>>, #[cfg(target_os="linux")] engine:Mutex<Option<std::process::Child>>, #[cfg(target_os="linux")] closing:AtomicBool, #[cfg(target_os="linux")] linux_setup:AtomicBool, #[cfg(target_os="linux")] keyboard_change:Mutex<()> }
 impl Runtime {
+    fn active_generation(&self,generation:u64)->Result<()> {ensure!(self.generation.load(Ordering::SeqCst)==generation,"Panel was dismissed");Ok(())}
 	#[cfg(target_os="linux")]
 	fn setup_linux(app: tauri::AppHandle, restart: bool) -> bool {
 		use tauri::utils::config::BundleType;
@@ -136,7 +137,17 @@ impl Runtime {
         let result={let mut notice=notify_rust::Notification::new();notice.appname("TypeRelay").summary(if error{"TypeRelay — Error"}else{"TypeRelay"}).body(message);if error{notice.urgency(notify_rust::Urgency::Critical).timeout(notify_rust::Timeout::Never).action("dismiss","Dismiss");}#[cfg(target_os="windows")]notice.app_id(&app.config().identifier);notice.show().map(|_|()).map_err(anyhow::Error::from)};
         if let Err(failure)=result{eprintln!("TypeRelay notification unavailable: {failure:#}");app.dialog().message(format!("{message}\n\nNative notifications are unavailable: {failure:#}")).title("TypeRelay").kind(tauri_plugin_dialog::MessageDialogKind::Error).show(|_|{});}
     }
+    // Sync atomically replaces this file after each cycle, even when another process owns the worker.
+    fn sync_stamp(root:&std::path::Path)->Option<std::time::SystemTime>{
+        std::fs::metadata(root.join("sync/status")).and_then(|file|file.modified()).ok()
+    }
+    fn sync_changed(&self)->bool{
+        let mut previous=self.sync_stamp.lock().unwrap();
+        let Some(current)=Self::sync_stamp(&self.root) else {return false;};
+        previous.replace(current)!=Some(current)
+    }
     fn sync_notice(app:&tauri::AppHandle,message:&str,running:bool) {
+        if !running {app.state::<Runtime>().sync_changed();}
         let _=app.emit("sync-notice",json!({"running":running}));
         Self::notice(app,message,message.starts_with("Sync failed")||message.contains("need attention"));
     }
@@ -165,8 +176,9 @@ impl Runtime {
             }
             else {let _=window.center();}
         } else {let _=window.center();}
+        let generation={let _transition=state.prompt_transition.lock().unwrap();state.generation.fetch_add(1,Ordering::SeqCst)+1};
         let _=window.show(); let _=window.set_focus();
-        let _=app.emit("panel-open",json!({"prompt":state.prompt_hit.lock().unwrap().clone(),"settings":settings,"suggestions":suggestions,"status":state.status_message(),"input_health":Runtime::input_health(),"theme":Self::theme()}));
+        let _=app.emit("panel-open",json!({"generation":generation,"prompt":state.prompt_hit.lock().unwrap().clone(),"settings":settings,"suggestions":suggestions,"status":state.status_message(),"input_health":Runtime::input_health(),"theme":Self::theme()}));
         #[cfg(target_os="linux")]
         {
             let app=app.clone(); std::thread::spawn(move || {
@@ -204,7 +216,7 @@ impl Runtime {
         let epoch=platform::Target::input_epoch().load(Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(75));
         #[cfg(target_os="windows")]
-        if confirm_enter&&cancelled.load(Ordering::SeqCst){return Ok(());}
+        if cancelled.load(Ordering::SeqCst){return Ok(());}
         #[cfg(target_os="macos")]
         if deferred.cancelled(){deferred.finish(&target,true)?;return Ok(());}
         #[cfg(target_os="macos")]
@@ -217,13 +229,13 @@ impl Runtime {
         #[cfg(target_os="macos")]
         let current=|has_tab|!(confirm_enter||has_tab)||!deferred.cancelled();
         #[cfg(target_os="windows")]
-        let current=|has_tab|!(confirm_enter||has_tab)||!cancelled.load(Ordering::SeqCst);
+        let current=|_|!cancelled.load(Ordering::SeqCst);
         #[cfg(target_os="macos")]
         let mut has_tab=false;
         let result=(||->Result<()>{
         if let Some(template)=expansion.template {
             let identity=template.identity.context("Template identity unavailable")?;
-            let hit=Hit{id:identity.id,library:identity.library,revision:identity.revision,library_name:String::new(),title:template.abbreviation.clone(),abbreviation:template.abbreviation,preview:String::new()};
+            let hit=Hit{id:identity.id,library:identity.library,revision:identity.revision,fingerprint:identity.fingerprint,library_name:String::new(),title:template.abbreviation.clone(),abbreviation:template.abbreviation,preview:String::new()};
             if template.prompted {
                 #[cfg(target_os="windows")]
                 if cancelled.load(Ordering::SeqCst)||!target.focused()? {return Ok(());}
@@ -251,7 +263,13 @@ impl Runtime {
             let characters=Panel::usage_characters(&steps,expansion.erase);
             Self::insert_steps(&directory,&hit,&target,steps,expansion.erase,epoch,&current)?;
             if let Some(usage)=&app.state::<Runtime>().usage{let _=usage.try_send((hit,"insert",characters));}
-        }else{let characters=expansion.text.chars().count().saturating_sub(expansion.erase);let identity=expansion.identity;platform::insert_step(&target,expansion.erase,ClipboardStep::Payload(ClipboardPayload::text(expansion.text)),||current(false))?;if confirm_enter {platform::insert_step(&target,0,ClipboardStep::Enter,||current(false))?;}if let Some(identity)=identity { let hit=Hit{id:identity.id,library:identity.library,revision:identity.revision,library_name:String::new(),title:String::new(),abbreviation:String::new(),preview:String::new()};if let Some(usage)=&app.state::<Runtime>().usage{let _=usage.try_send((hit,"insert",characters));} }}
+        } else {
+            let characters = expansion.text.chars().count().saturating_sub(expansion.erase);
+            let identity = expansion.identity;
+            platform::insert_step(&target,expansion.erase,ClipboardStep::Payload(ClipboardPayload::text(expansion.text)),||current(false))?;
+            if confirm_enter {platform::insert_step(&target,0,ClipboardStep::Enter,||current(false))?;}
+            if let Some(identity)=identity { let hit=Hit{id:identity.id,library:identity.library,revision:identity.revision,fingerprint:identity.fingerprint,library_name:String::new(),title:String::new(),abbreviation:String::new(),preview:String::new()};if let Some(usage)=&app.state::<Runtime>().usage{let _=usage.try_send((hit,"insert",characters));} }
+        }
         Ok(())})();
         #[cfg(target_os="macos")]
         if !prompted {let replay=deferred.finish(&target,has_tab).map(|_|());return result.and(replay);}
@@ -325,7 +343,7 @@ fn initialize(app:tauri::AppHandle)->std::result::Result<Value,String> {
 		#[cfg(not(target_os="linux"))]
 		let keyboards:Vec<String>=Vec::new();
 		let connected=state.root.join("sync/credentials.json").exists();let authenticating=state.authenticating.load(Ordering::SeqCst);
-		Ok(json!({"config":settings,"keyboards":keyboards,"prompt":state.prompt_hit.lock().unwrap().clone(),"server":typerelay_client::settings::SettingsStore::open(state.root.join("settings.yml")).ok().map(|s|s.settings.sync_url).unwrap_or_default(),"connected":connected,"connection_state":if authenticating{"authenticating"}else if connected{"connected"}else{"disconnected"},"auth_error":*state.auth_error.lock().unwrap(),"theme":Runtime::theme(),"settings":state.settings.load(Ordering::SeqCst),"suggestions":state.suggestions.load(Ordering::SeqCst),"status":state.status_message(),"input_health":Runtime::input_health(),"update":app.state::<update::UpdateState>().value(),"accessibility":accessibility,"input_monitoring":input_monitoring,"notifications":notifications,"empty":empty,"version":app.package_info().version.to_string()}))
+		Ok(json!({"generation":state.generation.load(Ordering::SeqCst),"config":settings,"keyboards":keyboards,"prompt":state.prompt_hit.lock().unwrap().clone(),"server":typerelay_client::settings::SettingsStore::open(state.root.join("settings.yml")).ok().map(|s|s.settings.sync_url).unwrap_or_default(),"connected":connected,"connection_state":if authenticating{"authenticating"}else if connected{"connected"}else{"disconnected"},"auth_error":*state.auth_error.lock().unwrap(),"theme":Runtime::theme(),"settings":state.settings.load(Ordering::SeqCst),"suggestions":state.suggestions.load(Ordering::SeqCst),"status":state.status_message(),"input_health":Runtime::input_health(),"update":app.state::<update::UpdateState>().value(),"accessibility":accessibility,"input_monitoring":input_monitoring,"notifications":notifications,"empty":empty,"version":app.package_info().version.to_string()}))
 }
 #[tauri::command]
 async fn search(app:tauri::AppHandle,query:String)->std::result::Result<Value,String> {
@@ -356,9 +374,9 @@ async fn personal_abbreviation(app:tauri::AppHandle,hit:Hit,change:Option<Value>
     })().map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?
 }
 #[tauri::command]
-async fn insert(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTreeMap<String,String>>)->std::result::Result<(),String> {
-    let state=app.state::<Runtime>(); if state.busy.swap(true,Ordering::SeqCst){return Err("Insertion already in progress".into());}
-    let confirm_enter=std::mem::take(&mut *state.confirm_enter.lock().unwrap())&&state.prompt_hit.lock().unwrap().as_ref().is_some_and(|prompt|prompt.id==hit.id&&prompt.library==hit.library&&prompt.revision==hit.revision);
+async fn insert(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTreeMap<String,String>>,generation:u64)->std::result::Result<(),String> {
+    let state=app.state::<Runtime>(); if state.generation.load(Ordering::SeqCst)!=generation{return Err("Panel was dismissed".into());} if state.busy.swap(true,Ordering::SeqCst){return Err("Insertion already in progress".into());}
+    let confirm_enter=std::mem::take(&mut *state.confirm_enter.lock().unwrap())&&state.prompt_hit.lock().unwrap().as_ref().is_some_and(|prompt|prompt.id==hit.id&&prompt.library==hit.library&&prompt.revision==hit.revision&&prompt.fingerprint==hit.fingerprint);
     #[cfg(not(target_os="linux"))]
     let erase=*state.erase.lock().unwrap();
     #[cfg(target_os="macos")]
@@ -387,14 +405,15 @@ async fn insert(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTr
         {has_tab=steps.contains(&ClipboardStep::Tab);}
         #[cfg(target_os="windows")]
         if confirm_enter {let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);while platform::keys_down(){anyhow::ensure!(std::time::Instant::now()<deadline,"Release prompt keys before inserting");std::thread::sleep(std::time::Duration::from_millis(10));}}
+        let state=insertion_app.state::<Runtime>(); state.active_generation(generation)?;
         Runtime::hide(&insertion_app);
         target.restore()?;
         #[cfg(target_os="macos")]
-        let current=||!confirm_enter||deferred.as_ref().is_some_and(|deferred|!deferred.cancelled());
+        let current=||state.generation.load(Ordering::SeqCst)==generation&&(!confirm_enter||deferred.as_ref().is_some_and(|deferred|!deferred.cancelled()));
         #[cfg(target_os="windows")]
-        let current=||!confirm_enter||cancelled.as_ref().is_some_and(|cancelled|!cancelled.load(Ordering::SeqCst));
+        let current=||state.generation.load(Ordering::SeqCst)==generation&&(!confirm_enter||cancelled.as_ref().is_some_and(|cancelled|!cancelled.load(Ordering::SeqCst)));
         #[cfg(target_os="linux")]
-		{ let _=steps; typerelay_client::panel_ipc::PanelIpc::insert(typerelay_client::panel_ipc::Request{hit,values,generation:None,clock:Some(clock),erase:0,prepare:false,confirm_enter,target:target.address.clone(),created_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()})?; }
+		{ let _=steps; state.active_generation(generation)?; typerelay_client::panel_ipc::PanelIpc::insert(typerelay_client::panel_ipc::Request{hit,values,generation:None,clock:Some(clock),erase:0,prepare:false,confirm_enter,target:target.address.clone(),created_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()})?; }
         #[cfg(not(target_os="linux"))]
         {
             let epoch=platform::Target::input_epoch().load(Ordering::SeqCst);
@@ -410,25 +429,26 @@ async fn insert(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTr
         Ok(())
     }).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string()));
     app.state::<Runtime>().busy.store(false,Ordering::SeqCst);
-    if result.is_ok(){let state=app.state::<Runtime>();state.status.lock().unwrap().clear();*state.erase.lock().unwrap()=0;state.prompting.store(false,Ordering::SeqCst);state.prompt_hit.lock().unwrap().take();}
-    if let Err(error)=&result { eprintln!("TypeRelay insertion failed: {error}");*app.state::<Runtime>().status.lock().unwrap()=error.clone(); if let Some(window)=app.get_webview_window("panel"){let _=window.show();let _=window.set_focus();} }
+    if result.is_ok() && app.state::<Runtime>().generation.load(Ordering::SeqCst)==generation {let state=app.state::<Runtime>();state.status.lock().unwrap().clear();*state.erase.lock().unwrap()=0;state.prompting.store(false,Ordering::SeqCst);state.prompt_hit.lock().unwrap().take();}
+    if let Err(error)=&result && app.state::<Runtime>().generation.load(Ordering::SeqCst)==generation { eprintln!("TypeRelay insertion failed: {error}");*app.state::<Runtime>().status.lock().unwrap()=error.clone(); if let Some(window)=app.get_webview_window("panel"){let _=window.show();let _=window.set_focus();} }
     result
 }
 #[tauri::command]
-async fn copy_snippet(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTreeMap<String,String>>)->std::result::Result<Value,String> {
+async fn copy_snippet(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTreeMap<String,String>>,generation:u64)->std::result::Result<Value,String> {
     let directory=app.state::<Runtime>().root.join("snippets");
     tauri::async_runtime::spawn_blocking(move||->Result<Value>{
+        let state=app.state::<Runtime>(); state.active_generation(generation)?;
         let content=Panel::content(&directory,&hit)?;
         let values=values.unwrap_or_default();
         if content["type"]=="rich_text" {
             let (rendered,payload)=Panel::rich_payload(&directory,&content,values,false)?;
-            platform::copy_payload(payload)?;
+            state.active_generation(generation)?; platform::copy_payload(payload)?;
             Panel::record_usage(&directory,&hit,"copy","desktop",rendered.characters);
             Ok(json!({"enter_actions":rendered.enter_actions,"tab_actions":rendered.tab_actions}))
         } else {
             let rendered=Panel::render(&directory,&hit,values,false)?;
             let characters=rendered.text.chars().count();
-            platform::copy(rendered.text)?;
+            state.active_generation(generation)?; platform::copy(rendered.text)?;
             Panel::record_usage(&directory,&hit,"copy","desktop",characters);
             Ok(json!({"enter_actions":rendered.enter_actions,"tab_actions":rendered.tab_actions,"cursor":rendered.cursor}))
         }
@@ -455,7 +475,7 @@ async fn prepare_template(app:tauri::AppHandle,hit:Hit,values:Option<std::collec
     }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 #[tauri::command]
-fn set_prompt_view(app:tauri::AppHandle,enabled:bool){let state=app.state::<Runtime>();state.prompting.store(enabled,Ordering::SeqCst);if !enabled{
+fn set_prompt_view(app:tauri::AppHandle,enabled:bool,generation:Option<u64>){let state=app.state::<Runtime>();let _transition=state.prompt_transition.lock().unwrap();if generation.is_some_and(|value|state.active_generation(value).is_err()){return;}state.prompting.store(enabled,Ordering::SeqCst);if !enabled{
     #[cfg(target_os="macos")]
     if let Some(deferred)=state.deferred.lock().unwrap().take(){deferred.discard();}
     #[cfg(target_os="windows")]
@@ -464,7 +484,7 @@ fn set_prompt_view(app:tauri::AppHandle,enabled:bool){let state=app.state::<Runt
 #[tauri::command]
 fn set_settings_view(app:tauri::AppHandle,enabled:bool,suggestions:Option<bool>){let state=app.state::<Runtime>();state.settings.store(enabled,Ordering::SeqCst);state.suggestions.store(enabled&&suggestions.unwrap_or(false),Ordering::SeqCst);}
 #[tauri::command]
-fn dismiss(app:tauri::AppHandle){set_prompt_view(app.clone(),false);Runtime::hide(&app);}
+fn dismiss(app:tauri::AppHandle,generation:Option<u64>){let state=app.state::<Runtime>();let current={let _transition=state.prompt_transition.lock().unwrap();if let Some(value)=generation{if state.generation.compare_exchange(value,value+1,Ordering::SeqCst,Ordering::SeqCst).is_err(){return;}value+1}else{state.generation.fetch_add(1,Ordering::SeqCst)+1}};set_prompt_view(app.clone(),false,Some(current));let _=app.emit("panel-dismissed",current);if state.generation.load(Ordering::SeqCst)==current{Runtime::hide(&app);}}
 #[tauri::command]
 async fn notify(app:tauri::AppHandle,message:String,error:bool)->std::result::Result<(),String>{
     if message.trim().is_empty(){return Ok(());}
@@ -543,17 +563,29 @@ async fn libraries(app:tauri::AppHandle)->std::result::Result<Value,String>{
 #[tauri::command]
 async fn merge_destinations(app:tauri::AppHandle,source:String)->std::result::Result<Value,String>{let directory=app.state::<Runtime>().root.join("snippets");tauri::async_runtime::spawn_blocking(move||Panel::merge_destinations(&directory,&source).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
 #[tauri::command]
-async fn merge_library(app:tauri::AppHandle,source:String,destination:String)->std::result::Result<Value,String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||{let db=Database::open(&root.join("snippets")).map_err(|error|error.to_string())?;let queued=db.merge(&source,&destination).map_err(|error|error.to_string())?;if !queued{return Ok(json!({"queued":false}));}let sync=Sync::new(root.clone(),root.join("snippets")).map_err(|error|error.to_string())?;let waiting=std::time::Instant::now();let outcome=loop{match sync.cycle(){Err(error)if error.to_string().contains("Sync already running")&&waiting.elapsed()<std::time::Duration::from_secs(30)=>std::thread::sleep(std::time::Duration::from_millis(250)),result=>break result,}};if outcome.is_err(){let _=Sync::trigger(&root);return Ok(json!({"queued":true}));}let db=Database::open(&root.join("snippets")).map_err(|error|error.to_string())?;if db.pending_merge(&source).map_err(|error|error.to_string())?{Ok(json!({"queued":true}))}else if db.library(&source).map_err(|error|error.to_string())?["state"]=="trashed"{Ok(json!({"queued":false}))}else{Err(db.meta("last_failure").ok().flatten().and_then(|value|value.as_str().map(str::to_owned)).filter(|value|!value.is_empty()).unwrap_or_else(||"Library merge did not complete".into()))}}).await.map_err(|error|error.to_string())?}
+async fn merge_library(app:tauri::AppHandle,source:String,destination:String,source_version:String,destination_version:String)->std::result::Result<Value,String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||{let db=Database::open(&root.join("snippets")).map_err(|error|error.to_string())?;let queued=db.merge_reviewed(&source,&destination,&source_version,&destination_version).map_err(|error|error.to_string())?;if !queued{return Ok(json!({"queued":false}));}let sync=Sync::new(root.clone(),root.join("snippets")).map_err(|error|error.to_string())?;let waiting=std::time::Instant::now();let outcome=loop{match sync.cycle(){Err(error)if error.to_string().contains("Sync already running")&&waiting.elapsed()<std::time::Duration::from_secs(30)=>std::thread::sleep(std::time::Duration::from_millis(250)),result=>break result,}};if outcome.is_err(){let _=Sync::trigger(&root);return Ok(json!({"queued":true}));}let db=Database::open(&root.join("snippets")).map_err(|error|error.to_string())?;if db.pending_merge(&source).map_err(|error|error.to_string())?{Ok(json!({"queued":true}))}else if db.library(&source).map_err(|error|error.to_string())?["state"]=="trashed"{Ok(json!({"queued":false}))}else{Err(db.meta("last_failure").ok().flatten().and_then(|value|value.as_str().map(str::to_owned)).filter(|value|!value.is_empty()).unwrap_or_else(||"Library merge did not complete".into()))}}).await.map_err(|error|error.to_string())?}
 #[tauri::command]
 async fn conflicts(app:tauri::AppHandle)->std::result::Result<Value,String>{let directory=app.state::<Runtime>().root.join("snippets");tauri::async_runtime::spawn_blocking(move||Panel::conflicts(&directory).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
 #[tauri::command]
-async fn recovery(app:tauri::AppHandle)->std::result::Result<Value,String>{let directory=app.state::<Runtime>().root.join("snippets");tauri::async_runtime::spawn_blocking(move||Database::open(&directory).and_then(|db|db.recovery()).map(Value::from).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
+async fn recovery(app:tauri::AppHandle)->std::result::Result<Value,String>{let directory=app.state::<Runtime>().root.join("snippets");tauri::async_runtime::spawn_blocking(move||Panel::recovery(&directory).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
 #[tauri::command]
-async fn dismiss_recovery(app:tauri::AppHandle,id:String)->std::result::Result<(),String>{let directory=app.state::<Runtime>().root.join("snippets");tauri::async_runtime::spawn_blocking(move||Database::open(&directory).and_then(|db|db.dismiss_recovery(&id)).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
+async fn export_recovery(app:tauri::AppHandle,id:String)->std::result::Result<bool,String>{
+    let directory=app.state::<Runtime>().root.join("snippets");
+    tauri::async_runtime::spawn_blocking(move||->Result<bool>{
+        let panel=app.get_webview_window("panel").context("Panel is unavailable")?;
+        let Some(file)=app.dialog().file().set_parent(&panel).set_file_name("Recovery.typerelay.zip").add_filter("TypeRelay bundle",&["zip"]).blocking_save_file() else {return Ok(false);};
+        let path=file.into_path()?;
+        ensure!(path.to_string_lossy().ends_with(".typerelay.zip"),"Use a new file name ending in .typerelay.zip");
+        Database::open(&directory)?.export_recovery(&id,&path)?;
+        Ok(true)
+    }).await.map_err(|error|error.to_string())?.map_err(|error|error.to_string())
+}
 #[tauri::command]
-async fn resolve_conflict(app:tauri::AppHandle,id:String,choice:String,value:Option<Value>)->std::result::Result<(),String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||Sync::new(root.clone(),root.join("snippets")).and_then(|sync|sync.resolve_conflict(&id,&choice,value)).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
+async fn dismiss_recovery(app:tauri::AppHandle,id:String)->std::result::Result<(),String>{let directory=app.state::<Runtime>().root.join("snippets");tauri::async_runtime::spawn_blocking(move||Panel::dismiss_recovery(&directory,&id).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
 #[tauri::command]
-async fn enroll(app:tauri::AppHandle,names:Vec<String>)->std::result::Result<(),String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||->Result<()>{let sync=Sync::new(root.clone(),root.join("snippets"))?;for name in names{sync.enroll(&name)?;}Ok(())}).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())}
+async fn resolve_conflict(app:tauri::AppHandle,id:String,base_library:String,base_revision:i64,choice:String,value:Option<Value>)->std::result::Result<Option<String>,String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||Sync::new(root.clone(),root.join("snippets")).and_then(|sync|sync.resolve_conflict_as(None,&id,&base_library,base_revision,&choice,value)).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?}
+#[tauri::command]
+async fn enroll(app:tauri::AppHandle,ids:Vec<String>)->std::result::Result<(),String>{let root=app.state::<Runtime>().root.clone();tauri::async_runtime::spawn_blocking(move||->Result<()>{let sync=Sync::new(root.clone(),root.join("snippets"))?;for id in ids{sync.enroll_id(&id)?;}Ok(())}).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())}
 #[tauri::command]
 fn open_accessibility_settings()->std::result::Result<(),String>{platform::open_accessibility_settings().map_err(|e|e.to_string())}
 #[tauri::command]
@@ -637,9 +669,10 @@ fn main() {
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
         let root=Paths::config_dir()?; Database::open(&root.join("snippets"))?;
         {use tauri_plugin_deep_link::DeepLinkExt;#[cfg(target_os="linux")]app.deep_link().register_all()?;let callback_root=root.clone();app.deep_link().on_open_url(move|event|for url in event.urls(){let _=Sync::receive_callback(&callback_root,url.as_str());});if let Some(urls)=app.deep_link().get_current()?{for url in urls{let _=Sync::receive_callback(&root,url.as_str());}}}
+        let sync_stamp=Runtime::sync_stamp(&root);
         Sync::worker(root.clone(),root.join("snippets"));
         let config=Panel::settings(&root)?;
-		app.manage(Runtime{root:root.clone(),#[cfg(any(target_os="windows",target_os="macos"))] usage:Some(Panel::usage_recorder(root.join("snippets"))),target:Mutex::new(None),last:Mutex::new(None),erase:Mutex::new(0),confirm_enter:Mutex::new(false),#[cfg(target_os="macos")] deferred:Mutex::new(None),#[cfg(target_os="windows")] cancelled:Mutex::new(None),busy:AtomicBool::new(false),syncing:AtomicBool::new(false),authenticating:AtomicBool::new(false),cancel_auth:AtomicBool::new(false),auth_error:Mutex::new(String::new()),prompting:AtomicBool::new(false),prompt_hit:Mutex::new(None),settings:AtomicBool::new(false),suggestions:AtomicBool::new(false),status:Mutex::new(String::new()),capture_status:Mutex::new(String::new()),#[cfg(any(target_os="windows",target_os="macos"))] expansion_started:AtomicBool::new(false),#[cfg(target_os="linux")] registration:Mutex::new(None),#[cfg(target_os="linux")] engine:Mutex::new(None),#[cfg(target_os="linux")] closing:AtomicBool::new(false),#[cfg(target_os="linux")] linux_setup:AtomicBool::new(false), #[cfg(target_os="linux")] keyboard_change:Mutex::new(())});
+		app.manage(Runtime{generation:AtomicU64::new(0),prompt_transition:Mutex::new(()),root:root.clone(),#[cfg(any(target_os="windows",target_os="macos"))] usage:Some(Panel::usage_recorder(root.join("snippets"))),target:Mutex::new(None),last:Mutex::new(None),erase:Mutex::new(0),confirm_enter:Mutex::new(false),#[cfg(target_os="macos")] deferred:Mutex::new(None),#[cfg(target_os="windows")] cancelled:Mutex::new(None),busy:AtomicBool::new(false),syncing:AtomicBool::new(false),sync_stamp:Mutex::new(sync_stamp),authenticating:AtomicBool::new(false),cancel_auth:AtomicBool::new(false),auth_error:Mutex::new(String::new()),prompting:AtomicBool::new(false),prompt_hit:Mutex::new(None),settings:AtomicBool::new(false),suggestions:AtomicBool::new(false),status:Mutex::new(String::new()),capture_status:Mutex::new(String::new()),#[cfg(any(target_os="windows",target_os="macos"))] expansion_started:AtomicBool::new(false),#[cfg(target_os="linux")] registration:Mutex::new(None),#[cfg(target_os="linux")] engine:Mutex::new(None),#[cfg(target_os="linux")] closing:AtomicBool::new(false),#[cfg(target_os="linux")] linux_setup:AtomicBool::new(false), #[cfg(target_os="linux")] keyboard_change:Mutex::new(())});
 		app.manage(update::UpdateState::default());
 		if observation::Observation::start(app.handle()).is_err(){*app.state::<Runtime>().status.lock().unwrap()="Snippet suggestions are unavailable: local storage could not be opened".into();}
 		#[cfg(target_os="macos")]
@@ -658,7 +691,21 @@ fn main() {
 		#[cfg(target_os="linux")]
 		Runtime::setup_linux(app.handle().clone(),false);
         let handle=app.handle().clone();
-        std::thread::spawn(move||loop { if Runtime::capture_supported()&&let Some(window)=handle.get_webview_window("panel")&& !window.is_visible().unwrap_or(false)&& let Ok(target)=platform::Target::capture(){*handle.state::<Runtime>().last.lock().unwrap()=Some(target);} std::thread::sleep(std::time::Duration::from_millis(150)); });
+        std::thread::spawn(move||{
+            let mut last_check=std::time::Instant::now();
+            loop {
+                if let Some(window)=handle.get_webview_window("panel") {
+                    let state=handle.state::<Runtime>();
+                    if window.is_visible().unwrap_or(false) {
+                        if last_check.elapsed()>=std::time::Duration::from_secs(1) {
+                            last_check=std::time::Instant::now();
+                            if !state.syncing.load(Ordering::SeqCst)&&state.sync_changed(){let _=handle.emit("background-sync",());}
+                        }
+                    }else if Runtime::capture_supported()&&let Ok(target)=platform::Target::capture(){*state.last.lock().unwrap()=Some(target);}
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        });
         #[cfg(target_os="linux")]
         {
             app.manage(typerelay_client::panel_ipc::PanelIpc::register()?);
@@ -681,9 +728,9 @@ fn main() {
         }
         Ok(())
     }).on_window_event(|window,event|{ if window.label() != "panel" { return; } match event {
-        tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();set_prompt_view(window.app_handle().clone(),false);Runtime::hide(window.app_handle());},
-        tauri::WindowEvent::Focused(false)if Runtime::hide_on_focus_loss() && !window.app_handle().state::<Runtime>().busy.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().settings.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().prompting.load(Ordering::SeqCst)=> {Runtime::hide(window.app_handle());},_=>()
-    }}).invoke_handler(tauri::generate_handler![suggestions,initialize,native_ai,search,personal_status,personal_abbreviation,insert,copy_snippet,prepare_template,set_prompt_view,set_settings_view,dismiss,notify,sync_now,save_settings,connect,cancel_connect,disconnect,libraries,merge_destinations,merge_library,conflicts,resolve_conflict,recovery,dismiss_recovery,enroll,open_accessibility_settings,open_input_monitoring_settings,open_notification_settings,open_tui,open_web_app]).build(tauri::generate_context!());
+        tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();dismiss(window.app_handle().clone(),None);},
+        tauri::WindowEvent::Focused(false)if Runtime::hide_on_focus_loss() && !window.app_handle().state::<Runtime>().busy.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().settings.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().prompting.load(Ordering::SeqCst)=> {dismiss(window.app_handle().clone(),None);},_=>()
+    }}).invoke_handler(tauri::generate_handler![suggestions,initialize,native_ai,search,personal_status,personal_abbreviation,insert,copy_snippet,prepare_template,set_prompt_view,set_settings_view,dismiss,notify,sync_now,save_settings,connect,cancel_connect,disconnect,libraries,merge_destinations,merge_library,conflicts,resolve_conflict,recovery,export_recovery,dismiss_recovery,enroll,open_accessibility_settings,open_input_monitoring_settings,open_notification_settings,open_tui,open_web_app]).build(tauri::generate_context!());
     match result {Ok(app)=>app.run(|handle,event|{#[cfg(target_os="linux")]if matches!(event,tauri::RunEvent::Exit|tauri::RunEvent::ExitRequested{..}){handle.state::<Runtime>().stop_engine();}if matches!(event,tauri::RunEvent::Exit)&&let Some(runtime)=handle.try_state::<Runtime>(){let _=typerelay_client::native_ai::NativeAi::release(&runtime.root);}}),Err(error)=>{eprintln!("TypeRelay panel: {error}");std::process::exit(1);}}
 }
 
@@ -727,4 +774,33 @@ mod tests {
     fn search_panel_ignores_compositor_focus_loss() { assert!(!Runtime::hide_on_focus_loss()); }
 	#[test]
 	fn desktop_callback_is_selected_from_instance_arguments(){let args=vec!["typerelay-panel".into(),"typerelay://oauth/callback?code=one&state=two".into()];assert_eq!(Runtime::callback_argument(&args),Some("typerelay://oauth/callback?code=one&state=two"));}
+}
+
+#[cfg(test)]
+mod generation_tests {
+    #[test]
+    fn completed_sync_changes_only_publish_once_even_with_unchanged_status_text() {
+        let temp=tempfile::tempdir().unwrap();
+        let runtime=super::Runtime{root:temp.path().to_owned(),..Default::default()};
+        let path=temp.path().join("sync/status");
+        assert!(!runtime.sync_changed());
+        super::Paths::atomic_write(&path,b"Synced",false).unwrap();
+        assert!(runtime.sync_changed());
+        assert!(!runtime.sync_changed());
+        let modified=std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified+std::time::Duration::from_secs(2)).unwrap();
+        assert!(runtime.sync_changed());
+        assert!(!runtime.sync_changed());
+    }
+    #[test]
+    fn dismissed_generation_cannot_dispatch_after_reopen() {
+        let runtime=super::Runtime::default();
+        runtime.generation.store(1,std::sync::atomic::Ordering::SeqCst);
+        assert!(runtime.active_generation(1).is_ok());
+        runtime.generation.store(2,std::sync::atomic::Ordering::SeqCst);
+        assert!(runtime.active_generation(1).is_err());
+        runtime.generation.store(3,std::sync::atomic::Ordering::SeqCst);
+        assert!(runtime.active_generation(1).is_err());
+        assert!(runtime.active_generation(3).is_ok());
+    }
 }

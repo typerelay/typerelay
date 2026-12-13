@@ -7,15 +7,23 @@ description: "Understand TypeRelay Cloud plans, USD and EUR pricing, trials, sea
 
 Hosted TypeRelay accounts start on Free. Account owners and admins can open **Settings → Subscription** to start the one-time seven-day Pro trial, buy Pro or Team, change purchased seat capacity, update payment details, view invoices, or cancel at the end of the billing period.
 
+If your subscription status is **Unpaid** or **Incomplete**, choose **Review payment in Stripe**. For a past-due subscription, choose **Manage billing, invoices, or cancellation** to update your payment method.
+
 If a billing action reports that billing changed, refresh Subscription and retry. An older confirmation cannot overwrite a newer subscription update or cancellation.
 
 Free includes one person, 250 active snippets, one active library, and one connected machine. API and MCP access require Pro or Team. Pro costs $4 USD or €4 EUR per user per month for 1–5 users, including the owner. Team costs $8 USD or €8 EUR per user per month with no plan user cap. The US app bills in USD and the EU app bills in EUR. Both paid plans include sharing, team management, team statistics and private web AI; local AI is available on all plans. Team accounts in the US can add brand assets and custom domains. Trashed content does not count until restored; existing data is retained after a downgrade.
 
+If you are over the Free snippet limit after a downgrade, you can edit existing snippets and move them to Trash. Add or restore snippets once you have room.
+
 Both paid plans start at one purchased seat. Pending invitations reserve seats. Purchase enough seats in Subscription before inviting or adding people. An active Pro trial allows up to five users. Seat reductions and Team-to-Pro changes take effect at renewal after current members and invitations fit the target.
 
-Scheduled reductions reserve the future capacity immediately. Cancel a scheduled change in Subscription before choosing another plan or seat count. Stripe confirms upgrades using the exact plan and seat count selected in TypeRelay. The general customer portal manages invoices, payment details, billing details, and cancellation; plan and seat selection starts in TypeRelay.
+Scheduled reductions reserve the future capacity immediately. Cancel a scheduled change in Subscription before choosing another plan or seat count. If Stripe already applied the change at renewal, check the current plan and seat count. Canceling the schedule leaves that renewal in place. Stripe confirms upgrades using the exact plan and seat count selected in TypeRelay. The general customer portal manages invoices, payment details, billing details, and cancellation; plan and seat selection starts in TypeRelay.
 
-Opening Checkout reserves its selected capacity during a trial. Finish the existing checkout or cancel it in Subscription before choosing another quantity. An expired checkout releases its reservation when Stripe reports its expiration.
+If someone edits the schedule directly in Stripe, TypeRelay leaves those changes in place. Review the schedule in Stripe before changing your plan or seat count again. A pending change still needs confirmation. A canceled request does not change your plan.
+
+Confirm your email address before opening paid Checkout. If payment is incomplete, your existing no-card trial continues until its original expiry.
+
+Opening Checkout reserves its selected capacity during a trial. Finish the existing checkout or cancel it in Subscription before choosing another quantity. The reservation also clears if checkout expires or its subscription is canceled or expires before activation. You can then start a new checkout.
 
 If retained memberships exceed a plan's capacity, the owner and earliest members within that capacity keep access. Other memberships remain stored and regain access when enough seats become available; a Pro trial never activates more than five people.
 

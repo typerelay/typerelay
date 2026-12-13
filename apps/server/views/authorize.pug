@@ -7,13 +7,15 @@ block content
 	form(method="post" action="/oauth/authorize")
 		input(type="hidden" name="_csrf" value=csrf)
 		each value, key in request
-			if ['client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'state', 'device_name', 'client_type', 'os'].includes(key)
+			if ['client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'state', 'device_name', 'client_type', 'os', 'reconnect'].includes(key)
 				input(type="hidden" name=key value=value)
-		.mb-4
+		if !accounts.length
+			p.alert.alert-warning No accounts are available to connect.
+		.mb-4(hidden=!accounts.length)
 			label.form-label(for="account") Account
 			select#account.form-select.form-select-sm(name="account")
 				each account in accounts
 					option(value=account._id)= account.name
 		.d-flex.align-items-center.justify-content-between.gap-3
 			a.btn.btn-outline-secondary.btn-sm(href="/") Cancel
-			button.btn.btn-primary.btn-sm(type="submit") Connect device
+			button.btn.btn-primary.btn-sm(type="submit" disabled=!accounts.length) Connect device

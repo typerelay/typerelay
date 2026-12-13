@@ -19,6 +19,13 @@ export class Support {
 	static equal(a, b) { return String(a) === String(b); }
 	// Transactions require primary reads; all other reads keep the schema default.
 	static transactionRead(query, session) { return session?.inTransaction() ? query.session(session).read('primary') : query; }
+	static async availableAccounts(req, fields = '') {
+		const memberships = await Member.find({ user: req.session.user }).lean();
+		const members = new Map(memberships.map(member => [String(member.account), member]));
+		const records = await Account.find({ _id: { $in: [...members.keys()] } }).select(fields).lean();
+		const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at && Billing.memberAllowed(account, members.get(String(account._id)))));
+		return records.filter((account, index) => allowed[index]);
+	}
 	static async context(user, account, session) {
 		Support.id(String(account));
 		const member = await Support.transactionRead(Member.findOne({ user, account }).session(session || null).lean(), session);
@@ -39,7 +46,9 @@ export class Support {
 		if (!Support.equal(ctx.account, library.account) || library.state === 'purged') return { read: false, edit: false, manage: false };
 		const creator = Support.equal(ctx.user, library.creator);
 		const admin = library.shared && Support.admin(ctx);
-		const assigned = library.shared && (library.members.some(id => Support.equal(id, ctx.user)) || library.groups.some(id => ctx.groups.includes(String(id))));
+		const assigned = library.shared && (library.members instanceof Set
+			? library.members.has(ctx.user) || ctx.groups.some(id => library.groups.has(id))
+			: library.members.some(id => Support.equal(id, ctx.user)) || library.groups.some(id => ctx.groups.includes(String(id))));
 		return { read: !!(creator || admin || assigned), edit: !!(creator || admin || (assigned && library.editable)), manage: !!(creator || admin) };
 	}
 	static changeHistory = 10000;
@@ -60,20 +69,29 @@ export class Yaml {
 	// The helper answers each input line separately: one process validates every entry on its own.
 	static async each(matches) { return matches.length ? Yaml.execute(matches.map(match => ({ matches: [match] })), true) : []; }
 	static async execute(payload, lines = false) {
+		const limit = 16 * 1048576;
 		const input = (lines ? payload : [payload]).map(item => JSON.stringify(item) + '\n').join('');
-		Support.assert(Buffer.byteLength(input) <= 16 * 1048576, 'Validation input too large');
+		Support.assert(Buffer.byteLength(input) <= limit, 'Validation input too large');
 		return new Promise((resolve, reject) => {
 			const child = spawn(process.env.YAML_HELPER || '/usr/local/bin/typerelay-yaml', [], { stdio: ['pipe', 'pipe', 'pipe'] });
-			let output = '';
+			const chunks = [];
+			let size = 0;
 			let error = '';
 			const timer = setTimeout(() => { child.kill(); reject(new Fault(422, 'YAML validation timed out')); }, 10000);
 			child.on('error', reject);
-			child.stdout.on('data', data => { output += data; if (output.length > 16 * 1048576) child.kill(); });
+			child.stdout.on('data', data => {
+				if (size > limit) return;
+				size += data.length;
+				if (size > limit) child.kill(); else chunks.push(data);
+			});
+			child.stderr.setEncoding('utf8');
 			child.stderr.on('data', data => { if (error.length < 2048) error += data; });
 			child.on('close', code => {
 				clearTimeout(timer);
 				try {
+					Support.assert(size <= limit, 'YAML helper output too large', 422);
 					Support.assert(code === 0, error || 'YAML helper failed', 422);
+					const output = Buffer.concat(chunks, size).toString('utf8');
 					if (lines) { const results = output.trim().split('\n').map(line => JSON.parse(line)); Support.assert(results.length === payload.length, 'YAML helper failed', 422); return resolve(results); }
 					const result = JSON.parse(output);
 					Support.assert(!result.error, result.error, 422);

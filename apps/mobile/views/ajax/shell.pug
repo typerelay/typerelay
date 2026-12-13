@@ -21,6 +21,9 @@ main.mobile-app#workspace
 				button.primary-button.wide(type="submit")
 					span Sign in
 			button#cancel-sign-in.secondary-button(type="button" hidden) Cancel sign-in
+			#locked-device(hidden)
+				p We could not verify your saved sign-in. Try signing in with the original account to keep your drafts.
+				button#reset-device.danger-button.wide(type="button") Reset local data
 			p#preview-notice.preview-notice(hidden) Browser preview uses your development account. Native keyboard behavior requires the installed app.
 		div.mobile-regions.signup-regions(role="group" aria-label="Create account")
 			each label, region in { us: "Create account in US", eu: "Create account in EU" }
@@ -54,8 +57,14 @@ main.mobile-app#workspace
 					span.material-symbols-outlined mark_email_unread
 					span
 						strong Confirm your email
-						small Check your email to confirm your email address. Unconfirmed accounts are deleted after 24 hours.
+						small Check your email to confirm your email address.
 					button.btn-sm#email-confirmation-resend(type="button") Resend
+				button.notice-card.warning#sync-failure(type="button" hidden)
+					span.material-symbols-outlined restore_page
+					span
+						strong Review recovered edits
+						small#sync-failure-reason(role="status")
+					span.material-symbols-outlined chevron_right
 				button.notice-card.warning#conflicts(type="button" hidden)
 					span.material-symbols-outlined difference
 					span
@@ -140,6 +149,7 @@ main.mobile-app#workspace
 					button.secondary-button#settings-sync(type="button")
 						span.material-symbols-outlined sync
 						span Sync now
+				button.secondary-button.wide#cancel-reconnect(type="button" hidden) Cancel reconnect
 			section.settings-section
 				h2 Recovery
 				p.settings-description TypeRelay preserves edits that the server could not apply safely.
@@ -180,6 +190,7 @@ main.mobile-app#workspace
 			button.nav-button#nav-search(type="button" aria-label="Search snippets")
 				span.material-symbols-outlined search
 				span Search
+include ../../../server/views/ajax/rich-image-modal.pug
 #form-modal.modal.mobile-flow.fade(tabindex="-1" data-bs-keyboard="false" aria-label="Snippet editor")
 	.modal-dialog
 		.modal-content

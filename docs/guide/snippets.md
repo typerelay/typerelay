@@ -39,6 +39,8 @@ In the TUI, choose Code language and Code indentation from Commands. Tab inserts
 
 Rich text stores portable Markdown and preserved raw-HTML blocks. The web editor supports headings, bold, italic, underline, strike, alignment, links, ordered/bullet/task lists, blockquotes, code, rules, tables and inline/block images. Raw HTML stays editable but is sanitized for preview, copy and insertion; scripts, event handlers, unsafe URLs, forms, frames, embedded objects and external CSS never execute.
 
+Switch back from Markdown to the visual editor to format text or insert an image. If you move the cursor while an image uploads, the image stays at the original insertion point.
+
 Uploaded and remote images are normalized, privately cached and synchronized as deduplicated binary assets. This includes reference-style Markdown images, image URLs inside angle brackets, and HTML image tags. Image preparation skips code examples and keeps ordinary links unchanged. Images are not stored as base64 in snippet records. Each paste offers HTML, RTF and plain text, so the destination application chooses the richest format it supports. The plain fallback keeps readable structure and image alt text.
 
 Rich text supports the complete template-variable system. User answers remain literal and are escaped according to their text, link or HTML context. Keypress actions must appear on their own line between rich-text blocks.

@@ -48,7 +48,7 @@ pub enum Input { Character(char), Backspace, Delete, Left, Right, Space, Enter, 
 pub enum FeedResult { Forward, Suppress, Expand(Expansion) }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Identity { pub id: String, pub library: String, pub revision: i64 }
+pub struct Identity { pub id: String, pub library: String, pub revision: i64, pub fingerprint: String }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateExpansion { pub prompted: bool, pub rich: bool, pub abbreviation: String, pub identity: Option<Identity> }
 #[derive(Debug, PartialEq, Eq)]
@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn plain_expansion_retains_statistics_identity() {
         let mut snapshot=Snapshot::new(vec![Snippet{trigger:"hi".into(),replacement:"Hello 🌍".into()}]).unwrap();
-        let identity=Identity{id:"one".into(),library:"library".into(),revision:1};snapshot.identify("hi",identity.clone());
+        let identity=Identity{id:"one".into(),library:"library".into(),revision:1,fingerprint:"original".into()};snapshot.identify("hi",identity.clone());
         let mut engine=Engine::new(snapshot);for ch in ";hi".chars(){engine.feed(Input::Character(ch));}
         let expansion=engine.feed(Input::Space).unwrap();assert_eq!(expansion.identity,Some(identity));assert_eq!(expansion.erase,3);assert_eq!(expansion.text.chars().count(),7);assert!(expansion.template.is_none());
     }

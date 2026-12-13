@@ -6,19 +6,38 @@ use std::{fs, path::Path};
 use base64::{Engine as _,engine::general_purpose::STANDARD};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Hit { pub id: String, pub library: String, pub library_name: String, pub revision: i64, pub title: String, pub abbreviation: String, pub preview: String }
+pub struct Hit { pub id: String, pub library: String, pub library_name: String, pub revision: i64, pub fingerprint: String, pub title: String, pub abbreviation: String, pub preview: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PanelSettings { pub shortcut: String, pub launch_at_login: bool, pub keyboard: String, pub keyboard_fallback: String }
 impl Default for PanelSettings { fn default() -> Self { Self { shortcut: "Ctrl+Shift+Semicolon".into(), launch_at_login: true, keyboard: String::new(), keyboard_fallback: String::new() } } }
 pub struct Panel;
 impl Panel {
-	pub fn conflicts(directory:&Path)->Result<serde_json::Value>{let db=Database::open(directory)?;let rows=db.meta("conflicts")?.and_then(|value|value.as_array().cloned()).unwrap_or_default().into_iter().map(|mut conflict|{let name=conflict["library"].as_str().and_then(|id|db.library(id).ok()).and_then(|library|library["name"].as_str().map(str::to_owned)).unwrap_or_else(||"Library".into());conflict["library_name"]=serde_json::json!(name);conflict}).collect::<Vec<_>>();Ok(serde_json::json!(rows))}
+    pub fn recovery(directory: &Path) -> Result<serde_json::Value> {
+        let db = Database::open(directory)?;
+        let mut rows = db.recovery()?;
+        for row in &mut rows {
+            if Database::recovery_has_assets(row) {
+                let id = row["id"].as_str().context("Recovery ID missing")?;
+                let preserved = db.meta(&format!("tui_recovery_preserved:{id}"))?.is_some_and(|value| value == true);
+                row["has_images"] = true.into();
+                row["preserved"] = preserved.into();
+            }
+        }
+        Ok(rows.into())
+    }
+    pub fn dismiss_recovery(directory: &Path, id: &str) -> Result<()> {
+        let db = Database::open(directory)?;
+        let row = db.recovery()?.into_iter().find(|row| row["id"] == id).context("Recovery removed; reopen Recovery")?;
+        ensure!(!Database::recovery_has_assets(&row) || db.meta(&format!("tui_recovery_preserved:{id}"))?.is_some_and(|value| value == true), "Export this edit with images as a .typerelay.zip bundle before dismissing it. In the TUI, press F12, select the edit and press e.");
+        db.dismiss_recovery(id)
+    }
+    pub fn conflicts(directory:&Path)->Result<serde_json::Value>{Ok(serde_json::Value::Array(Database::open(directory)?.review_conflicts()?))}
     pub fn libraries(directory:&Path)->Result<serde_json::Value> {
-		let db=Database::open(directory)?;let transaction=db.connection.unchecked_transaction()?;let mut rows=Vec::new();let merging=db.pending_merges()?;let libraries=db.libraries()?;let synced=libraries.iter().filter_map(|library|library["_id"].as_str().map(|id|(id.to_owned(),db.synced(id).unwrap_or(false)))).collect::<std::collections::BTreeMap<_,_>>();for library in &libraries{if library["state"]!="active"{continue;}let id=library["_id"].as_str().context("Missing library ID")?;let snippets=db.records(id)?.iter().filter(|record|record["state"]=="active").count();let merge_pending=merging.contains(id);let source_synced=synced.get(id).copied().unwrap_or(false);let destination=libraries.iter().any(|candidate|{let candidate_id=candidate["_id"].as_str().unwrap_or("");candidate_id!=id&&candidate["state"]=="active"&&candidate["permissions"]["edit"]==true&&!merging.contains(candidate_id)&&!(source_synced&&!synced.get(candidate_id).copied().unwrap_or(false))});rows.push(serde_json::json!({"id":id,"name":library["name"],"synced":source_synced,"snippets":snippets,"can_merge":snippets>0&&library["permissions"]["manage"]==true&&!merge_pending&&destination,"merge_pending":merge_pending}));}
+		let db=Database::open(directory)?;let transaction=db.connection.unchecked_transaction()?;let mut rows=Vec::new();let merging=db.pending_merges()?;let libraries=db.libraries()?;let synced=libraries.iter().filter_map(|library|library["_id"].as_str().map(|id|(id.to_owned(),db.synced(id).unwrap_or(false)))).collect::<std::collections::BTreeMap<_,_>>();for library in &libraries{if library["state"]!="active"{continue;}let id=library["_id"].as_str().context("Missing library ID")?;let snippets=db.records(id)?.iter().filter(|record|record["state"]=="active").count();let merge_pending=merging.contains(id);let source_synced=synced.get(id).copied().unwrap_or(false);let destination=libraries.iter().any(|candidate|{let candidate_id=candidate["_id"].as_str().unwrap_or("");candidate_id!=id&&candidate["state"]=="active"&&candidate["permissions"]["edit"]==true&&!merging.contains(candidate_id)&&!(source_synced&&!synced.get(candidate_id).copied().unwrap_or(false))});rows.push(serde_json::json!({"id":id,"version":db.merge_version(id)?,"name":library["name"],"synced":source_synced,"snippets":snippets,"can_merge":snippets>0&&library["permissions"]["manage"]==true&&!merge_pending&&destination,"merge_pending":merge_pending}));}
         transaction.commit()?;Ok(serde_json::json!(rows))
     }
-	pub fn merge_destinations(directory:&Path,source:&str)->Result<serde_json::Value>{let db=Database::open(directory)?;let mut rows=Vec::new();for library in db.merge_destinations(source)?{let id=library["_id"].as_str().context("Missing library ID")?;rows.push(serde_json::json!({"id":id,"name":library["name"],"synced":db.synced(id)?,"snippets":db.records(id)?.iter().filter(|record|record["state"]=="active").count()}));}Ok(serde_json::json!(rows))}
+	pub fn merge_destinations(directory:&Path,source:&str)->Result<serde_json::Value>{let db=Database::open(directory)?;let transaction=db.connection.unchecked_transaction()?;let mut rows=Vec::new();for library in db.merge_destinations(source)?{let id=library["_id"].as_str().context("Missing library ID")?;rows.push(serde_json::json!({"id":id,"version":db.merge_version(id)?,"name":library["name"],"shared":library["shared"] == true,"synced":db.synced(id)?,"snippets":db.records(id)?.iter().filter(|record|record["state"]=="active").count()}));}transaction.commit()?;Ok(serde_json::json!(rows))}
     pub fn settings(root: &Path) -> Result<PanelSettings> {
         match fs::read(root.join("panel.json")) { Ok(bytes) => Ok(serde_json::from_slice(&bytes)?), Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(PanelSettings::default()), Err(error) => Err(error.into()) }
     }
@@ -42,9 +61,18 @@ impl Panel {
         for(i,a)in left.iter().enumerate(){let mut current=vec![limit+1;right.len()+1];current[0]=i+1;for j in i.saturating_sub(limit)..right.len().min(i+limit+1){current[j+1]=(previous[j+1]+1).min(current[j]+1).min(previous[j]+usize::from(*a!=right[j]));if i>0&&j>0&&*a==right[j-1]&&left[i-1]==right[j]{current[j+1]=current[j+1].min(before[j-1]+1);}}if *current.iter().min().unwrap()>limit{return limit+1;}before=previous;previous=current;}
         previous[right.len()]
     }
+    fn search_transaction(db: &Database) -> Result<rusqlite::Transaction<'_>> {
+        loop {
+            db.search_index()?;
+            let transaction = db.connection.unchecked_transaction()?;
+            if db.connection.query_row("SELECT built=version FROM search_state WHERE id=1", [], |row| row.get::<_,bool>(0))? { return Ok(transaction); }
+            transaction.rollback()?;
+        }
+    }
     pub fn search(directory: &Path, query: &str, scope: Option<&str>) -> Result<Vec<Hit>> {
         let query=query.trim().to_lowercase();if query.is_empty(){return Ok(Vec::new());}ensure!(query.len()<=512,"Search is too long");
-        let db=Database::open(directory)?;let transaction=loop{db.search_index()?;let transaction=db.connection.unchecked_transaction()?;if db.connection.query_row("SELECT built=version FROM search_state WHERE id=1",[],|row|row.get::<_,bool>(0))?{break transaction;}transaction.rollback()?;};
+        let db=Database::open(directory)?;
+        let transaction=Self::search_transaction(&db)?;
         db.connection.execute_batch("CREATE VIRTUAL TABLE temp.search_query USING fts5(text,tokenize='unicode61 remove_diacritics 2'); CREATE VIRTUAL TABLE temp.query_vocab USING fts5vocab(search_query,'row');")?;db.connection.execute("INSERT INTO temp.search_query(text) VALUES(?1)",[&query])?;
         let tokens=db.connection.prepare("SELECT term FROM temp.query_vocab ORDER BY term")?.query_map([],|row|row.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;ensure!(tokens.len()<=32,"Use at most 32 search words");if tokens.is_empty(){return Ok(Vec::new());}
         let mut values:Vec<rusqlite::types::Value>=vec![query.clone().into(),scope.map(str::to_owned).map(Into::into).unwrap_or(rusqlite::types::Value::Null)];let mut clauses=Vec::new();let mut counts=Vec::new();let mut exact=Vec::new();
@@ -54,20 +82,39 @@ impl Panel {
             if limit>0 {let mut statement=db.connection.prepare("SELECT term FROM search_vocab WHERE length(term) BETWEEN ?1 AND ?2")?;let candidates=statement.query_map(rusqlite::params![(length-limit) as i64,(length+limit) as i64],|row|row.get::<_,String>(0))?;let mut corrections=Vec::new();for term in candidates{let term=term?;let distance=Self::typo_distance(&token,&term,limit);if distance>0&&distance<=limit{corrections.push((distance,term));}}corrections.sort();for(_,term)in corrections.into_iter().take(8){alternatives.push(format!("\"{}\"",term.replace('"',"\"\"")));}}
             let clause=format!("({})",alternatives.join(" OR "));values.push(clause.clone().into());counts.push(format!("(rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?{}))",values.len()));clauses.push(clause);
         }
-        values.push(clauses.join(" OR ").into());let sql=format!("SELECT id,library,library_name,revision,title,abbreviation,substr(body,1,800) FROM search_fts WHERE search_fts MATCH ?{} AND (?2 IS NULL OR library=?2) ORDER BY CASE WHEN lower(abbreviation)=?1 THEN 0 WHEN substr(lower(abbreviation),1,length(?1))=?1 THEN 1 WHEN instr(lower(title),?1)>0 OR instr(lower(body),?1)>0 THEN 2 ELSE 3 END, ({}) DESC, ({}) DESC, bm25(search_fts,0,0,0,0,10,5,1),lower(library_name),lower(abbreviation),lower(title),id LIMIT 50",values.len(),counts.join("+"),exact.join("+"));
-        let hits=db.connection.prepare(&sql)?.query_map(rusqlite::params_from_iter(values),|row|Ok(Hit{id:row.get(0)?,library:row.get(1)?,library_name:row.get(2)?,revision:row.get(3)?,title:row.get(4)?,abbreviation:row.get(5)?,preview:row.get(6)?}))?.collect::<std::result::Result<Vec<_>,_>>()?;transaction.commit()?;Ok(hits)
+        values.push(clauses.join(" OR ").into());let sql=format!("SELECT id,library,library_name,revision,title,abbreviation,substr(body,1,800),(SELECT data FROM snippets WHERE id=search_fts.id AND library=search_fts.library) FROM search_fts WHERE search_fts MATCH ?{} AND (?2 IS NULL OR library=?2) ORDER BY CASE WHEN lower(abbreviation)=?1 THEN 0 WHEN substr(lower(abbreviation),1,length(?1))=?1 THEN 1 WHEN instr(lower(title),?1)>0 OR instr(lower(body),?1)>0 THEN 2 ELSE 3 END, ({}) DESC, ({}) DESC, bm25(search_fts,0,0,0,0,10,5,1),lower(library_name),lower(abbreviation),lower(title),id LIMIT 50",values.len(),counts.join("+"),exact.join("+"));
+        let mut statement=db.connection.prepare(&sql)?;
+        let mut results=statement.query(rusqlite::params_from_iter(values))?;
+        let mut hits=Vec::new();
+        while let Some(row)=results.next()? {
+            let record=serde_json::from_str(&row.get::<_,String>(7)?)?;
+            hits.push(Hit{id:row.get(0)?,library:row.get(1)?,library_name:row.get(2)?,revision:row.get(3)?,title:row.get(4)?,abbreviation:row.get(5)?,preview:row.get(6)?,fingerprint:Database::fingerprint(&record)?});
+        }
+        drop(results);
+        drop(statement);
+        transaction.commit()?;Ok(hits)
     }
     pub fn personal_rows(directory: &Path, hits: &[Hit]) -> Result<serde_json::Value> {
-        let db=Database::open(directory)?;let transaction=db.connection.unchecked_transaction()?;let mut rows=Vec::new();let mut records=std::collections::HashMap::new();let mut counts=std::collections::HashMap::<String,usize>::new();let mut libraries=std::collections::HashMap::new();
-        for library in db.libraries()?.into_iter().filter(|library|library["state"]=="active"&&library["permissions"]["read"]==true){let id=library["_id"].as_str().context("Invalid library ID")?.to_owned();for record in db.effective_records(&id)?.into_iter().filter(|record|record["state"]=="active"){let trigger=record["effective_trigger"].as_str().unwrap_or("");if !trigger.is_empty(){*counts.entry(trigger.to_owned()).or_default()+=1;}records.insert((id.clone(),record["id"].as_str().unwrap_or("").to_owned()),record);}libraries.insert(id,library);}
+        if hits.is_empty() { return Ok(serde_json::json!([])); }
+        let db = Database::open(directory)?;
+        let transaction = Self::search_transaction(&db)?;
+        // The search index covers every readable, active snippet, including matches outside the result limit.
+        let collisions = db.connection.prepare("SELECT abbreviation FROM search_fts WHERE abbreviation<>'' GROUP BY abbreviation HAVING count(*)>1")?.query_map([], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        let overrides = db.personal_state()?;
+        let capable = db.meta("personal_capability")? == Some(serde_json::json!(1));
+        let mut rows = Vec::with_capacity(hits.len());
         for hit in hits {
-            let Some(library)=libraries.get(&hit.library)else{continue;};
-            let Some(record)=records.get(&(hit.library.clone(),hit.id.clone())).filter(|record|record["revision"].as_i64()==Some(hit.revision))else{continue;};
+            let Some(mut record) = db.record(&hit.library, &hit.id)? else { continue; };
+            if record["state"] != "active" || record["revision"] != hit.revision || Database::fingerprint(&record)? != hit.fingerprint { continue; }
+            let library = db.library(&hit.library)?;
+            if library["state"] != "active" || library["permissions"]["read"] != true { continue; }
+            let shared = library["shared"] == true && db.synced(&hit.library)?;
+            Database::apply_personal(&mut record, shared, &overrides);
             let mut value=serde_json::to_value(hit)?;
             value["abbreviation"]=serde_json::json!(record["effective_trigger"].as_str().unwrap_or_default()); value["shared_trigger"]=record["trigger"].clone(); value["personal"]=record["personal"].clone();
-            value["can_personal"]=serde_json::json!(library["shared"]==true && library["permissions"]["edit"]==true && db.synced(&hit.library)? && db.meta("personal_capability")?==Some(serde_json::json!(1)));
+            value["can_personal"]=serde_json::json!(shared && library["permissions"]["edit"]==true && capable);
             value["review_personal"]=serde_json::json!(record["personal"]["rejected"].is_object() || record["personal"]["conflicts"].as_array().is_some_and(|rows|!rows.is_empty()));
-            value["abbreviation_collision"]=serde_json::json!(counts.get(record["effective_trigger"].as_str().unwrap_or("")).copied().unwrap_or(0)>1);
+            value["abbreviation_collision"]=serde_json::json!(collisions.contains(record["effective_trigger"].as_str().unwrap_or("")));
             rows.push(value);
         }
         transaction.commit()?; Ok(serde_json::json!(rows))
@@ -78,7 +125,7 @@ impl Panel {
         let library = db.library(&hit.library)?;
         ensure!(library["state"] == "active" && library["permissions"]["read"] == true, "Library is no longer available");
         let entry = db.record(&hit.library, &hit.id)?.filter(|entry|entry["state"] == "active").context("Snippet moved or was removed; search again")?;
-        ensure!(entry["revision"] == hit.revision, "Snippet changed; search again");
+        ensure!(entry["revision"] == hit.revision && Database::fingerprint(&entry)? == hit.fingerprint, "Snippet changed; search again");
         let content = entry["content"].clone();
         transaction.commit()?; Ok(content)
     }
@@ -128,6 +175,15 @@ impl Panel {
 mod tests {
     use super::*;
     #[test]
+    fn rich_trailing_newline_does_not_duplicate_confirmation_enter() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path()).unwrap();
+        db.import("Actions", "matches:\n- trigger: submit\n  type: rich_text\n  replace: |\n    **First**\n\n    {{key:enter}}\n").unwrap();
+        let hit = Panel::search(root.path(), "submit", None).unwrap().remove(0);
+        let steps = Panel::steps_at(root.path(), &hit, Default::default(), false, (0,0)).unwrap();
+        assert!(matches!(ClipboardStep::with_confirmation(steps, true).as_slice(), [ClipboardStep::Payload(first), ClipboardStep::Enter] if first.plain == "First"));
+    }
+    #[test]
     fn panel_converts_template_and_rich_tab_actions_in_order() {
         let root=tempfile::tempdir().unwrap();
         let db=Database::open(root.path()).unwrap();
@@ -164,7 +220,7 @@ mod tests {
     #[test]
     fn usage_worker_queues_events_and_content_reads_one_record() {
         let temp=tempfile::tempdir().unwrap();let db=Database::open(temp.path()).unwrap();let file=db.import("Local","matches: [{trigger: one, replace: First}, {trigger: two, replace: Second}]").unwrap();db.enroll("Local").unwrap();let identity=serde_json::json!({"server":"https://example.test","account":"one","user":"owner"});db.set_meta("statistics_identity",&identity).unwrap();
-        let record=db.record(&file.id,&file.ids[1]).unwrap().unwrap();let hit=Hit{id:file.ids[1].clone(),library:file.id.clone(),revision:record["revision"].as_i64().unwrap(),library_name:String::new(),title:String::new(),abbreviation:String::new(),preview:String::new()};
+        let record=db.record(&file.id,&file.ids[1]).unwrap().unwrap();let hit=Hit{id:file.ids[1].clone(),library:file.id.clone(),revision:record["revision"].as_i64().unwrap(),fingerprint:Database::fingerprint(&record).unwrap(),library_name:String::new(),title:String::new(),abbreviation:String::new(),preview:String::new()};
         assert_eq!(Panel::content(temp.path(),&hit).unwrap()["text"],"Second");assert!(db.record("other",&file.ids[1]).unwrap().is_none());assert!(Panel::content(temp.path(),&Hit{revision:hit.revision+1,..hit.clone()}).is_err());
         let usage=Panel::usage_recorder(temp.path().to_owned());for characters in [3,4]{usage.try_send((hit.clone(),"insert",characters)).unwrap();}drop(usage);
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);while db.pending_usage(&identity).unwrap().len()<2&&std::time::Instant::now()<deadline{std::thread::sleep(std::time::Duration::from_millis(20));}
@@ -185,12 +241,55 @@ mod tests {
         assert_eq!(rows.iter().find(|row|row["name"]=="test").unwrap()["synced"],false);
     }
     #[test]
+    fn same_revision_replacement_after_the_preview_is_rejected_everywhere() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::open(temp.path()).unwrap();
+        let body = "a".repeat(810);
+        let file = db.import("Local", &format!("matches: [{{trigger: sample, replace: {body}}}]")).unwrap();
+        let hit = Panel::search(temp.path(), "sample", None).unwrap().remove(0);
+        let hit: Hit = serde_json::from_value(serde_json::to_value(hit).unwrap()).unwrap();
+        db.connection.execute("UPDATE snippets SET data=json_set(data,'$.content.text',?1) WHERE id=?2", [&format!("{body} changed"), &file.ids[0]]).unwrap();
+        assert!(Panel::personal_rows(temp.path(), std::slice::from_ref(&hit)).unwrap().as_array().unwrap().is_empty());
+        assert!(Panel::content(temp.path(), &hit).is_err());
+        assert!(Panel::render(temp.path(), &hit, Default::default(), true).is_err());
+        assert!(Panel::render(temp.path(), &hit, Default::default(), false).is_err());
+        assert!(Panel::steps_at(temp.path(), &hit, Default::default(), false, (0,0)).is_err());
+        let replacement = Panel::search(temp.path(), "sample", None).unwrap().remove(0);
+        assert_eq!(replacement.revision, hit.revision);
+        assert_eq!(replacement.preview, hit.preview);
+        assert_eq!(Panel::selected(temp.path(), &replacement).unwrap(), format!("{body} changed"));
+    }
+    #[test]
     fn search_rank_optional_abbreviation_and_stale_selection() {
         let dir = tempfile::tempdir().unwrap(); let db = Database::open(dir.path()).unwrap();
         let file = db.import("Library", "matches: [{trigger: abc, replace: First}, {trigger: abcd, replace: Second}, {trigger: '', replace: ABC body}]").unwrap();
         let hits = Panel::search(dir.path(), "AbC", None).unwrap(); assert_eq!(hits.len(),3); assert_eq!(hits[0].abbreviation,"abc"); assert_eq!(hits[1].abbreviation,"abcd"); assert!(hits[2].abbreviation.is_empty());
         assert_eq!(Panel::selected(dir.path(),&hits[0]).unwrap(),"First"); db.edit(&file,Some(0),None).unwrap(); assert!(Panel::selected(dir.path(),&hits[0]).is_err());
         assert_eq!(Panel::search(dir.path(),"abc", None).unwrap().len(),2);
+    }
+    #[test]
+    fn personal_refresh_counts_collisions_outside_results_and_honors_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let file = db.import("Shared", "matches: [{trigger: team, replace: Target}]").unwrap();
+        let other = db.import("Other", "matches: [{trigger: mine, replace: Unrelated}]").unwrap();
+        db.connection.execute("UPDATE libraries SET synced=1,data=json_set(data,'$.shared',json('true')) WHERE id=?1", [&file.id]).unwrap();
+        db.set_meta("personal_capability", &serde_json::json!(1)).unwrap();
+        let hits = Panel::search(dir.path(), "Target", None).unwrap();
+        assert_eq!(hits.len(), 1);
+        db.set_meta("personal_abbreviations", &serde_json::json!([{"snippet":file.ids[0],"trigger":"mine","revision":1,"conflicts":[{}]}])).unwrap();
+        let rows = Panel::personal_rows(dir.path(), &hits).unwrap();
+        assert_eq!(rows[0]["shared_trigger"], "team");
+        assert_eq!(rows[0]["abbreviation"], "mine");
+        assert_eq!(rows[0]["can_personal"], true);
+        assert_eq!(rows[0]["review_personal"], true);
+        assert_eq!(rows[0]["abbreviation_collision"], true);
+        db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.read',json('false')) WHERE id=?1", [&other.id]).unwrap();
+        assert_eq!(Panel::personal_rows(dir.path(), &hits).unwrap()[0]["abbreviation_collision"], false);
+        db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.read',json('false')) WHERE id=?1", [&file.id]).unwrap();
+        assert_eq!(Panel::personal_rows(dir.path(), &hits).unwrap(), serde_json::json!([]));
+        assert_eq!(Panel::personal_rows(&dir.path().join("unused"), &[]).unwrap(), serde_json::json!([]));
+        assert!(!dir.path().join("unused").exists());
     }
     #[test]
     fn personal_refresh_preserves_search_hits_without_abbreviations() {

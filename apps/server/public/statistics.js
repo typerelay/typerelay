@@ -6,8 +6,8 @@ export class Statistics {
 		this.filters = document.querySelector('#statistics-filters'); this.preferences = document.querySelector('#statistics-preferences');
 		this.trend = this.modal.querySelector('#statistics-trend'); this.trendObserver = new ResizeObserver(() => { if (this.report) this.chart(); }); this.trendObserver.observe(this.trend);
 		this.modal.addEventListener('show.bs.modal', () => { void this.load().catch(error => client.toast(error.message, 'error')); this.timer = setInterval(() => void this.load().catch(() => undefined), 30000); });
-		this.modal.addEventListener('hidden.bs.modal', () => { ++this.version; clearInterval(this.timer); });
-		this.filters.addEventListener('change', event => { document.querySelectorAll('[data-statistics-custom]').forEach(node => { node.hidden = this.filters.elements.range.value !== 'custom'; }); if (event.target.name === 'scope') { this.dirty = false; void this.submit(this.filters, event.target); } });
+		this.modal.addEventListener('hidden.bs.modal', () => { ++this.version; this.restoreScope(); clearInterval(this.timer); });
+		this.filters.addEventListener('change', event => { document.querySelectorAll('[data-statistics-custom]').forEach(node => { node.hidden = this.filters.elements.range.value !== 'custom'; }); if (event.target.name === 'scope') { this.preferences.inert = true; void this.submit(this.filters, event.target); } });
 		this.preferences.addEventListener('input', () => { this.dirty = true; });
 		for (const form of [this.filters, this.preferences]) form.addEventListener('submit', event => { event.preventDefault(); event.stopPropagation(); void this.submit(form, event.submitter); });
 		document.querySelector('#statistics-export').addEventListener('click', () => void this.export());
@@ -19,13 +19,33 @@ export class Statistics {
 	async submit(form, button) {
 		if (button) button.disabled = true;
 		try {
-			if (form === this.preferences) { if (this.report?.scope !== this.filters.elements.scope.value) throw new Error('Refresh this report before saving its settings'); await this.client.request('statistics/preferences', 'PATCH', { ...Object.fromEntries(new FormData(form)), scope: this.filters.elements.scope.value }); this.dirty = false; }
+			if (form === this.preferences) {
+				const scope = this.filters.elements.scope.value;
+				if (this.preferences.inert || this.report?.scope !== scope) throw new Error('Refresh this report before saving its settings');
+				const submitted = Object.fromEntries(new FormData(form));
+				await this.client.request('statistics/preferences', 'PATCH', { ...submitted, scope });
+				if (scope === this.filters.elements.scope.value && Object.entries(submitted).every(([key, value]) => form.elements[key].value === value)) this.dirty = false;
+			}
 			await this.load();
 		} catch (error) { this.client.toast(error.message, 'error'); } finally { if (button) button.disabled = false; }
 	}
+	restoreScope() {
+		if (this.report) this.filters.elements.scope.value = this.report.scope;
+		this.preferences.inert = false;
+	}
 	async load() {
-		const version = ++this.version; const query = this.query().toString(); const report = await this.client.request('statistics?' + query);
-		if (version !== this.version || query !== this.query().toString()) return;
+		const version = ++this.version; const query = this.query().toString();
+		let report;
+		try { report = await this.client.request('statistics?' + query); }
+		catch (error) {
+			if (version !== this.version) return;
+			this.restoreScope();
+			throw error;
+		}
+		if (version !== this.version) return;
+		if (query !== this.query().toString() || report.scope !== this.filters.elements.scope.value) return this.restoreScope();
+		if (this.preferences.inert || (this.report && this.report.scope !== report.scope)) this.dirty = false;
+		this.preferences.inert = false;
 		this.report = report;
 		const money = new Intl.NumberFormat(undefined, { style: 'currency', currency: report.settings.currency });
 		for (const node of this.modal.querySelectorAll('[data-statistics-total]')) { const key = node.dataset.statisticsTotal; node.textContent = key === 'money' ? money.format(report.totals[key]) : report.totals[key].toLocaleString(undefined, { maximumFractionDigits: 1 }); }
@@ -38,8 +58,24 @@ export class Statistics {
 	rows(kind) {
 		const parent = this.modal.querySelector(`[data-statistics-rows="${kind}"]`); const rows = [...this.report[kind]]; const sort = this.sorts[kind];
 		if (sort) rows.sort((a, b) => sort.direction * (typeof a[sort.key] === 'number' ? a[sort.key] - b[sort.key] : String(a[sort.key]).localeCompare(String(b[sort.key]))));
-		const ids = new Set(rows.map(row => row.id)); for (const node of [...parent.children]) if (!ids.has(node.dataset.statisticsId)) node.remove();
-		for (const [index, row] of rows.entries()) { const html = this.report.rows[kind].find(item => item.id === row.id).html; let node = [...parent.children].find(item => item.dataset.statisticsId === row.id); if (!node || node.statisticsHTML !== html) { const replacement = this.client.fragment(html); replacement.statisticsHTML = html; if (node) node.replaceWith(replacement); node = replacement; } if (parent.children[index] !== node) parent.insertBefore(node, parent.children[index] || null); }
+		const markup = new Map(this.report.rows[kind].map(item => [item.id, item.html]));
+		const existing = new Map(Array.from(parent.children, node => [node.dataset.statisticsId, node]));
+		let before = parent.firstElementChild;
+		for (const row of rows) {
+			const html = markup.get(row.id);
+			let node = existing.get(row.id);
+			existing.delete(row.id);
+			if (!node || node.statisticsHTML !== html) {
+				const replacement = this.client.fragment(html);
+				replacement.statisticsHTML = html;
+				if (node === before) before = replacement;
+				node?.replaceWith(replacement);
+				node = replacement;
+			}
+			if (before !== node) parent.insertBefore(node, before);
+			before = node.nextElementSibling;
+		}
+		for (const node of existing.values()) node.remove();
 		const max = Math.max(1, ...rows.map(row => row.uses)); for (const bar of parent.querySelectorAll('[data-statistics-uses]')) bar.style.width = (Number(bar.dataset.statisticsUses) / max * 100) + '%';
 	}
 	chart() {
@@ -72,7 +108,29 @@ export class Statistics {
 	}
 	queuePrefix() { return `typerelay-usage:${document.querySelector('#workspace').dataset.user}:${this.client.account}:`; }
 	async flush() {
-		if (this.flushing) return; this.flushing = true;
-		try { const prefix = this.queuePrefix(); const keys = Object.keys(localStorage).filter(key => key.startsWith(prefix)); for (let offset = 0; offset < keys.length; offset += 100) { const events = keys.slice(offset, offset + 100).map(key => JSON.parse(localStorage.getItem(key))).filter(Boolean); const result = await this.client.request('statistics/events', 'POST', { events }); for (const id of [...result.accepted, ...result.discarded]) localStorage.removeItem(prefix + id); } if (keys.length && this.modal?.classList.contains('show')) await this.load(); } catch { /* Durable events retry on the next copy, reconnect, or page visit. */ } finally { this.flushing = false; }
+		if (this.flushing) { this.flushRequested = true; return; }
+		this.flushing = true;
+		try {
+			const prefix = this.queuePrefix();
+			do {
+				this.flushRequested = false;
+				const keys = Object.keys(localStorage).filter(key => key.startsWith(prefix));
+				for (let offset = 0; offset < keys.length; offset += 100) {
+					const events = [];
+					for (const key of keys.slice(offset, offset + 100)) {
+						const raw = localStorage.getItem(key);
+						let event;
+						try { event = JSON.parse(raw); } catch { /* Drop only the damaged record. */ }
+						if (typeof event?.event_id === 'string' && event.event_id && prefix + event.event_id === key) events.push(event);
+						else if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+					}
+					if (!events.length) continue;
+					const result = await this.client.request('statistics/events', 'POST', { events });
+					for (const id of [...result.accepted, ...result.discarded]) localStorage.removeItem(prefix + id);
+				}
+				if (keys.length && this.modal?.classList.contains('show')) void this.load().catch(() => {});
+			} while (this.flushRequested);
+		} catch { /* Durable events retry on the next copy, reconnect, or page visit. */ }
+		finally { this.flushing = false; }
 	}
 }

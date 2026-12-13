@@ -186,6 +186,9 @@ export class Security {
 		Support.assert(updated.matchedCount === 1, 'Passkey changed; try again', 409);
 		return Security.establish(req, key.user, true);
 	}
+	static loginContinuation(path) {
+		return typeof path === 'string' && (path.startsWith('/oauth/authorize?') || path.startsWith('/integrations/authorize?') || path.startsWith('/account/delete') || Auth.recoveryPath(path) || Auth.invitationToken(path) || Auth.workspacePath(path)) ? path : undefined;
+	}
 	static async login(req, res, { accountId, returnTo, showRegions = false } = {}) {
 		if (req.boundAccount && accountId) Support.assert(req.boundAccount === String(accountId), 'Account access denied', 403);
 		if (returnTo) req.session.return_to = returnTo;
@@ -215,10 +218,12 @@ export class Security {
 		if (revision !== undefined && revision !== null) Support.assert(Security.ssoActive(account) && revision === account.sso.revision, 'SSO configuration changed; sign in again', 401);
 		else if (Security.ssoActive(account) && account.sso.enforce) throw new Fault(403, 'Sign in with SSO to access this account', 'sso_required', { login_url: Security.ssoUrls(account).login, recovery_url: Security.ssoUrls(account).recovery });
 	}
-	static async context(req, id) {
+	static async context(req, id, session) {
 		if (req.session.sso) Support.assert(req.session.sso.account === String(id), 'SSO sessions can only access their account', 403);
-		const ctx = await Support.context(req.session.user, id);
-		Security.checkSso(await Billing.account(id), req.session.sso?.revision);
+		const ctx = await Support.context(req.session.user, id, session);
+		const account = await Billing.account(id, session);
+		Security.checkSso(account, req.session.sso?.revision);
+		if (session) ctx.syncCursor = account.sequence;
 		return { ...ctx, ...(req.session.sso ? { sso_revision: req.session.sso.revision } : {}) };
 	}
 	static async credential(ctx, credential) { Support.assert(await User.exists({ _id: ctx.user, 'deletion.requested_at': null }), 'Account deletion requested', 401); Security.checkSso(await Billing.account(ctx.account), credential.sso_revision); return ctx; }
@@ -448,7 +453,7 @@ export class Security {
 			const user = await Auth.signup(email, req.body.name, acquisition);
 			// Existing addresses never get instant access; they receive the usual sign-in link instead.
 			if (user) return res.json(await Security.establish(req, user));
-			await Auth.login(email, req.body.name, { acquisition, return_to: req.session.return_to?.startsWith('/oauth/authorize?') ? req.session.return_to : undefined });
+			await Auth.login(email, req.body.name, { acquisition, return_to: Security.loginContinuation(req.session.return_to) });
 			res.json({ message: 'Check your email to finish creating your account.' });
 		});
 		// The link opens a confirmation form so mail scanners that prefetch links cannot confirm an address.

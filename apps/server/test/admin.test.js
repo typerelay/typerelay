@@ -73,11 +73,15 @@ test('account creation, shared users, counts, search, CSV and revisions', async 
 	await M.Snippet.create([{ account: id, library: active._id, id: 'one', state: 'active' }, { account: id, library: trashed._id, id: 'two', state: 'active' }, { account: id, library: active._id, id: 'three', state: 'trashed' }]);
 	const detail = await Fixture.json('/admin/api/accounts/' + id);
 	assert.equal(detail.account.usage.snippets, 7); assert.equal(detail.account.usage.trash_snippets, 1); assert.equal(detail.account.usage.users, 1); assert.equal(detail.account.owner_accounts, 2);
-	const changed = await Fixture.json('/admin/api/accounts/' + id, 'PUT', { revision: detail.revision, name: '=Formula', owner_name: 'Changed shared name', override: { plan: 'team', limits: { people: 8, snippets: 0, machines: 2 } } });
+	const changed = await Fixture.json('/admin/api/accounts/' + id, 'PUT', { revision: detail.revision, owner_version: detail.account.owner_version, name: '=Formula', owner_name: 'Changed shared name', override: { plan: 'team', limits: { people: 8, snippets: 0, machines: 2 } } });
 	assert.equal(changed.account.effective_plan, 'team'); assert.equal((await AdminAccounts.get(second.id)).owner.name, 'Changed shared name');
 	assert.equal(changed.related[0].id, second.id); assert.equal(changed.related[0].account.owner.name, 'Changed shared name');
 	await Fixture.json('/admin/api/accounts/' + id, 'PUT', { revision: detail.revision, name: 'Stale' }, 409);
 	const list = await Fixture.json('/admin/api/accounts?q=owner%40example.test'); assert.equal(list.total, 2);
+	const fragments = await Fixture.json('/admin/api/accounts?q=owner%40example.test&page=2&format=fragments');
+	assert.equal(fragments.page, 1);
+	assert.equal(fragments.total, list.total); assert.deepEqual(fragments.rows.map(row => row.id), list.accounts.map(account => account.id));
+	assert.ok(fragments.rows.every(row => row.html.includes('id="account-' + row.id + '"'))); assert.match(fragments.pager_html, /Page 1 of 1/);
 	const csv = await (await Fixture.request('/admin/api/users.csv')).text(); assert.ok(csv.includes('"\'=Formula"'));
 	const page = await (await Fixture.request('/admin')).text(); assert.ok(page.includes('account-' + id)); assert.ok(page.includes('Snippets'));
 	const form = await Fixture.request('/admin/api/accounts/' + id + '/form'); assert.equal(form.status, 200); assert.match(await form.text(), /affects every account/);
@@ -86,6 +90,21 @@ test('account creation, shared users, counts, search, CSV and revisions', async 
 	const email = randomUUID() + '@example.test'; const mailed = await Fixture.json('/admin/api/accounts', 'POST', { name: 'Mailed team', owner_name: 'Mailed Owner', owner_email: email, password: 'C'.repeat(32), plan: 'team', send_signup_email: true }, 201);
 	assert.equal(mailed.account.effective_plan, 'team'); assert.ok(Fixture.emails.some(message => message.to === email && message.subject === 'Confirm your Type Relay account'));
 	const ticket = await M.Ticket.findOne({ email, kind: 'login' }).lean(); assert.equal(String(ticket.account), mailed.id); assert.equal(ticket.data.name, 'Mailed Owner');
+	const token = Fixture.emails.find(message => message.to === email).text.match(/auth\/callback\?token=([a-zA-Z0-9_-]+)/)[1];
+	await assert.rejects(Auth.consume(token, true, { origin: 'https://elsewhere.test' }), { status: 401 });
+	await assert.rejects(Auth.consume(token, true, { origin: Fixture.origin, account: mailed.id }), { status: 401 });
+	assert.equal((await Auth.consume(token, true, { origin: Fixture.origin })).user, String(mailed.account.owner._id));
+	await assert.rejects(Auth.consume(token, true, { origin: Fixture.origin }), { status: 401 });
+	const oldForm = new JSDOM(await (await Fixture.request('/admin/api/accounts/' + mailed.id + '/form')).text());
+	assert.equal(oldForm.window.document.querySelector('[name=owner_version]').value, mailed.account.owner_version);
+	oldForm.window.close();
+	const newAddress = randomUUID() + '@example.test';
+	await M.User.updateOne({ _id: mailed.account.owner._id }, { $set: { email: newAddress } });
+	await Fixture.json('/admin/api/accounts/' + mailed.id, 'PUT', { revision: mailed.revision, owner_version: mailed.account.owner_version, owner_email: email, override: { plan: 'pro' } }, 409);
+	const preserved = await AdminAccounts.get(mailed.id);
+	assert.equal(preserved.owner.email, newAddress);
+	assert.equal(preserved.revision, mailed.revision);
+	assert.equal(preserved.effective_plan, 'team');
 	const free = await Fixture.json('/admin/api/accounts', 'POST', { name: 'Free account', owner_name: 'Free Owner', owner_email: randomUUID() + '@example.test', password: 'D'.repeat(32), plan: 'free', send_signup_email: false }, 201); assert.equal(free.account.effective_plan, 'free');
 	const staleClient = await Fixture.json('/admin/api/accounts', 'POST', { name: 'Stale browser account', owner_name: 'Stale Browser', owner_email: randomUUID() + '@example.test', password: 'F'.repeat(32), plan: 'free' }, 201); assert.equal(staleClient.account.effective_plan, 'free'); assert.equal(Fixture.emails.length, emailCount + 1);
 	const loginPage = await fetch(Fixture.origin + '/login'); const loginCookie = loginPage.headers.get('set-cookie').split(';')[0]; const loginDom = new JSDOM(await loginPage.text()); const loginCsrf = loginDom.window.document.querySelector('meta[name="csrf-token"]').content; loginDom.window.close();
@@ -266,17 +285,22 @@ test('admin sign-in attempts are throttled', async () => {
 	assert.equal(status, 429);
 });
 
-test('personal deletion revokes access, waits for owned-account cleanup and erases former-team libraries and assets', async () => {
+test('personal deletion revokes access, waits for owned-account cleanup and erases former-team libraries and assets', async t => {
 	const user = await M.User.create({ email: 'delete-person@example.test', name: 'Delete Person' });
 	const owner = await M.User.create({ email: 'remaining-owner@example.test', name: 'Remaining Owner' });
 	const owned = await M.Account.create({ name: 'Owned deletion fixture' });
 	const other = await M.Account.create({ name: 'Former team fixture' });
 	await M.Member.create([{ account: owned._id, user: user._id, role: 'owner' }, { account: other._id, user: owner._id, role: 'owner' }]);
+	const client = await M.OAuthClient.create({ account: other._id, created_by: user._id, client_id: randomUUID(), registration_source: 'manual' });
+	const grant = await M.Integration.create({ account: other._id, user: owner._id, kind: 'oauth', client: client.client_id });
 	const removed = await M.Library.create({ account: other._id, creator: user._id, name: 'Shared library to erase', shared: true, state: 'active' });
 	const retained = await M.Library.create({ account: other._id, creator: owner._id, name: 'Other owner library', state: 'active' });
 	await M.MigrationBackup.create([{ key: 'deletion-snippet-backup', source_collection: 'snippets', payload: { library: removed._id, content: 'legacy private content' } }, { key: 'deletion-operation-backup', source_collection: 'operations', payload: { user: owner._id, result: { library: { _id: String(removed._id), content: 'legacy content' } } } }]);
 	await M.Snippet.create([{ account: other._id, library: removed._id, id: 'erase-me', content: { type: 'rich_text', assets: ['private-asset', 'shared-asset'] }, state: 'active' }, { account: other._id, library: retained._id, id: 'keep-me', content: { type: 'rich_text', assets: ['shared-asset'] }, state: 'active' }]);
 	await M.SnippetAsset.create(['private-asset', 'shared-asset', 'unrelated-upload'].map(id => ({ account: other._id, id, data: Buffer.from(id) })));
+	await M.SnippetAsset.updateOne({ account: other._id, id: 'shared-asset' }, { $set: { staged_by: [user._id, owner._id] } });
+	await M.SnippetAsset.updateOne({ account: other._id, id: 'unrelated-upload' }, { $set: { sources_by_user: { [String(user._id)]: ['private'], [String(owner._id)]: ['retained'] } } });
+	await M.Snippet.updateOne({ id: 'keep-me' }, { $set: { state: 'trashed', trashed_by: String(user._id) } });
 	await M.PersonalAbbreviation.create({ account: other._id, user: owner._id, snippet: 'erase-me', trigger: ';erase' });
 	const device = await M.Device.create({ account: owned._id, user: user._id });
 	const body = { confirmation: user.email, confirm: true, accounts: [String(owned._id)] };
@@ -291,20 +315,81 @@ test('personal deletion revokes access, waits for owned-account cleanup and eras
 	await AdminAccounts.purgeUser(user._id);
 	assert.ok(await M.User.exists({ _id: user._id }), 'legacy shared contributions require review');
 	await assert.rejects(AdminAccounts.reviewUserDeletion(String(user._id), 'wrong'), /Confirm/);
-	await AdminAccounts.reviewUserDeletion(String(user._id), String(user._id));
+	const actor = randomUUID() + '@example.test';
+	const review = () => AdminAccounts.reviewUserDeletion(String(user._id), String(user._id), actor);
+	const create = t.mock.method(M.AdminAudit, 'create', async () => { throw new Error('Audit unavailable'); });
+	await assert.rejects(review(), /Audit unavailable/);
+	create.mock.restore();
+	const result = await review();
+	assert.ok(result.deletion.reviewed_at);
+	await assert.rejects(review(), { status: 409 });
 	await AdminAccounts.purgeUser(user._id);
 	assert.equal(await M.User.exists({ _id: user._id }), null);
+	const events = await M.AdminAudit.find({ actor, operation: 'user.deletion.review' }).lean();
+	assert.equal(events.length, 1);
+	assert.equal(events[0].status, 200);
+	assert.deepEqual(events[0].createdAt, result.deletion.reviewed_at);
+	assert.equal(events[0].account, undefined);
+	assert.ok(!JSON.stringify(events).includes(String(user._id)) && !JSON.stringify(events).includes(user.email));
+	const survivingClient = await M.OAuthClient.findById(client._id).lean();
+	assert.equal(String(survivingClient.account), String(other._id));
+	assert.equal(survivingClient.created_by, undefined);
+	assert.equal((await M.Integration.findById(grant._id).lean()).revoked, false);
 	assert.equal(await M.Library.exists({ _id: removed._id }), null);
 	assert.equal(await M.MigrationBackup.exists({ 'payload.library': removed._id }), null);
 	assert.equal(await M.MigrationBackup.exists({ 'payload.result.library._id': String(removed._id) }), null);
 	assert.equal(await M.Snippet.exists({ id: 'erase-me' }), null);
 	assert.equal(await M.PersonalAbbreviation.exists({ snippet: 'erase-me' }), null);
 	assert.equal(await M.SnippetAsset.exists({ account: other._id, id: 'private-asset' }), null);
-	assert.ok(await M.SnippetAsset.exists({ account: other._id, id: 'shared-asset' }));
-	assert.ok(await M.SnippetAsset.exists({ account: other._id, id: 'unrelated-upload' }));
+	assert.deepEqual((await M.SnippetAsset.findOne({ account: other._id, id: 'shared-asset' }).lean()).staged_by.map(String), [String(owner._id)]);
+	assert.deepEqual((await M.SnippetAsset.findOne({ account: other._id, id: 'unrelated-upload' }).select('+sources_by_user').lean()).sources_by_user, { [String(owner._id)]: ['retained'] });
+	assert.equal((await M.Snippet.findOne({ id: 'keep-me' }).lean()).trashed_by, undefined);
 	assert.ok(await M.Library.exists({ _id: retained._id }));
 	assert.ok(await M.Ticket.exists({ email: user.email, kind: 'deletion-complete' }));
 	await AdminAccounts.purgeUser(user._id);
+});
+
+test('deletion confirmation claims survive failure and deduplicate overlapping workers', async t => {
+	const now = new Date();
+	const job = await M.Ticket.create({ kind: 'deletion-complete', hash: randomUUID(), email: 'lost@example.test' });
+	const sent = [];
+	const mail = t.mock.method(Auth.mail, 'sendMail', async message => {
+		if (message.to !== job.email) return;
+		sent.push(message.messageId);
+		await AdminAccounts.sendDeletionConfirmations(() => now);
+		throw new Error('SMTP outcome unknown');
+	});
+	await AdminAccounts.sendDeletionConfirmations(() => now);
+	assert.equal(sent.length, 1);
+	const claimed = await M.Ticket.findById(job._id).lean();
+	assert.equal(claimed.data.attempts, 1);
+	mail.mock.mockImplementation(async message => { sent.push(message.messageId); });
+	await Promise.all([AdminAccounts.sendDeletionConfirmations(() => claimed.data.next_attempt_at), AdminAccounts.sendDeletionConfirmations(() => claimed.data.next_attempt_at)]);
+	assert.deepEqual(sent, [`<typerelay-deletion-${job._id}@typerelay.com>`, sent[0]]);
+	assert.equal(await M.Ticket.exists({ _id: job._id }), null);
+
+	const expired = await M.Ticket.create({ kind: 'deletion-complete', hash: randomUUID(), email: job.email, data: { attempts: 10, next_attempt_at: now } });
+	await AdminAccounts.sendDeletionConfirmations(() => now);
+	const failed = await M.Ticket.findById(expired._id).lean();
+	assert.equal(failed.kind, 'deletion-mail-failed');
+	assert.equal(failed.email, undefined);
+	assert.ok(failed.expires > now);
+	assert.equal(sent.length, 2);
+});
+
+test('failed deletion notices leave room in the next batch for deliverable mail', async t => {
+	const now = new Date();
+	const address = 'deliver-' + randomUUID() + '@example.test';
+	const notices = Array.from({ length: 26 }, (_, i) => ({ kind: 'deletion-complete', hash: randomUUID(), email: i === 25 ? address : 'invalid@example.test' }));
+	const records = await M.Ticket.insertMany(notices);
+	const send = t.mock.method(Auth.mail, 'sendMail', async message => { if (message.to !== address) throw new Error('SMTP unavailable'); });
+	try {
+		await AdminAccounts.sendDeletionConfirmations(() => now);
+		assert.equal(send.mock.callCount(), 25);
+		await AdminAccounts.sendDeletionConfirmations(() => now);
+		assert.equal(send.mock.callCount(), 26);
+		assert.equal(await M.Ticket.exists({ _id: records[25]._id }), null);
+	} finally { await M.Ticket.deleteMany({ _id: { $in: records.map(row => row._id) } }); }
 });
 
 test('account deletion requires fresh personal login, explicit identity confirmation and CSRF', async () => {

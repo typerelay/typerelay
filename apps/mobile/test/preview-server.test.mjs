@@ -33,8 +33,10 @@ test('preview enforces authentication, isolates account paths and keeps credenti
  await Fixture.request({ action: 'sync', server: 'https://evil.test' }); assert.equal(calls[3].request.server, 'http://localhost:3040'); assert.equal(calls[3].request.access_token, 'example');
  const usage = { action: 'keyboard_usage', generation: 'current', library: 'library', id: 'snippet', kind: 'copy', characters: 12 };
  assert.equal((await Fixture.request(usage)).status, 200); assert.deepEqual(calls[4].request, usage); assert.equal(calls[4].root, calls[2].root);
+ await Fixture.request({ action: 'bind', user: 'one', account: 'another' });
+ assert.deepEqual(calls[5].request, { action: 'bind', user: 'two', account: 'team', server: 'https://tr.n.lan' });
  globalThis.fetch = async () => new Response('', { status: 401 });
- assert.equal((await Fixture.request({ action: 'state' })).status, 401); assert.equal(calls.length, 5);
+ assert.equal((await Fixture.request({ action: 'state' })).status, 401); assert.equal(calls.length, 6);
 });
 
 test('development backend DNS, hostname validation and all preview consumers use the same origin', async t => {

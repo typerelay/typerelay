@@ -36,7 +36,7 @@ class AccountUI {
 	}
 	async submit(event) {
 		const form = event.target;
-		const routes = { 'password-login-form': '/auth/password', 'signup-form': '/auth/signup', 'forgot-form': '/auth/forgot-password', 'factor-form': '/auth/two-factor', 'redeem-reset-form': '/auth/reset-password', 'confirm-email-form': '/auth/email', 'confirm-signup-form': '/auth/confirm-email' };
+		const routes = { 'team-invite-form': '/api/v2/team/accept', 'password-login-form': '/auth/password', 'signup-form': '/auth/signup', 'forgot-form': '/auth/forgot-password', 'factor-form': '/auth/two-factor', 'redeem-reset-form': '/auth/reset-password', 'confirm-email-form': '/auth/email', 'confirm-signup-form': '/auth/confirm-email' };
 		if (form.id === 'sso-recover-form') routes[form.id] = '/auth/sso/' + form.dataset.account + '/recovery';
 		if (!routes[form.id] && !['totp-form', 'passkey-add-form', 'sso-settings-form'].includes(form.id)) return;
 		event.preventDefault();

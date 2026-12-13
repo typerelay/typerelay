@@ -11,7 +11,7 @@ class Fixture {
 		report.rows = Object.fromEntries(['days', 'snippets', 'libraries', 'members'].map(kind => [kind, report[kind].map(row => ({ id: row.id, html: pug.renderFile('./views/ajax/statistics-row.pug', { row, kind, settings: report.settings }) }))])); return report;
 	}
 	static async open() {
-		const dom = new JSDOM(pug.renderFile('./views/ajax/statistics.pug', { ctx: { role: 'owner', entitlements: { plan: 'pro', capabilities: { team: true } } } }), { runScripts: 'outside-only', pretendToBeVisual: true });
+		const dom = new JSDOM(pug.renderFile('./views/ajax/statistics.pug', { ctx: { role: 'owner', entitlements: { plan: 'pro', capabilities: { team: true } } } }), { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://test.invalid/' });
 		dom.window.eval((await readFile('./public/statistics.js', 'utf8')).replace('export class Statistics', 'window.Statistics = class Statistics'));
 		const document = dom.window.document; const modal = document.querySelector('#statistics-modal'); const trend = document.querySelector('#statistics-trend'); const size = { width: 688 };
 		Object.defineProperties(trend, { clientWidth: { get: () => size.width }, clientHeight: { value: 224 } });
@@ -81,4 +81,126 @@ test('scope changes retain the disabled selector value and allow settings for th
 		await statistics.submit(statistics.preferences, statistics.preferences.querySelector('[type="submit"]'));
 		assert.equal(requests[1].method, 'PATCH'); assert.equal(requests[1].body.scope, 'team'); assert.equal(requests[1].body.wpm, '75');
 	} finally { dom.window.close(); }
+});
+
+test('usage arriving during a send drains immediately and a failed send does not spin', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	statistics.queuePrefix = () => 'user:';
+	const pending = Promise.withResolvers();
+	const requests = [];
+	statistics.client.request = async (path, method, { events }) => {
+		requests.push(events);
+		if (requests.length === 1) await pending.promise;
+		if (requests.length === 3) throw new Error('Offline');
+		return { accepted: events.map(event => event.event_id), discarded: [] };
+	};
+	const queue = id => dom.window.localStorage.setItem('user:' + id, JSON.stringify({ event_id: id }));
+	queue('first');
+	const flush = statistics.flush();
+	queue('second');
+	await statistics.flush();
+	pending.resolve();
+	await flush;
+	assert.deepEqual(requests.map(batch => batch[0].event_id), ['first', 'second']);
+	assert.equal(Object.keys(dom.window.localStorage).length, 0);
+	queue('third');
+	await statistics.flush();
+	assert.equal(requests.length, 3);
+	assert.deepEqual(Object.keys(dom.window.localStorage), ['user:third']);
+});
+
+test('a late preferences save preserves newer typing until the next save', async () => {
+	const { dom, statistics } = await Fixture.open();
+	try {
+		const patch = Promise.withResolvers();
+		statistics.report = Fixture.report();
+		statistics.client.request = async path => path === 'statistics/preferences' ? patch.promise : Fixture.report();
+		const field = statistics.preferences.elements.wpm;
+		field.value = '50';
+		statistics.dirty = true;
+		const pending = statistics.submit(statistics.preferences);
+		field.value = '89';
+		patch.resolve();
+		await pending;
+		assert.equal(field.value, '89');
+		assert.equal(statistics.dirty, true);
+		await statistics.submit(statistics.preferences);
+		assert.equal(statistics.dirty, false);
+	} finally { dom.window.close(); }
+});
+
+test('changing reports blocks edits until the new preferences arrive', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	dom.window.ResizeObserver = class { observe() {} };
+	const next = Promise.withResolvers();
+	const view = new dom.window.Statistics({ ...statistics.client, request: () => next.promise, toast: assert.fail });
+	view.report = Fixture.report();
+	const scope = view.filters.elements.scope;
+	const rate = view.preferences.elements.hourly_rate;
+	rate.value = '150';
+	scope.value = 'team';
+	scope.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+	assert.equal(view.preferences.inert, true);
+	rate.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+	next.resolve({ ...Fixture.report(), scope: 'team' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(view.preferences.inert, false);
+	assert.equal(rate.value, '30');
+	assert.equal(view.dirty, false);
+});
+
+test('failed scope change restores the visible report scope and its preference controls', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const scope = statistics.filters.elements.scope;
+	statistics.report = Fixture.report();
+	statistics.preferences.inert = true;
+	scope.value = 'team';
+	statistics.client.request = async () => { throw Error('Offline'); };
+	statistics.client.toast = message => assert.equal(message, 'Offline');
+	await statistics.submit(statistics.filters, scope);
+	assert.equal(scope.value, 'personal');
+	assert.equal(statistics.preferences.inert, false);
+	assert.equal(scope.disabled, false);
+});
+
+test('malformed usage data cannot block other events or remove another user’s data', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const storage = dom.window.localStorage;
+	statistics.queuePrefix = () => 'me:';
+	storage.setItem('me:broken', '{');
+	storage.setItem('me:object', '{"event_id":{"toString":"broken"}}');
+	storage.setItem('me:123', '{"event_id":123}');
+	storage.setItem('me:other', '{"event_id":"good"}');
+	storage.setItem('me:good', '{"event_id":"good"}');
+	storage.setItem('someone:broken', '{');
+	statistics.client.request = async (path, method, { events }) => {
+		assert.equal(events.length, 1);
+		assert.equal(events[0].event_id, 'good');
+		return { accepted: ['good'], discarded: [] };
+	};
+	await statistics.flush();
+	assert.deepEqual(Object.keys(storage), ['someone:broken']);
+});
+
+test('changing dates during a scope request keeps the displayed scope and settings consistent', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const pending = Promise.withResolvers();
+	statistics.client.request = () => pending.promise;
+	statistics.report = Fixture.report();
+	statistics.preferences.inert = true;
+	const { scope, range } = statistics.filters.elements;
+	scope.value = 'team';
+	const load = statistics.submit(statistics.filters, scope);
+	range.value = '7';
+	pending.resolve({ ...Fixture.report(), scope: 'team' });
+	await load;
+	assert.equal(scope.value, statistics.report.scope);
+	assert.equal(scope.value, 'personal');
+	assert.equal(statistics.preferences.inert, false);
+	assert.equal(range.value, '7');
 });

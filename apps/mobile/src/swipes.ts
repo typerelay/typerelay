@@ -51,7 +51,10 @@ export class SwipeRows {
  }
  static refresh(list: HTMLElement) {
   for (const row of list.querySelectorAll<HTMLElement>('.snippet-swipe-shell')) {
-   SwipeRows.paint(row, 'right', SwipeRows.allowed(SwipeRows.preferences.right, row));
+   const offset = Number(row.dataset.swipeOffset || 0);
+   const right = SwipeRows.rightAction(row, offset);
+   row.classList.toggle('is-delete-commit', right.far && right.action === 'delete');
+   SwipeRows.paint(row, 'right', right.action);
    SwipeRows.paint(row, 'left', SwipeRows.allowed(SwipeRows.preferences.left, row));
   }
  }
@@ -77,14 +80,11 @@ export class SwipeRows {
   }
   event.preventDefault();
   const next = Math.max(-drag.row.clientWidth * 0.94, Math.min(drag.row.clientWidth * 0.94, drag.offset + x));
-  const right = SwipeRows.allowed(SwipeRows.preferences.right, drag.row);
-  const left = SwipeRows.allowed(SwipeRows.preferences.left, drag.row);
-  const rightFar = SwipeRows.allowed(SwipeRows.preferences.rightFar, drag.row);
-  const allowed = next > 0 ? right !== 'none' || rightFar !== 'none' : next < 0 ? left !== 'none' : true;
-  const offset = allowed ? next : 0; SwipeRows.offset(drag.row, offset);
-  const far = offset > SwipeRows.commitThreshold(drag.row) && rightFar !== 'none';
-  drag.row.classList.toggle('is-delete-commit', far && rightFar === 'delete');
-  if (far) SwipeRows.paint(drag.row, 'right', rightFar); else SwipeRows.paint(drag.row, 'right', right);
+  const right = SwipeRows.rightAction(drag.row, next);
+  const allowed = next > 0 ? right.enabled : SwipeRows.allowed(SwipeRows.preferences.left, drag.row) !== 'none';
+  SwipeRows.offset(drag.row, allowed ? next : 0);
+  drag.row.classList.toggle('is-delete-commit', right.far && right.action === 'delete');
+  SwipeRows.paint(drag.row, 'right', right.action);
  };
  static finish = (event: PointerEvent) => {
   const drag = SwipeRows.drag; if (!drag || drag.pointer !== event.pointerId) return;
@@ -92,15 +92,19 @@ export class SwipeRows {
   if (!drag.dragging) return;
   event.preventDefault(); SwipeRows.suppress.add(drag.row); window.setTimeout(() => SwipeRows.suppress.delete(drag.row), 0);
   const offset = Number(drag.row.dataset.swipeOffset || 0);
-  const threshold = SwipeRows.commitThreshold(drag.row);
   let action: SwipeAction = 'none';
-  if (offset >= threshold) action = SwipeRows.allowed(SwipeRows.preferences.rightFar, drag.row);
-  else if (offset <= -REVEAL_THRESHOLD) action = SwipeRows.allowed(SwipeRows.preferences.left, drag.row);
-  else if (offset >= REVEAL_THRESHOLD) action = SwipeRows.allowed(SwipeRows.preferences.right, drag.row);
+  if (offset <= -REVEAL_THRESHOLD) action = SwipeRows.allowed(SwipeRows.preferences.left, drag.row);
+  else if (offset >= REVEAL_THRESHOLD) action = SwipeRows.rightAction(drag.row, offset).action;
   if (action !== 'none') { SwipeRows.reset(drag.row); SwipeRows.callback(action, drag.row); return; }
   SwipeRows.reset(drag.row);
  };
  static cancel = (event: PointerEvent) => { const drag = SwipeRows.drag; if (!drag || drag.pointer !== event.pointerId) return; SwipeRows.drag = null; drag.row.classList.remove('is-dragging'); SwipeRows.reset(drag.row); };
+ static rightAction(row: HTMLElement, offset: number) {
+  const right = SwipeRows.allowed(SwipeRows.preferences.right, row);
+  const rightFar = SwipeRows.allowed(SwipeRows.preferences.rightFar, row);
+  const far = rightFar !== 'none' && offset >= REVEAL_THRESHOLD && offset >= SwipeRows.commitThreshold(row);
+  return { action: far ? rightFar : right, far, enabled: right !== 'none' || rightFar !== 'none' };
+ }
  static commitThreshold(row: HTMLElement) { return Math.min(Math.max(150, row.clientWidth * 0.55), row.clientWidth - 48); }
  static offset(row: HTMLElement, offset: number) {
   const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;

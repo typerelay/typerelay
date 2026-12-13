@@ -4,15 +4,17 @@
 		.alert.alert-secondary Billing is managed only by the hosted TypeRelay service.
 	else
 		- const teamFeatures = whiteLabelEnabled ? 'Everything in Pro, white-label branding, and custom domains.' : 'Everything in Pro.'
-		if account.billing && account.billing.checkout && account.billing.checkout.plan
+		if !needsPayment && account.billing && account.billing.checkout && account.billing.checkout.plan
 			.alert.alert-info
 				span= `Checkout is open for ${account.billing.checkout.seat_quantity} ${plans[account.billing.checkout.plan].name} seats. Finish checkout or cancel it to choose a different quantity.`
 				if canManageBilling
-					button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-cancel-pending-checkout) Cancel checkout
+					button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-cancel-pending-checkout=account.billing.checkout.version) Cancel checkout
 		if isTrialing
 			.alert.alert-info
 				span Your Pro trial is active. 
 				strong= trialText
+		else if needsPayment
+			.alert.alert-warning Your subscription needs payment. Check your invoices and payment method in Stripe.
 		else if billingStatus === 'past_due'
 			.alert.alert-warning Payment is past due. Update the payment method to retain paid features.
 		else if plan === 'free'
@@ -23,13 +25,17 @@
 			.alert.alert-info
 				span= account.billing.scheduled_change.pending ? 'The subscription change is awaiting confirmation. Cancel it before trying again.' : `Change to ${plans[account.billing.scheduled_change.plan].name} with ${account.billing.scheduled_change.seat_quantity} seats is scheduled for ${new Date(account.billing.scheduled_change.effective_at).toLocaleDateString()}.`
 				if canManageBilling
-					button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-cancel-billing-change) Cancel scheduled change
+					button.btn.btn-outline-secondary.btn-sm.ms-3(type="button" data-cancel-billing-change=account.billing.scheduled_change.version) Cancel scheduled change
 		.table-responsive.mb-5
 			table.table.table-sm.align-middle
 				tbody
 					tr
 						th Plan
 						td= isTrialing ? 'Pro trial' : plans[plan].name
+					if account.admin_override && account.admin_override.plan
+						tr
+							th Access set by administrator
+							td= plans[entitlements.plan].name
 					tr
 						th Active libraries
 						td= `${usage.libraries} / ${entitlements.limits.libraries || 'Unlimited'}`
@@ -44,15 +50,17 @@
 						td= `${usage.people + usage.invitations} / ${seatCapacity || 'Unlimited'}`
 		if canManageBilling
 			.d-flex.flex-wrap.justify-content-end.gap-3.mb-5
-				if isTrialing || plan === 'free'
+				if needsPayment
+					button.btn.btn-primary.btn-sm(type="button" data-billing-portal) Review payment in Stripe
+				else if isTrialing || plan === 'free'
 					if trialAvailable
 						button.btn.btn-outline-primary.btn-sm(type="button" data-start-trial) Start 7-day Pro trial
 					button.btn.btn-primary.btn-sm(type="button" data-checkout-plan="pro")= `Choose Pro — ${prices.pro}/user/month`
 					button.btn.btn-outline-primary.btn-sm(type="button" data-checkout-plan="team")= `Choose Team — ${prices.team}/user/month`
 				else
 					button.btn.btn-outline-secondary.btn-sm(type="button" data-billing-portal) Manage billing, invoices, or cancellation
-			if !isTrialing && plan !== 'free'
-				form#subscription-seats-form.card.p-3.mb-5(data-billing-change data-plan=plan)
+			if !needsPayment && !isTrialing && plan !== 'free'
+				form#subscription-seats-form.card.p-3.mb-5(data-billing-change data-version=changeVersion data-plan=plan)
 					h3.h6.fw-bold= `${plans[plan].name} seats`
 					p.text-muted= `${prices[plan]} per user each month, including the owner. Pending invitations reserve seats.`
 					label.form-label(for="subscription-seats") Purchased seats
@@ -61,7 +69,7 @@
 						button.btn.btn-outline-secondary.btn-sm(type="reset") Cancel
 						button.btn.btn-primary.btn-sm(type="submit") Update seats
 				- const target = plan === 'team' ? 'pro' : 'team'
-				form#change-plan-form.card.p-3.mb-5(data-billing-change data-plan=target)
+				form#change-plan-form.card.p-3.mb-5(data-billing-change data-version=changeVersion data-plan=target)
 					h3.h6.fw-bold= `Change to ${plans[target].name}`
 					p.text-muted= target === 'pro' ? 'Up to five people. Remove extra members and invitations before scheduling a change at renewal.' : teamFeatures
 					label.form-label(for="change-plan-seats") Purchased seats
@@ -69,7 +77,7 @@
 					.d-flex.justify-content-between
 						button.btn.btn-outline-secondary.btn-sm(type="reset") Cancel
 						button.btn.btn-primary.btn-sm(type="submit")= target === 'pro' ? 'Change at renewal' : 'Continue in Stripe'
-			else
+			else if !needsPayment
 				each target in ['pro', 'team']
 					form.card.p-3.mb-5(id=`checkout-${target}-form` data-billing-checkout data-plan=target hidden)
 						h3.h6.fw-bold= `${plans[target].name} — ${prices[target]}/user/month`

@@ -5,7 +5,7 @@ description: "Author snippets, find saved text with AI, choose providers and mod
 
 # AI authoring and search
 
-AI is enabled by default. Requests run when you explicitly choose an AI action. Ordinary typing, expansion, synchronization, and regular search do not invoke an AI provider.
+The web app enables AI by default. Requests run when you explicitly choose an AI action. Ordinary typing, expansion, synchronization, and regular search do not invoke an AI provider.
 
 ## Write a snippet
 
@@ -19,31 +19,29 @@ When editing an existing web snippet, expand **Use AI** and select an action:
 
 Add **Custom instructions (optional)** to guide the result, then choose **Preview changes**. Selecting an action alone makes no AI request. Instructions and language remain when switching actions or collapsing the card.
 
-The mobile editor retains **Write with AI**, with Generate, Improve, Translate, and Make a template.
-
 Review and edit the proposal. **Discard** leaves your snippet unchanged; **Use draft** applies the proposal to the editor; **Save** uses the existing snippet save workflow.
 
 The proposal preserves the selected content type, existing field definitions, dates, Enter actions, and image asset references. Code remains literal. Unsupported or incomplete output is rejected.
 
-Desktop and extension authoring open the connected account's web editor. Desktop local-only snippets are edited in the TUI; authoring does not upload them.
+In the browser extension, choose **Create with AI** to open the web editor. For local snippets, see [On-device AI](../desktop/local-ai.md).
 
 ## Find a snippet
 
-Open **AI search** in web search, the desktop panel, mobile main app, or extension popup. Describe what you need or paste context, then choose **Find snippets**.
+Open **AI search** in the web app or the browser extension popup. Describe what you need or paste context, then choose **Find snippets**.
 
 Typerelay expands the query into terms/synonyms, retrieves candidates, and ranks them with the selected model. Results refer to existing snippets. Normal preview, filling, copy, and insertion apply.
 
-Desktop can include explicitly selected local-only libraries. Selected text is submitted transiently to the connected server and selected provider. It is not added to synchronized libraries or AI request records.
+Desktop and terminal searches run on your device. They work offline and do not send queries or snippets to an AI provider.
 
 Search sends at most thirty candidate excerpts of 1,200 characters, plus your query. Choose a model with sufficient context. This release uses request-time ranking without a persistent embedding index.
 
 ## Disable AI
 
-**Settings → AI** has a synced personal switch for the selected account across apps and an app/browser-local switch. The local switch stays off across account changes in that app/browser installation.
+In the web app, open **Settings → AI** and turn off **Enable AI** for the selected account. The browser extension also has a local switch that stays off when you switch accounts. Desktop AI has a separate switch under **Settings → Advanced → AI options**.
 
 Owners/admins can disable team AI; installation admins can disable installation AI. Those policies also block private connections. Saved connections remain stored. Regular offline search and expansion continue working.
 
-Mobile AI runs in the main app. Native keyboards use their existing snippet workflow.
+On a phone or tablet, open the web app in your browser to write or search with AI. The mobile app and its keyboards support regular snippet search and expansion.
 
 ## Choose providers and models
 
@@ -87,10 +85,8 @@ Hosted compatible endpoints require public HTTPS. Self-hosted admins can approve
 
 ## Data and recovery
 
-Authoring submits your instructions and snippet text. Search submits your query and candidate excerpts from accessible synced snippets and selected local libraries. Image binaries, keystrokes, application content, and page content are not collected automatically.
+Authoring submits your instructions and snippet text. Search submits your query and candidate excerpts from synced libraries you can access. Image binaries, keystrokes, application content, and page content are not collected automatically.
 
 Keys stay encrypted on the server and are not synchronized to clients. AI request records contain action IDs, workflow names, quota counters, and completion state; they do not contain prompts, local text, or AI outputs. Provider processing/retention depends on the service you choose.
 
 Errors preserve your editor and existing results. Stale proposals cannot replace newer edits. Use **Refresh settings** to reload saved configuration after a conflict; this explicit action discards unsaved changes in that section.
-
-In web **Settings → AI**, the **Enable AI** switch in the header controls AI for your account across connected apps. The web app uses that account preference; desktop, mobile, and extension apps retain their own local AI controls.

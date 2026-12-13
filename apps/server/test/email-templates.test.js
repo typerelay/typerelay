@@ -11,7 +11,7 @@ test('Mailtwine-style defaults cover every active Type Relay email flow with HTM
 		const message = AdminSettings.render(template, { name: 'Alex', inviterName: 'Sam', tenantName: 'Example team', url: 'https://app.example.test/action?token=abc&other=def' });
 		assert.match(message.html, /<p>/); assert.match(message.text, /https:\/\/app.example.test\/action\?token=abc&other=def/); assert.ok(message.text.length > 200);
 		assert.doesNotMatch(message.html + message.text + message.subject, key === 'email-confirmation' ? /Mailtwine|{{|1 hour|account will be locked/ : /Mailtwine|{{|24 hours|1 hour|account will be locked/);
-		if (key === 'invite') assert.match(message.text, /7 days/); else if (key === 'email-confirmation') assert.match(message.text, /deleted 24 hours after signup/); else if (key !== 'team-member-added') assert.match(message.text, /15 minutes/);
+		if (key === 'invite') assert.match(message.text, /7 days/); else if (key === 'email-confirmation') assert.match(message.text, /only member of your only account, confirm within 24 hours of signup/); else if (key !== 'team-member-added') assert.match(message.text, /15 minutes/);
 		const dom = new JSDOM(message.html); assert.equal(dom.window.document.querySelector('a').href, 'https://app.example.test/action?token=abc&other=def'); dom.window.close();
 	}
 	assert.match(AdminSettings.templates['password-reset'].html, /generate a new password/);

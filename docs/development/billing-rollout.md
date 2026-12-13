@@ -17,6 +17,8 @@ The US app bills in USD and the EU app bills in EUR. Set the regional `STRIPE_FR
 
 The new management portal handles billing details, payment methods, invoices and cancellation at period end. App-validated plan/seat changes use Stripe confirmation flows with separate configurations restricted to the target price and plan seat bounds. Reductions use subscription schedules; applying a reduction releases its schedule so another change can be made immediately.
 
+If signup ends before Stripe sets up the Free subscription, the scheduler retries setup. It also picks up existing Free accounts that missed initial setup. Interrupted seat and plan reductions resume from the saved request after TypeRelay verifies the Stripe schedule still belongs to that request.
+
 The previous production Compose contained Streamient Free/Unlimited price IDs, an empty Team price and a Streamient portal. The new configuration is in `helpmonks-install-script/docker/compose.swarm.typerelay.yml`. Changing that file does not update running services.
 
 ## Before an authorized production deployment

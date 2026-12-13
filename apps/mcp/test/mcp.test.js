@@ -102,7 +102,7 @@ test('MCP projects explicit result fields while preserving revisions, conflicts 
 	const projected = await TypeRelayMcp.call({ request: async () => ({ library, conflicts: ['conflict'], api_scope: 'content:write', library_id: 'internal', html: 'rendered' }) }, 'update_snippet', { path: { id: 'library', snippet: 'snippet' } });
 	assert.deepEqual(projected, { library: { id: 'library', name: 'Private', revision: 5, members: ['member'], groups: ['group'], permissions: { read: true, edit: true, manage: true }, snippets: [{ id: 'snippet', library: 'library', library_name: 'Private', trigger: 'hello', content, revision: 4 }] }, conflicts: ['conflict'] });
 	assert.deepEqual(TypeRelayMcp.response('list_libraries', { items: [library], next_cursor: 'library', internal: 'secret' }), { items: [{ id: 'library', name: 'Private', revision: 5, members: ['member'], groups: ['group'], permissions: { read: true, edit: true, manage: true } }], next_cursor: 'library' });
-	assert.deepEqual(TypeRelayMcp.response('list_conflicts', { items: [{ id: 'conflict', library: 'library', snippet: 'snippet', local: { content }, base: null, server: snippet, user: 'secret', account: 'secret' }], next_cursor: null }).items[0], { id: 'conflict', library: 'library', snippet: 'snippet', local: { content }, base: null, server: { id: 'snippet', library: 'library', library_name: 'Private', trigger: 'hello', content, revision: 4 } });
+	assert.deepEqual(TypeRelayMcp.response('list_conflicts', { items: [{ id: 'conflict', library: 'library', snippet: 'snippet', base_revision: 8, local: { content }, base: null, server: snippet, user: 'secret', account: 'secret' }], next_cursor: null }).items[0], { id: 'conflict', library: 'library', snippet: 'snippet', base_revision: 8, local: { content }, base: null, server: { id: 'snippet', library: 'library', library_name: 'Private', trigger: 'hello', content, revision: 4 } });
 	assert.deepEqual(TypeRelayMcp.response('get_operation', { found: true, library, library_id: 'secret', api_scope: 'content:write', resolved: 'conflict' }).resolved, 'conflict');
 	assert.deepEqual(TypeRelayMcp.response('preview_import', { entries: [{ key: '0:0', title: 'Greeting', content, warnings: ['Review'], account: 'secret' }], warnings: [], internal: 'secret' }), { entries: [{ key: '0:0', title: 'Greeting', content, warnings: ['Review'] }], warnings: [] });
 	assert.deepEqual(TypeRelayMcp.response('get_asset_metadata', { id: 'asset', mime_type: 'image/png', size: 25, width: 1, height: 1, source_urls: ['https://private.example/image'], account: 'secret' }), { id: 'asset', mime_type: 'image/png', size: 25, width: 1, height: 1 });
@@ -116,4 +116,24 @@ test('recovery, import and rich-text result contracts preserve only task fields'
 	assert.deepEqual(TypeRelayMcp.response('commit_import', { libraries: [{ id: 'lib', revision: 1 }], import_summary: { imported: 1, skipped: ['Unsupported command'], renamed: [{ key: '0:0', title: 'Greeting', original: 'hello', trigger: 'hello-2', account: 'secret' }], internal: 'secret' } }), { libraries: [{ id: 'lib', revision: 1 }], import_summary: { imported: 1, skipped: ['Unsupported command'], renamed: [{ key: '0:0', title: 'Greeting', original: 'hello', trigger: 'hello-2' }] } });
 	assert.deepEqual(TypeRelayMcp.response('get_operation', { found: false, account: 'secret' }), { found: false });
 	assert.deepEqual(TypeRelayMcp.response('export_library', { yaml: 'matches: []', internal: 'secret' }), { yaml: 'matches: []' });
+});
+
+test('import previews retain abbreviation errors and conflict tools send the reviewed library', async () => {
+	const entry = { key: '0:0', trigger: 'UPPER', trigger_error: 'Correct or clear this abbreviation before importing.' };
+	assert.deepEqual(TypeRelayMcp.response('preview_import', { entries: [entry] }).entries, [entry]);
+	const schema = TypeRelayMcp.tool(operations.find(item => item.id === 'resolve_conflict')).inputSchema;
+	assert.ok(schema.required.includes('base_library'));
+	const body = { operation_id: 'aaaaaaaaaaaaaaaa', base_library: '0123456789abcdef01234567', base_revision: 5, choice: 'local' };
+	assert.match(body.base_library, new RegExp(schema.properties.base_library.pattern));
+	const result = await TypeRelayMcp.call({ request: async (path, method, sent) => { assert.deepEqual(sent, body); return { resolved: 'choice' }; } }, 'resolve_conflict', { path: { id: 'choice' }, ...body });
+	assert.equal(result.resolved, 'choice');
+});
+
+test('unsharing projects only the lost library ID and revision, including on receipt replay', () => {
+	const access_removed = { id: 'private', revision: 7 };
+	for (const name of ['update_library', 'get_operation']) {
+		const result = TypeRelayMcp.response(name, { access_removed: { ...access_removed, name: 'Private', account: 'secret' } });
+		assert.deepEqual(result, { access_removed });
+	}
+	assert.deepEqual(TypeRelayMcp.response('get_operation', { found: true, conflict_snippets: ['one'] }), { found: true, conflict_snippets: ['one'] });
 });

@@ -14,7 +14,7 @@ import { RateLimitSupport } from './rate_limit_support.js';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import formidable from 'formidable';
-import { mongoose, User, Account, Member, Device, Conflict, Ticket, Operation } from './model/index.js';
+import { mongoose, User, Account, Member, Device, Conflict, Ticket, Snippet, PersonalAbbreviation } from './model/index.js';
 import { Auth } from './services/auth.js';
 import { Support, Yaml } from './services/support.js';
 import { Libraries } from './services/libraries.js';
@@ -122,7 +122,11 @@ export class Server {
 		const { auth: authLimit, token: tokenLimit, sso: ssoLimit } = ApiRateLimit.authLimiters();
 		Security.mount(app, authLimit, ssoLimit);
 		await PublicApi.mount(app, authLimit, tokenLimit);
-		app.post('/auth/login', authLimit, async (req, res) => { await Auth.login(req.body.email, null, { origin: req.boundAccount ? Server.requestOrigin(req) : Auth.origin, account: req.boundAccount, return_to: req.session.return_to && (req.session.return_to.startsWith('/oauth/authorize?') || req.session.return_to.startsWith('/integrations/authorize?') || req.session.return_to.startsWith('/account/delete') || Auth.recoveryPath(req.session.return_to)) ? req.session.return_to : undefined }); res.json({ message: 'Check your email for a sign-in link.' }); });
+		app.post('/auth/login', authLimit, async (req, res) => {
+			const return_to = Security.loginContinuation(req.session.return_to);
+			await Auth.login(req.body.email, null, { origin: req.boundAccount ? Server.requestOrigin(req) : Auth.origin, account: req.boundAccount, return_to });
+			res.json({ message: 'Check your email for a sign-in link.' });
+		});
 		app.get('/auth/callback', async (req, res) => {
 			res.set('Referrer-Policy', 'no-referrer');
 			const login = await Auth.consume(req.query.token, true, { origin: Server.requestOrigin(req), account: req.boundAccount });
@@ -177,8 +181,7 @@ export class Server {
 			if (!req.session.user) return Security.login(req, res, { returnTo: req.originalUrl });
 			const redirect = new URL(Auth.redirect(req.query.redirect_uri, req.query.client_id));
 			res.setHeader('Content-Security-Policy', String(res.getHeader('Content-Security-Policy')).replace("form-action 'self'", "form-action 'self' " + (['typerelay:', 'com.typerelay.mobile:'].includes(redirect.protocol) ? redirect.protocol : redirect.origin)));
-			const memberships = await Member.find({ user: req.session.user }).lean();
-			const accounts = (await Account.find({ _id: { $in: memberships.map(member => member.account) } }).lean()).filter(account => (!req.boundAccount || String(account._id) === req.boundAccount) && (!req.session.sso || String(account._id) === req.session.sso.account));
+			const accounts = (await Support.availableAccounts(req)).filter(account => !req.boundAccount || String(account._id) === req.boundAccount);
 			res.render('authorize', { accounts, request: req.query });
 		});
 		app.post('/oauth/authorize', async (req, res) => Security.authorizeWithSso(req, res));
@@ -186,14 +189,20 @@ export class Server {
 		app.get(['/', '/news'], async (req, res) => {
 			if (req.path === '/news' && !req.session.user) { req.session.return_to = req.originalUrl; return Security.login(req, res); }
 			if (req.path === '/news' && !ProductUpdates.eligible(req)) return res.redirect('/');
-			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return Security.login(req, res, { showRegions: !req.query.invite }); }
-			const memberships = await Member.find({ user: req.session.user }).lean();
-			const records = await Account.find({ _id: { $in: memberships.map(member => member.account) } }).lean();
-			const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at ? Billing.memberAllowed(account, memberships.find(member => String(member.account) === String(account._id))) : false));
-			const accounts = records.filter((account, index) => allowed[index]);
-			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount ? accounts[0] : null);
+			if (!req.session.user) {
+				if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite);
+				else if (typeof req.query.account === 'string' && /^[a-f0-9]{24}$/.test(req.query.account)) req.session.return_to = '/?account=' + req.query.account + (req.query.view === 'statistics' ? '#statistics' : '');
+				return Security.login(req, res, { showRegions: !req.query.invite });
+			}
+			const accounts = (await Support.availableAccounts(req, `${Billing.reviewFields} +white_label.claim_token`)).map(Billing.forReview);
+			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount && !req.query.account ? accounts[0] : null);
+			if (!account && req.query.invite && !req.boundAccount && !req.session.sso) return res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).render('team-invite', { token: Support.text(req.query.invite, 256), operation: Support.token() });
 			Support.assert(account, 'Account access denied', 403);
-			const ctx = await Security.context(req, String(account._id));
+			// The initial cursor must describe exactly the libraries and permissions on this page.
+			const { ctx, libraries } = await mongoose.connection.transaction(async session => {
+				const ctx = await Security.context(req, String(account._id), session);
+				return { ctx, libraries: await Libraries.list(ctx, session) };
+			}, { readConcern: { level: 'snapshot' } });
 			req.ctx = ctx;
 			res.locals.whiteLabel = WhiteLabel.public(account);
 			const usage = await Billing.usage(account._id);
@@ -201,10 +210,19 @@ export class Server {
 			// Email confirmed on another device: count the signup conversion on the next page load here.
 			if (Auth.adsEnabled(req) && ctx.role === 'owner' && !req.session.signupConversion && !profile.email_confirm_by) { const tracked = await Account.findOneAndUpdate({ _id: account._id, 'acquisition.transaction_id': { $exists: true }, 'acquisition.confirmed_at': { $gte: new Date(Date.now() - 3 * 86400000) }, 'acquisition.dispatched_at': null, 'acquisition.prompted_at': null }, { $set: { 'acquisition.prompted_at': new Date() } }, { returnDocument: 'after' }).select('+acquisition').lean(); if (tracked?.acquisition?.transaction_id) { req.session.signupConversion = { account: String(account._id), redirect: req.originalUrl }; await new Promise((resolve, reject) => req.session.save(error => error ? reject(error) : resolve())); return res.redirect('/auth/confirmed'); } }
 			await AdminSettings.application(req, res, profile, ctx);
-			res.render('app', { productUpdatesEnabled: ProductUpdates.eligible(req), news: req.path === '/news', product_updates: req.path === '/news' ? await ProductUpdates.listProductUpdates() : null, importFormats: Libraries.importFormats, accounts, account, ctx, libraries: await Libraries.list(ctx), team: await Team.list(ctx), profile, avatarStyles, ...Billing.locals(account, ctx, usage), whiteLabelSettings: Support.admin(ctx) ? WhiteLabel.domainSettings(account) : WhiteLabel.serialize(account) });
+			const whiteLabelSettings = Support.admin(ctx) ? WhiteLabel.domainSettings(account) : WhiteLabel.serialize(account);
+			for (const record of accounts) delete record.white_label?.claim_token;
+			res.render('app', { productUpdatesEnabled: ProductUpdates.eligible(req), news: req.path === '/news', product_updates: req.path === '/news' ? await ProductUpdates.listProductUpdates() : null, importFormats: Libraries.importFormats, accounts, account, ctx, libraries, webLibrary: Server.webLibrary, team: await Team.list(ctx), profile, avatarStyles, ...Billing.locals(account, ctx, usage), whiteLabelSettings });
 		});
 		app.get('/snippet-assets/:account/:id', async (req, res) => { const ctx = await Security.context(req, req.params.account); const asset = await Assets.get(ctx, req.params.id, true); res.set({ 'Content-Type': asset.mime_type, 'Content-Length': String(asset.size), ETag: `"${asset.id}"`, 'Cache-Control': 'private, max-age=31536000, immutable' }).send(asset.data); });
 		app.use('/api/v1', (req, res) => res.status(426).json({ error: 'Upgrade TypeRelay: rich text requires sync protocol 6', protocol: 6 }));
+		app.post('/api/v2/team/accept', async (req, res, next) => {
+			if (req.headers.authorization || req.headers['x-account-id']) return next();
+			Support.assert(req.session.user, 'Sign in required', 401);
+			Support.assert(!req.session.sso && !req.boundAccount, 'Sign in with password, Magic Link or passkey on the main site to accept account invitations', 403);
+			const result = await mongoose.connection.transaction(session => Team.join(req.session.user, req.body || {}, session));
+			res.json({ ...result, redirect: '/?account=' + result.account });
+		});
 		app.use('/api/v2', async (req, res, next) => {
 			if (req.headers.authorization && req.headers['x-typerelay-sync-protocol'] !== '6') return res.status(426).json({ error: 'Upgrade TypeRelay: rich text requires sync protocol 6', protocol: 6 });
 			req.ctx = req.headers.authorization ? await Auth.bearer(req.headers.authorization.replace(/^Bearer /, '')) : await Security.context(req, req.headers['x-account-id']);
@@ -213,7 +231,7 @@ export class Server {
 			next();
 		});
 		if (process.env.NODE_ENV === 'development' && process.env.TYPERELAY_MOBILE_PREVIEW_URL) app.get('/api/v2/mobile-preview/identity', (req, res) => { Support.assert(req.ctx.device, 'Device sign-in required', 401); res.json({ user: req.ctx.user, account: req.ctx.account, device: req.ctx.device }); });
-		app.get('/api/v2/email-confirmation', async (req, res) => { const user = await User.findById(req.ctx.user).select('email email_confirm_by').lean(); res.json({ email: user.email, confirmed: !user.email_confirm_by, confirm_by: user.email_confirm_by || null }); });
+		app.get('/api/v2/email-confirmation', async (req, res) => { const user = await User.findById(req.ctx.user).select('email email_confirm_by email_confirmation_retained').lean(); res.json({ email: user.email, confirmed: !user.email_confirm_by, confirm_by: user.email_confirmation_retained ? null : user.email_confirm_by || null }); });
 		app.post('/api/v2/email-confirmation', async (req, res) => { await Auth.sendConfirmation({ _id: req.ctx.user }); res.json({ message: 'Confirmation email sent. Check your inbox.' }); });
 		app.get('/api/v2/account-deletion', (req, res) => res.json({ url: Auth.origin + '/account/delete?user=' + encodeURIComponent(req.ctx.user) }));
 		PublicApi.mountSettings(app);
@@ -241,7 +259,7 @@ export class Server {
 		app.post('/api/v2/assets/remote', uploadLimit, async (req, res) => res.json(await Assets.remote(req.ctx, req.body.url)));
 		app.post('/api/v2/assets/:id/refresh', uploadLimit, async (req, res) => { const asset = await Assets.get(req.ctx, req.params.id); Support.assert(asset.source_urls?.length, 'Asset has no remote source', 409); res.json(await Assets.remote(req.ctx, asset.source_urls.at(-1))); });
 		app.get('/api/v2/libraries/:id/export-bundle', async (req, res) => { const bundle = await Bundles.export(req.ctx, req.params.id); res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="${bundle.name}"`, 'Content-Length': String(bundle.bytes.length) }).send(bundle.bytes); });
-		app.post('/api/v2/import/bundle', uploadLimit, express.raw({ type: ['application/zip', 'application/octet-stream'], limit: '16mb' }), async (req, res) => { const bundle = await Bundles.import(req.ctx, req.body); const result = await Libraries.mutate(req.ctx, String(req.headers['x-operation-id'] || ''), { bundle: Support.hash(req.body) }, async (ctx, session) => ({ library: await Libraries.create(ctx, bundle, session) }), { input: bundle }); await Server.result(res, req.ctx, result); });
+		app.post('/api/v2/import/bundle', uploadLimit, express.raw({ type: ['application/zip', 'application/octet-stream'], limit: '16mb' }), async (req, res) => Server.result(res, req.ctx, await Bundles.import(req.ctx, String(req.headers['x-operation-id'] || ''), req.body)));
 		Security.mountPrivate(app, rateLimit({ windowMs: 900000, limit: 60, keyGenerator: req => RateLimitSupport.clientIp(req), store: ApiRateLimit.getStore('security', 900000), passOnStoreError: true, message: { error: 'Too many security requests; try again later.' } }));
 		app.post('/api/v2/billing/trial', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
@@ -250,25 +268,26 @@ export class Server {
 		});
 		app.post('/api/v2/billing/checkout', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
+			await Security.assertConfirmed(req.ctx.user, 'starting paid checkout');
 			const user = await Billing.owner(req.ctx.account);
 			const origin = Server.requestOrigin(req);
-			res.json({ url: await Billing.checkout(req.ctx.account, user, req.body, { successUrl: `${origin}/billing/success?session_id={CHECKOUT_SESSION_ID}`, cancelUrl: `${origin}/#settings-subscription` }) });
+			res.json({ url: await Billing.checkout(req.ctx.account, user, req.body, { successUrl: `${origin}/billing/success?session_id={CHECKOUT_SESSION_ID}`, cancelUrl: Server.subscriptionUrl(req) }) });
 		});
-		app.post('/api/v2/billing/portal', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); res.json({ url: await Billing.portal(req.ctx.account, `${Server.requestOrigin(req)}/#settings-subscription`) }); });
+		app.post('/api/v2/billing/portal', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); res.json({ url: await Billing.portal(req.ctx.account, Server.subscriptionUrl(req)) }); });
 		app.post('/api/v2/billing/change', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-			const result = await Billing.change(req.ctx.account, req.body, { returnUrl: `${Server.requestOrigin(req)}/#settings-subscription` });
+			const result = await Billing.change(req.ctx.account, req.body, { returnUrl: Server.subscriptionUrl(req) });
 			res.json({ ...result, ...(!result.url ? await Billing.fragments(req.ctx.account, req.ctx) : {}) });
 		});
 		app.get('/api/v2/billing/fragments', async (req, res) => res.json(await Billing.fragments(req.ctx.account, req.ctx)));
 		app.post('/api/v2/billing/change/cancel', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-			await Billing.cancelChange(req.ctx.account);
-			res.json(await Billing.fragments(req.ctx.account, req.ctx));
+			const result = await Billing.cancelChange(req.ctx.account, { version: req.body?.version });
+			res.json({ ...result, ...await Billing.fragments(req.ctx.account, req.ctx) });
 		});
 		app.post('/api/v2/billing/checkout/cancel', async (req, res) => {
 			Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-			await Billing.cancelCheckout(req.ctx.account);
+			await Billing.cancelCheckout(req.ctx.account, { version: req.body?.version });
 			res.json(await Billing.fragments(req.ctx.account, req.ctx));
 		});
 		app.get('/billing/success', async (req, res) => {
@@ -278,40 +297,36 @@ export class Server {
 		});
 		app.get('/billing/cancel', (req, res) => res.redirect('/#settings-subscription'));
 		app.get('/api/v2/white-label', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.settings(req.ctx.account)); });
-		app.put('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.configure(req.ctx.account, req.body.hostname)); });
+		app.put('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.configure(req.ctx.account, req.body.hostname, { version: req.body.version })); });
 		app.post('/api/v2/white-label/domain/verify', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.verify(req.ctx.account)); });
 		app.post('/api/v2/white-label/domain/refresh', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.refresh(req.ctx.account)); });
-		app.delete('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.remove(req.ctx.account)); });
+		app.delete('/api/v2/white-label/domain', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.remove(req.ctx.account, { version: req.body?.version })); });
 		app.post('/api/v2/white-label/assets/:kind', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Server.whiteLabelAssetUpload(req, res); });
-		app.delete('/api/v2/white-label/assets/:kind', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.deleteAsset(req.ctx.account, req.params.kind)); });
+		app.delete('/api/v2/white-label/assets/:kind', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); Server.whiteLabelResult(res, await WhiteLabel.deleteAsset(req.ctx.account, req.params.kind, req.body?.url)); });
 		app.get('/api/v2/operations/:id', async (req, res) => {
-			const receipt = await Operation.findOne({ account: req.ctx.account, user: req.ctx.user, operation: req.params.id }).lean();
+			const receipt = await Libraries.operation(req.ctx, req.params.id);
 			const result = receipt ? { found: true, ...await Libraries.receipt(req.ctx, receipt.result) } : { found: false };
 			Libraries.assertTabCompatibility(req.ctx, result);
 			res.json(result);
 		});
-		app.post('/api/v2/snippets/batch', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.batch(ctx, req.body, session))));
+		app.post('/api/v2/snippets/batch', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.batch(ctx, req.body, session))));
 		app.get('/api/v2/trash', async (req, res) => {
 			const items = await Libraries.trash(req.ctx);
 			res.render('ajax/trash', { items }, (error, html) => { if (error) return res.status(500).json({ error: 'Could not render Trash' }); res.json({ items, html }); });
 		});
-		app.post('/api/v2/trash/action', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.trashAction(ctx, req.body.target, req.body.action, session))));
-		app.post('/api/v2/trash/empty', async (req, res) => res.json(await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.empty(ctx, req.body.targets, session))));
+		app.post('/api/v2/trash/action', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.trashAction(ctx, req.body.target, req.body.action, session))));
+		app.post('/api/v2/trash/empty', async (req, res) => res.json(await Libraries.mutateV2(req, (ctx, session) => Libraries.empty(ctx, req.body.targets, session))));
 		app.get('/api/v2/libraries/:id/export', async (req, res) => {
 			const library = await Libraries.get(req.ctx, req.params.id);
 			const output = await Yaml.export(library.snippets.map(Libraries.exportEntry));
 			res.type('text/yaml').attachment('library-' + library._id + '.yml').send(output.yaml);
 		});
-		app.get('/api/v2/library-view/:id', async (req, res) => Server.result(res, req.ctx, { library: Libraries.view(req.ctx, await Libraries.get(req.ctx, req.params.id, null, true)) }));
+		app.get('/api/v2/library-view/:id', async (req, res) => Server.result(res, req.ctx, { library: Libraries.view(req.ctx, await Libraries.hydrate(await Libraries.raw(req.ctx, req.params.id))) }));
 		app.get('/api/v2/search', async (req, res) => {
 			const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 200).toLowerCase() : '';
-			const results = [];
-			if (query) for (const library of await Libraries.list(req.ctx)) {
-				if (library.name.toLowerCase().includes(query)) results.push({ library: library._id, title: library.name, name: 'Library' });
-				for (const snippet of library.snippets) if ((snippet.effective_trigger || '').toLowerCase().includes(query) || (snippet.title || '').toLowerCase().includes(query) || snippet.replace.toLowerCase().includes(query)) results.push({ library: library._id, snippet: snippet.id, title: snippet.title || snippet.effective_trigger || 'Untitled snippet', name: library.name, preview: snippet.replace.slice(0, 240) });
-				if (results.length > 60) break;
-			}
-			res.render('ajax/search', { query, results: results.slice(0, 60), truncated: results.length > 60 });
+			const limit = 60;
+			const results = query ? await Libraries.search(req.ctx, query, limit + 1) : [];
+			res.render('ajax/search', { query, results: results.slice(0, limit), truncated: results.length > limit });
 		});
 		app.get('/api/v2/mobile-apps', async (req, res) => {
 			const [iosQrcode, androidQrcode] = await Promise.all([
@@ -327,31 +342,50 @@ export class Server {
 		});
 		app.post('/api/v2/import/:format/preview', uploadLimit, async (req, res) => { const preview = await Libraries.previewImport(req.params.format, req.body); res.json({ ...preview, html: Support.render('./views/ajax/snippetslab.pug', preview) }); });
 		app.post('/api/v2/import/preview', uploadLimit, async (req, res) => res.json(await Yaml.run(req.body.yaml)));
-		app.post('/api/v2/import/:format', uploadLimit, async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.commitImport(ctx, req.params.format, req.body, session), { format: req.params.format })));
-		app.post('/api/v2/libraries', bulkCreateLimit, async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, async (ctx, session) => ({ library: await Libraries.create(ctx, req.body, session) }))));
-		app.patch('/api/v2/libraries/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.settings(ctx, req.params.id, req.body, session))));
-		app.post('/api/v2/libraries/:id/snippets', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.upload(ctx, req.params.id, req.body, session))));
+		app.post('/api/v2/import/:format', uploadLimit, async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.commitImport(ctx, req.params.format, req.body, session), { format: req.params.format })));
+		app.post('/api/v2/libraries', bulkCreateLimit, async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, async (ctx, session) => ({ library: await Libraries.create(ctx, req.body, session) }))));
+		app.patch('/api/v2/libraries/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.settings(ctx, req.params.id, req.body, session))));
+		app.post('/api/v2/libraries/:id/snippets', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.upload(ctx, req.params.id, req.body, session))));
 		app.get('/api/v2/personal-abbreviations', async (req, res) => res.json(await Server.personalPresentation(req.ctx)));
 		app.post('/api/v2/snippets/:id/personal-abbreviation', async (req, res) => {
-			const result = await Libraries.mutate(req.ctx, req.body.operation_id, { ...req.body, snippet: req.params.id }, (ctx, session) => Libraries.personal(ctx, req.params.id, req.body, session));
-			res.json(req.ctx.tabActions === false ? result : { ...result, ...await Server.personalPresentation(req.ctx) });
+			const result = await Libraries.mutateV2(req, (ctx, session) => Libraries.personal(ctx, req.params.id, req.body, session));
+			res.json(result);
 		});
 		app.get('/api/v2/sync', async (req, res) => {
-			const result = await Libraries.download(req.ctx, Number(req.query.cursor || 0), req.headers['x-typerelay-personal-abbreviations'] === '1');
+			const web = req.headers['x-typerelay-web'] === '1';
+			const result = await Libraries.download(req.ctx, Number(req.query.cursor || 0), req.headers['x-typerelay-personal-abbreviations'] === '1', web);
 			Libraries.assertTabCompatibility(req.ctx, result);
+			if (web) {
+				const { accessible, cursor, personal_abbreviations, conflicts, libraries } = result;
+				const updates = libraries.map(library => library.deleted ? { library: { _id: library._id, revision: library.revision, deleted: true } } : Server.presentation(library, true));
+				return res.json({ accessible, cursor, personal_abbreviations, updates, conflicts });
+			}
 			res.json({ ...result, statistics_identity: { account: req.ctx.account, user: req.ctx.user, device: req.ctx.device || null } });
 		});
-		app.post('/api/v2/conflicts/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Libraries.resolve(ctx, req.params.id, req.body, session), { conflict: req.params.id })));
+		app.post('/api/v2/conflicts/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.resolve(ctx, req.params.id, req.body, session), { conflict: req.params.id })));
 		app.get('/api/v2/team', async (req, res) => res.json(await Team.list(req.ctx)));
-		app.post('/api/v2/team/members', async (req, res) => { const result = await Team.add(req.ctx, req.body); res.json({ ...result, html: Support.render('./views/ajax/member.pug', { member: result.member, ctx: req.ctx, viewerAvatarStyle: (await User.findById(req.ctx.user).select('avatar_style').lean()).avatar_style }) }); });
+		app.post('/api/v2/team/members', async (req, res) => {
+			const viewer = await User.findById(req.ctx.user).select('avatar_style').lean();
+			const result = await Team.add(req.ctx, req.body);
+			res.json({ ...result, option_html: Support.render('./views/ajax/group-member.pug', { member: result.member, groupForm: null }), html: Support.render('./views/ajax/member.pug', { member: result.member, ctx: req.ctx, viewerAvatarStyle: viewer?.avatar_style }) });
+		});
 		app.post('/api/v2/team/invitations', async (req, res) => res.json(await Team.invite(req.ctx, req.body.email)));
-		app.delete('/api/v2/team/invitations/:id', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Ticket.deleteOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite' }); res.json({ deleted: req.params.id }); });
-		app.post('/api/v2/team/accept', async (req, res) => { Support.assert(req.ctx.sso_revision == null, 'Sign in with password, Magic Link or passkey to accept account invitations', 403); res.json(await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.accept(ctx, req.body.token, session))); });
-		app.patch('/api/v2/team/members/:id', async (req, res) => res.json(await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.member(ctx, req.params.id, req.body, session))));
-		app.post('/api/v2/team/groups', async (req, res) => { const result = await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.group(ctx, null, req.body, session)); const team = await Team.list(req.ctx); res.json({ ...result, html: Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }) }); });
-		app.patch('/api/v2/team/groups/:id', async (req, res) => { const result = await Libraries.mutate(req.ctx, req.body.operation_id, req.body, (ctx, session) => Team.group(ctx, req.params.id, req.body, session)); if (result.group) { const team = await Team.list(req.ctx); result.html = Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }); } res.json(result); });
+		app.delete('/api/v2/team/invitations/:id', async (req, res) => { await Team.adminWrite(req.ctx, session => Ticket.deleteOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite' }, { session })); res.json({ deleted: req.params.id }); });
+		app.post('/api/v2/team/accept', async (req, res) => { Support.assert(req.ctx.sso_revision == null, 'Sign in with password, Magic Link or passkey to accept account invitations', 403); res.json(await Libraries.mutateV2(req, (ctx, session) => Team.accept(ctx, req.body.token, session))); });
+		app.patch('/api/v2/team/members/:id', async (req, res) => res.json(await Libraries.mutateV2(req, (ctx, session) => Team.member(ctx, req.params.id, req.body, session))));
+		const saveGroup = async (req, res) => {
+			const result = await Libraries.mutateV2(req, (ctx, session) => Team.group(ctx, req.params.id || null, req.body, session));
+			if (!result.group) return res.json(result);
+			const team = await Team.list(req.ctx);
+			res.json({ ...result, html: Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }) });
+		};
+		app.post('/api/v2/team/groups', saveGroup);
+		app.patch('/api/v2/team/groups/:id', saveGroup);
 		app.delete('/api/v2/connection', async (req, res) => { Support.assert(req.ctx.device, 'Device authentication required', 401); await Device.updateOne({ _id: req.ctx.device, user: req.ctx.user, account: req.ctx.account }, { $set: { revoked: true } }); res.json({ disconnected: true }); });
-		app.get('/api/v2/devices', async (req, res) => res.json(await Device.find({ account: req.ctx.account, user: req.ctx.user, revoked: false }).select('_id name client_type os createdAt last_active').lean()));
+		app.get('/api/v2/devices', async (req, res) => {
+			const devices = await Device.find({ account: req.ctx.account, user: req.ctx.user, revoked: false }).select('_id name client_type os createdAt last_active').lean();
+			res.json(req.query.format === 'rows' ? devices.map(device => ({ id: String(device._id), html: Support.render('./views/ajax/device.pug', { device }) })) : devices);
+		});
 		app.delete('/api/v2/devices/:id', async (req, res) => { await Device.updateOne({ _id: Support.id(req.params.id), account: req.ctx.account, user: req.ctx.user }, { $set: { revoked: true } }); res.json({ deleted: req.params.id }); });
 		app.patch('/api/v2/profile', async (req, res) => {
 			const result = await Security.profile(req);
@@ -359,27 +393,20 @@ export class Server {
 			const team = await Team.list(req.ctx);
 			res.json({ ...result, avatar: Support.render('./views/ajax/avatar.pug', { profile: result }), member: { id: String(member._id), html: Support.render('./views/ajax/member.pug', { member: { ...member, profile: result }, ctx: req.ctx, viewerAvatarStyle: result.avatar_style }) }, avatars: team.members.map(item => ({ id: String(item._id), html: Support.render('./views/ajax/avatar-image.pug', { person: item.profile, avatarStyle: result.avatar_style, avatarKey: String(item._id) }) })), preview: Support.render('./views/ajax/avatar-image.pug', { person: result, avatarStyle: result.avatar_style, avatarKey: 'preview' }) });
 		});
-		app.patch('/api/v2/account', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Account.updateOne({ _id: req.ctx.account }, { $set: { name: Support.text(req.body.name) } }); res.json({ name: req.body.name }); });
-		app.get('/api/v2/forms/:kind', async (req, res) => {
-			const kind = req.params.kind;
-			if (kind === 'import') Support.assert(Object.hasOwn(Libraries.importFormats, req.query.format || ''), 'Unknown import format');
-			Support.assert(['library', 'snippet', 'personal', 'conflict', 'move', 'snippetslab', 'import'].includes(kind), 'Unknown form');
-			const library = req.query.library ? Libraries.view(req.ctx, await Libraries.get(req.ctx, req.query.library, null, true)) : null;
-			if (kind === 'personal') { Support.assert(library?.shared && library.permissions.edit, 'Shared-library editing permission required', 403); Support.assert(library.snippets.some(snippet => snippet.id === req.query.snippet), 'Snippet not found', 404); }
-			const conflict = req.query.conflict ? await Conflict.findOne({ _id: Support.id(req.query.conflict), account: req.ctx.account, library: library?._id, resolved: false }).lean() : null;
-			if (kind === 'conflict') Support.assert(conflict && library.permissions.edit, 'Conflict not found', 404);
-			const current = library?.records.find(snippet => snippet.id === conflict?.snippet) || null;
-			res.render('ajax/form', { kind, importFormat: Libraries.importFormats[kind === 'snippetslab' ? 'snippetslab' : req.query.format], destinations: library ? (await Libraries.list(req.ctx)).filter(item => item.permissions.edit && item._id !== library._id) : [], library, conflict, current, snippet: kind === 'conflict' ? (conflict.local ? Libraries.entry(conflict.local) : current) : library?.snippets.find(snippet => snippet.id === req.query.snippet), team: await Team.list(req.ctx), ctx: req.ctx });
-		});
+		app.patch('/api/v2/account', async (req, res) => { Support.assert(Support.admin(req.ctx), 'Admin required', 403); await Account.updateOne({ _id: req.ctx.account }, { $set: { name: Support.text(req.body.name) }, $inc: { admin_revision: 1 } }); res.json({ name: req.body.name }); });
+		app.get('/api/v2/forms/:kind', Server.form);
 		app.get('/api/v2/editor/:id', async (req, res) => {
 			const library = Libraries.view(req.ctx, await Libraries.get(req.ctx, req.params.id));
-			if (req.query.format === 'json') return res.json({ library, html: Support.render('./views/ajax/editor.pug', { library }), card: Support.render('./views/ajax/library.pug', { library }) });
+			if (req.query.format === 'json') {
+				const compact = req.headers['x-typerelay-web'] === '1';
+				return res.json({ library: compact ? Server.webLibrary(library) : library, html: Support.render('./views/ajax/editor.pug', { library }), card: Support.render('./views/ajax/library.pug', { library, compact }) });
+			}
 			res.render('ajax/editor', { library });
 		});
 		app.get('/api/v2/fragments/:type/:id', async (req, res) => {
 			if (req.params.type === 'invitation') {
 				Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-				const invitation = await Ticket.findOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email').lean();
+				const invitation = await Ticket.findOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select(Team.invitationFields).lean();
 				Support.assert(invitation, 'Invitation missing', 404);
 				return res.render('ajax/invitation', { invitation });
 			}
@@ -415,6 +442,7 @@ export class Server {
 		server.on('close', () => sessionStore.close());
 		return server;
 	}
+	static subscriptionUrl(req) { return `${Server.requestOrigin(req)}/?account=${req.ctx.account}#settings-subscription`; }
 	static requestOrigin(req) {
 		// Only a verified custom domain may supply the origin; a forwarded Host header never does.
 		return req.boundOrigin || Auth.origin;
@@ -429,13 +457,13 @@ export class Server {
 		form.on('file', (name, file) => { if (file?.filepath) paths.add(file.filepath); });
 		const cleanup = () => Promise.allSettled([...paths].map(path => rm(path, { force: true })));
 		try {
-			const [, files] = await form.parse(req);
+			const [fields, files] = await form.parse(req);
 			for (const values of Object.values(files)) for (const value of (Array.isArray(values) ? values : [values])) if (value?.filepath) paths.add(value.filepath);
 			const names = Object.keys(files);
 			Support.assert(names.length === 1 && names[0] === 'file', 'Choose an image', 400);
 			const file = (Array.isArray(files.file) ? files.file : [files.file]).find(value => value?.filepath);
 			Support.assert(file, 'Choose an image', 400);
-			const settings = await WhiteLabel.upload(req.ctx.account, req.params.kind, file);
+			const settings = await WhiteLabel.upload(req.ctx.account, req.params.kind, file, fields.url?.[0]);
 			await cleanup();
 			Server.whiteLabelResult(res, settings);
 		} finally { await cleanup(); }
@@ -443,23 +471,50 @@ export class Server {
 	static async personalPresentation(ctx) {
 		let result;
 		await mongoose.connection.transaction(async session => {
-			const libraries = await Libraries.list(ctx, session);
-			Libraries.assertTabCompatibility(ctx, { libraries });
 			const account = await Account.findById(ctx.account).select('sequence').session(session).read('primary').lean();
-			result = { personal_sequence: account.sequence, personal_fragments: libraries.flatMap(library => library.snippets.map(snippet => ({ library: library._id, snippet, html: Support.render('./views/ajax/snippet.pug', { snippet, library }) }))) };
+			result = { personal_sequence: account.sequence, personal_abbreviations: await Libraries.personalState(ctx, session) };
 		}, { readConcern: { level: 'snapshot' } });
 		return result;
 	}
-	static presentation(library) {
-		return { library, html: Support.render('./views/ajax/library.pug', { library }), fragments: library.snippets.map(snippet => ({ id: snippet.id, revision: snippet.revision, html: Support.render('./views/ajax/snippet.pug', { snippet, library }) })) };
+	static async form(req, res) {
+		const { ctx, query, params: { kind } } = req;
+		if (kind === 'import') Support.assert(Object.hasOwn(Libraries.importFormats, query.format || ''), 'Unknown import format');
+		Support.assert(['library', 'snippet', 'personal', 'conflict', 'move', 'snippetslab', 'import'].includes(kind), 'Unknown form');
+		const library = query.library ? Libraries.view(ctx, await Libraries.raw(ctx, query.library)) : null;
+		Support.assert(kind !== 'snippet' || library, 'Library required');
+		const conflict = kind === 'conflict' && library ? await Conflict.findOne({ _id: Support.id(query.conflict), account: ctx.account, library: library._id, resolved: false }).lean() : null;
+		if (kind === 'conflict') Support.assert(conflict && library.permissions.edit, 'Conflict not found', 404);
+		if (kind === 'personal') Support.assert(library?.shared && library.permissions.edit, 'Shared-library editing permission required', 403);
+		const id = conflict?.snippet || (['snippet', 'personal'].includes(kind) && query.snippet);
+		let current = null;
+		if (library && id) {
+			Support.assert(typeof id === 'string', 'Invalid snippet ID');
+			const record = await Snippet.findOne({ account: ctx.account, library: library._id, id, state: conflict ? { $ne: 'purged' } : 'active' }).lean();
+			if (record) current = Libraries.entry(record);
+		}
+		if (kind === 'personal' || (kind === 'snippet' && id)) Support.assert(current, 'Snippet not found', 404);
+		if (kind === 'personal') current.personal = await PersonalAbbreviation.findOne({ account: ctx.account, user: ctx.user, snippet: id }).select('trigger revision conflicts').lean() || { revision: 0, conflicts: [] };
+		const destinations = library?.permissions.edit && (kind === 'move' || (kind === 'snippet' && current)) ? (await Libraries.editable(ctx)).filter(item => String(item._id) !== library._id).map(item => Libraries.view(ctx, item)) : [];
+		const team = kind === 'library' && library && ctx.entitlements.capabilities.sharing ? await Team.list(ctx) : null;
+		res.render('ajax/form', { kind, importFormat: Libraries.importFormats[kind === 'snippetslab' ? 'snippetslab' : query.format], destinations, library, conflict, current, snippet: conflict?.local ? Libraries.entry(conflict.local) : current, team, ctx });
+	}
+	static webLibrary({ records, snippets, ...library }) {
+		return { ...library, snippets: snippets.map(({ rich_html, replace, ...snippet }) => snippet) };
+	}
+	static presentation(library, compact = false) {
+		return { library: compact ? Server.webLibrary(library) : library, html: Support.render('./views/ajax/library.pug', { library, compact }), fragments: library.snippets.map(snippet => ({ id: snippet.id, revision: snippet.revision, html: Support.render('./views/ajax/snippet.pug', { snippet, library }) })) };
 	}
 	static async result(res, ctx, result) {
 		Libraries.assertTabCompatibility(ctx, result);
 		if (result.import_summary) result.import_summary_html = Support.render('./views/ajax/import-summary.pug', result.import_summary);
 		if (result.libraries) result.libraries = await Libraries.personalize(ctx, result.libraries);
 		if (result.library) [result.library] = await Libraries.personalize(ctx, [result.library]);
-		if (result.libraries) return res.json({ ...result, updates: result.libraries.map(Server.presentation) });
-		res.json(result.library ? { ...result, ...Server.presentation(result.library) } : result);
+		const compact = res.req?.headers?.['x-typerelay-web'] === '1';
+		if (result.libraries) {
+			const { libraries, ...rest } = result;
+			return res.json({ ...(compact ? rest : result), updates: libraries.map(library => Server.presentation(library, compact)) });
+		}
+		res.json(result.library ? { ...result, ...Server.presentation(result.library, compact) } : result);
 	}
 }
 if (process.env.NODE_ENV !== 'test') {

@@ -8,6 +8,7 @@ import { fileTypeFromFile } from 'file-type';
 import sharp from 'sharp';
 import { Account } from '../model/index.js';
 import { Billing } from './billing.js';
+import { Support } from './support.js';
 
 export class WhiteLabel {
 	static domainSecrets = '+white_label.cloudflare_hostname_id +white_label.claim_token +white_label.operation_token +white_label.operation_until';
@@ -64,7 +65,9 @@ export class WhiteLabel {
 		return { entitled, logo: asset('logo'), favicon: asset('favicon'), login_logo: asset('login_logo'), logo_url: entitled ? whiteLabel.logo?.url || '' : '', favicon_url: entitled ? whiteLabel.favicon?.url || '' : '', login_logo_url: entitled ? whiteLabel.login_logo?.url || '' : '', hostname: whiteLabel.hostname || '', state: whiteLabel.state || 'unconfigured', cname_target: WhiteLabel.cnameTarget(), cloudflare_hostname_status: whiteLabel.cloudflare_hostname_status || '', cloudflare_ssl_status: whiteLabel.cloudflare_ssl_status || '', dns_verified_at: whiteLabel.dns_verified_at || null, cloudflare_checked_at: whiteLabel.cloudflare_checked_at || null, last_error: whiteLabel.last_error || '', active: entitled && !whiteLabel.disabled_at && !whiteLabel.provider_action && whiteLabel.state === 'active' };
 	}
 
-	static domainSettings(account) { return { ...WhiteLabel.serialize(account), txt_name: account.white_label?.hostname ? `_typerelay.${account.white_label.hostname}` : '', txt_value: `typerelay-domain-verification=${account._id}` }; }
+	static domainVersion(account) { return Support.hash(JSON.stringify([account._id, account.white_label?.hostname || '', account.white_label?.claim_token || '', account.white_label?.pending_hostname || ''])); }
+
+	static domainSettings(account) { return { ...WhiteLabel.serialize(account), domain_version: WhiteLabel.domainVersion(account), txt_name: account.white_label?.hostname ? `_typerelay.${account.white_label.hostname}` : '', txt_value: `typerelay-domain-verification=${account._id}` }; }
 
 	static public(account) {
 		const settings = WhiteLabel.serialize(account, Billing.entitlements(account).plan === 'team');
@@ -72,7 +75,7 @@ export class WhiteLabel {
 	}
 
 	static async settings(accountId) {
-		const account = await WhiteLabel.account(accountId);
+		const account = await Account.findById(accountId).select('+white_label.claim_token').lean();
 		if (!account) throw WhiteLabel.error(404, 'Account missing', 'account_missing');
 		return WhiteLabel.domainSettings(account);
 	}
@@ -160,11 +163,16 @@ export class WhiteLabel {
 
 	static domainState(hostname = '') { return { hostname, claim_token: randomUUID(), provider_action: '', pending_hostname: null, state: hostname ? 'pending_dns' : 'unconfigured', cloudflare_hostname_id: '', cloudflare_hostname_status: '', cloudflare_ssl_status: '', dns_verified_at: null, cloudflare_checked_at: null, next_check_at: hostname ? new Date() : null, disabled_at: null, last_error: '' }; }
 
+	static assertDomainVersion(account, version) {
+		if (version !== WhiteLabel.domainVersion(account)) throw WhiteLabel.error(409, 'Custom domain changed. Refresh and review it again.', 'domain_changed');
+	}
+
 	static async configure(accountId, hostname, options = {}) {
-		hostname = WhiteLabel.normalizeHostname(hostname);
+		hostname = WhiteLabel.normalizeHostname(hostname, false);
 		return WhiteLabel.mutation(accountId, async account => {
+			WhiteLabel.assertDomainVersion(account, options.version);
 			if (hostname === account.white_label?.hostname) { if (account.white_label.provider_action) throw WhiteLabel.busy(); return WhiteLabel.domainSettings(account); }
-			if (hostname && await WhiteLabel.claimed(account._id, hostname)) throw WhiteLabel.error(409, 'This hostname is already connected', 'hostname_conflict');
+			if (await WhiteLabel.claimed(account._id, hostname)) throw WhiteLabel.error(409, 'This hostname is already connected', 'hostname_conflict');
 			account = await WhiteLabel.releaseHostname(account, options, hostname);
 			return WhiteLabel.domainSettings(await WhiteLabel.saveState(account, WhiteLabel.domainState(hostname)));
 		});
@@ -235,7 +243,7 @@ export class WhiteLabel {
 
 	static async disable(account, options = {}) {
 		account = await WhiteLabel.account(account._id, true);
-		if (!account?.white_label?.hostname) return false;
+		if (!account?.white_label?.hostname || Billing.entitlements(account).plan === 'team') return false;
 		// Entitlement loss stops routing even while a provider request is still in flight.
 		await WhiteLabel.saveState(account, { state: 'disabled_by_plan', disabled_at: account.white_label.disabled_at || new Date(), next_check_at: new Date(Date.now() + WhiteLabel.pendingDelay) });
 		await WhiteLabel.mutation(account._id, current => WhiteLabel.releaseHostname(current, options), false);
@@ -244,6 +252,7 @@ export class WhiteLabel {
 
 	static remove(accountId, options = {}) {
 		return WhiteLabel.mutation(accountId, async account => {
+			WhiteLabel.assertDomainVersion(account, options.version);
 			account = await WhiteLabel.releaseHostname(account, options, '');
 			return WhiteLabel.domainSettings(await WhiteLabel.saveState(account, WhiteLabel.domainState()));
 		});
@@ -263,10 +272,11 @@ export class WhiteLabel {
 		return account;
 	}
 
-	static async upload(accountId, kind, file) {
-		const config = WhiteLabel.assets[kind];
+	static async upload(accountId, kind, file, reviewedUrl = '') {
+		const config = Object.hasOwn(WhiteLabel.assets, kind) && WhiteLabel.assets[kind];
 		if (!config) throw WhiteLabel.error(404, 'Unknown branding asset', 'asset_unknown');
 		const account = await WhiteLabel.assertUpload(accountId);
+		if (reviewedUrl !== (account.white_label?.[kind]?.url || '')) throw WhiteLabel.error(409, 'Brand asset changed. Refresh and review it again.', 'asset_changed');
 		if (!file?.filepath || !file.size || file.size > WhiteLabel.maximumFileSize) throw WhiteLabel.error(400, 'Choose an image up to 5 MB', 'asset_invalid');
 		const detected = await fileTypeFromFile(file.filepath).catch(() => null);
 		if (!detected || !WhiteLabel.imageTypes.has(detected.mime)) throw WhiteLabel.error(400, 'Upload a PNG, JPG, WebP, AVIF, GIF, or ICO image', 'asset_invalid');
@@ -280,23 +290,25 @@ export class WhiteLabel {
 		await mkdir(directory, { recursive: true });
 		await rename(temporary, join(directory, filename));
 		const asset = { url: `/white-label-assets/${accountId}/${kind}/${filename}`, storage_key: `${accountId}/${kind}/${filename}`, mime_type: 'image/png', size: info.size, width: metadata.width || 0, height: metadata.height || 0, updated_at: new Date() };
-		return WhiteLabel.saveAsset(accountId, kind, asset);
+		return WhiteLabel.saveAsset(accountId, kind, asset, reviewedUrl);
 	}
 
-	static async saveAsset(accountId, kind, asset) {
+	static async saveAsset(accountId, kind, asset, reviewedUrl) {
 		// shortcut: ambiguous writes can leave unused files; add age-based cleanup if this becomes material.
-		const previous = await Account.findOneAndUpdate({ _id: accountId, ...AccountAccess.available }, { $set: { [`white_label.${kind}`]: asset } }, { returnDocument: 'before' }).select(`+white_label.${kind}.storage_key`).lean();
-		AccountAccess.assert(previous);
-		const key = previous.white_label?.[kind]?.storage_key;
+		if (typeof reviewedUrl !== 'string' || (!asset && !reviewedUrl)) throw WhiteLabel.error(409, 'Review the current brand asset before changing it.', 'asset_changed');
+		const filter = { _id: accountId, ...AccountAccess.available, [`white_label.${kind}.url`]: reviewedUrl || null };
+		const previous = await Account.findOneAndUpdate(filter, { $set: { [`white_label.${kind}`]: asset } }, { returnDocument: 'before' }).select(`+white_label.${kind}.storage_key`).lean();
+		const key = previous ? previous.white_label?.[kind]?.storage_key : asset?.storage_key;
 		if (key) await rm(join(WhiteLabel.assetsRoot(), key), { force: true }).catch(error => console.error(`Branding file cleanup failed: ${error.message}`));
+		if (!previous) throw WhiteLabel.error(409, 'Brand asset changed. Refresh and review it again.', 'asset_changed');
 		return WhiteLabel.settings(accountId);
 	}
 
-	static async deleteAsset(accountId, kind) {
-		if (!WhiteLabel.assets[kind]) throw WhiteLabel.error(404, 'Unknown branding asset', 'asset_unknown');
+	static async deleteAsset(accountId, kind, reviewedUrl) {
+		if (!Object.hasOwn(WhiteLabel.assets, kind)) throw WhiteLabel.error(404, 'Unknown branding asset', 'asset_unknown');
 		const account = await WhiteLabel.account(accountId);
 		WhiteLabel.assertTeam(account);
-		return WhiteLabel.saveAsset(accountId, kind, null);
+		return WhiteLabel.saveAsset(accountId, kind, null, reviewedUrl);
 	}
 
 	// Plain host[:port] only: userinfo or paths (victim.test:1@evil.test) must never bind an account or reach emailed links.
@@ -332,7 +344,7 @@ export class WhiteLabel {
 	static async reconcile(options = {}) {
 		if (!WhiteLabel.enabled()) return { checked: 0, updated: 0, failed: 0 };
 		const now = options.now || new Date();
-		const accounts = await Account.find({ ...AccountAccess.available, 'white_label.hostname': { $gt: '' }, $or: [{ 'white_label.next_check_at': { $lte: now } }, { 'white_label.next_check_at': null }] }).select('+white_label.cloudflare_hostname_id +billing.stripe_customer_id +billing.stripe_subscription_id').sort({ 'white_label.next_check_at': 1, _id: 1 }).limit(options.limit || 100).lean();
+		const accounts = await Account.find({ ...AccountAccess.available, 'white_label.hostname': { $gt: '' }, $or: [{ 'white_label.next_check_at': { $lte: now } }, { 'white_label.next_check_at': null }] }).select(`${WhiteLabel.domainSecrets} +billing.stripe_customer_id +billing.stripe_subscription_id`).sort({ 'white_label.next_check_at': 1, _id: 1 }).limit(options.limit || 100).lean();
 		const result = { checked: accounts.length, updated: 0, failed: 0 };
 		for (const account of accounts) {
 			try {
@@ -342,7 +354,12 @@ export class WhiteLabel {
 				else await WhiteLabel.refresh(account._id, options);
 				});
 				result.updated++;
-			} catch { result.failed++; }
+			} catch {
+				result.failed++;
+				// Recovery can fail before verifyState schedules a retry. Leave newer checks and active operations alone.
+				const filter = { ...AccountAccess.available, ...WhiteLabel.domainFilter(account), 'white_label.next_check_at': account.white_label.next_check_at ?? null, 'white_label.operation_token': { $in: ['', null] }, 'white_label.operation_until': null };
+				await Account.updateOne(filter, { $set: { 'white_label.next_check_at': new Date(+now + WhiteLabel.pendingDelay) } });
+			}
 		}
 		return result;
 	}

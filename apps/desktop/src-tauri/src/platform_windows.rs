@@ -17,7 +17,7 @@ impl Target {
     fn valid(&self) -> bool { unsafe { let hwnd=HWND(self.handle as *mut _); let mut pid=0; GetWindowThreadProcessId(hwnd,Some(&mut pid)); IsWindow(Some(hwnd)).as_bool() && pid == self.pid } }
     pub fn restore(&self) -> Result<()> { ensure!(self.valid(),"Original window closed"); unsafe { let _ = SetForegroundWindow(HWND(self.handle as *mut _)); } for _ in 0..40 { if self.focused()? { return Ok(()); } std::thread::sleep(std::time::Duration::from_millis(15)); } anyhow::bail!("Windows refused focus restoration; use Copy") }
     pub fn focused(&self) -> Result<bool> { Ok(self.valid() && unsafe { GetForegroundWindow().0 as isize == self.handle }) }
-    pub fn replace_text(&self,erase:usize,text:&str)->Result<bool> {
+    pub fn replace_text(&self,erase:usize,text:&str,current:impl Fn()->bool)->Result<bool> {
         if self.class!="Notepad"{return Ok(false);}
         ensure!(self.focused()?,"Original window lost focus");
         let window=HWND(self.handle as *mut _);let thread=unsafe{GetWindowThreadProcessId(window,None)};let mut info=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};unsafe{GetGUIThreadInfo(thread,&mut info)?;}
@@ -25,6 +25,7 @@ impl Target {
         let mut start=0u32;let mut end=0u32;
         ensure!(unsafe{SendMessageTimeoutW(info.hwndFocus,0x00b0,WPARAM(&mut start as *mut u32 as usize),LPARAM(&mut end as *mut u32 as isize),SMTO_ABORTIFHUNG,500,None)}.0!=0,"Cannot read Notepad selection");
         ensure!(erase==0||(start==end&&start as usize>=erase),"Notepad caret changed; abbreviation kept");
+        ensure!(current()&&self.focused()?,"Input changed; abbreviation kept");
         if erase>0{ensure!(unsafe{SendMessageTimeoutW(info.hwndFocus,0x00b1,WPARAM(start as usize-erase),LPARAM(end as isize),SMTO_ABORTIFHUNG,500,None)}.0!=0,"Cannot select abbreviation");}
         let text:Vec<u16>=text.replace("\r\n","\n").replace('\n',"\r\n").encode_utf16().chain(Some(0)).collect();
         ensure!(unsafe{SendMessageTimeoutW(info.hwndFocus,0x00c2,WPARAM(1),LPARAM(text.as_ptr() as isize),SMTO_ABORTIFHUNG,500,None)}.0!=0,"Notepad did not accept replacement");
@@ -36,21 +37,18 @@ pub fn remote_session()->bool {unsafe{GetSystemMetrics(SM_REMOTESESSION)!=0}}
 pub fn insert(target:&Target,erase:usize,stroke:Stroke,current:impl Fn()->bool)->Result<()> {
     fn key(key:VIRTUAL_KEY,up:bool)->INPUT{INPUT{r#type:INPUT_KEYBOARD,Anonymous:INPUT_0{ki:KEYBDINPUT{wVk:key,dwFlags:if up{KEYEVENTF_KEYUP}else{Default::default()},dwExtraInfo:TYPERELAY_EVENT_MARKER,..Default::default()}}}}
     fn send(input:&[INPUT])->Result<()>{let sent=unsafe{SendInput(input,std::mem::size_of::<INPUT>() as i32)};ensure!(sent as usize==input.len(),"Windows rejected native input");Ok(())}
-    ensure!(current()&&target.focused()?,"Original window or input changed; remaining actions cancelled");
-    if erase>0 {
-        let mut removal=Vec::with_capacity(erase*2);
-        for _ in 0..erase {removal.extend([key(VK_BACK,false),key(VK_BACK,true)]);}
-        send(&removal)?;
-        std::thread::sleep(Duration::from_millis(30));
-        ensure!(current()&&target.focused()?,"Original window or input changed; remaining actions cancelled");
-    }
+    // SendInput keeps this sequence together even if typing resumes during replacement.
+    let mut input = Vec::with_capacity(erase * 2 + 4);
+    for _ in 0..erase { input.extend([key(VK_BACK,false),key(VK_BACK,true)]); }
     match stroke {
-        Stroke::Paste=>send(&[key(VK_CONTROL,false),key(VK_V,false),key(VK_V,true),key(VK_CONTROL,true)]),
-        Stroke::Enter | Stroke::Tab=>{
-            let code=if stroke==Stroke::Tab {VK_TAB} else {VK_RETURN};
-            send(&[key(code,false),key(code,true)])
+        Stroke::Paste => input.extend([key(VK_CONTROL,false),key(VK_V,false),key(VK_V,true),key(VK_CONTROL,true)]),
+        Stroke::Enter | Stroke::Tab => {
+            let code = if stroke == Stroke::Tab { VK_TAB } else { VK_RETURN };
+            input.extend([key(code,false),key(code,true)]);
         },
     }
+    ensure!(target.focused()? && current(), "Original window or input changed; remaining actions cancelled");
+    send(&input)
 }
 pub fn fallback_allowed()->bool { unsafe { let window=GetForegroundWindow();let mut pid=0;GetWindowThreadProcessId(window,Some(&mut pid));let mut class=[0u16;256];let length=GetClassNameW(window,&mut class);pid==std::process::id() || ["Shell_TrayWnd","NotifyIconOverflowWindow","#32768"].contains(&String::from_utf16_lossy(&class[..length as usize]).as_str()) } }
 pub fn open_url(url:&str)->Result<()> { std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler",url]).spawn().context("Could not open link")?;Ok(()) }
@@ -84,7 +82,16 @@ impl HookState {
         let result=if repeated_right{self.engine.feed_repeated_event(input)}else{self.engine.feed_event(input)};
         let matched_enter=matches!(input,Input::Enter)&&matches!(result,FeedResult::Expand(_));
         if matches!(result,FeedResult::Suppress){self.right_forwarded=false;self.suppress_right=true;return true;}
-        if let FeedResult::Expand(expansion)=result&&let Some(target)=self.target.take()&&target.focused().ok()==Some(true){let (release,released)=sync_channel(1);let cancelled=Arc::new(std::sync::atomic::AtomicBool::new(false));self.pending=Some(cancelled.clone());if self.sender.try_send(ExpansionRequest{target,expansion,released,confirm_enter:matches!(input,Input::Enter),cancelled,restore_space:matches!(input,Input::Space)}).is_ok()||matches!(input,Input::Enter){self.suppress_delimiter=Some((physical,release));return true;}}
+        if let FeedResult::Expand(expansion) = result && let Some(target) = self.target.take() && target.focused().ok() == Some(true) {
+            let (release,released) = sync_channel(1);
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.pending = Some(cancelled.clone());
+            // A full field can reject Space. Consume the delimiter and erase only the matched abbreviation.
+            if self.sender.try_send(ExpansionRequest { target, expansion, released, confirm_enter: matched_enter, cancelled, restore_space: matches!(input,Input::Space) }).is_ok() || matched_enter {
+                self.suppress_delimiter = Some((physical,release));
+                return true;
+            }
+        }
         if matched_enter {let (release,_)=sync_channel(1);self.suppress_delimiter=Some((physical,release));return true;}
         if matches!(input,Input::Cancel|Input::Space|Input::Enter){self.target=None;}
         false
@@ -251,6 +258,27 @@ mod observation_tests {
     fn prompt_guard_rearms_but_new_typing_cancels_confirmation(){let directory=tempfile::tempdir().unwrap();let (sender,_)=std::sync::mpsc::sync_channel(1);let mut state=HookState::new(directory.path().join("snippets"),directory.path().join("settings.json"),sender).unwrap();let pending=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));state.pending=Some(pending.clone());state.enter_forwarded.insert((0x1c,false));assert!(!state.key(0x0d,0x1c,false,true));assert!(!pending.load(std::sync::atomic::Ordering::SeqCst));assert!(!state.key(0x41,0x1e,false,true));assert!(pending.load(std::sync::atomic::Ordering::SeqCst));pending.store(false,std::sync::atomic::Ordering::SeqCst);assert!(!state.key(0x42,0x30,false,true));assert!(pending.load(std::sync::atomic::Ordering::SeqCst));}
     #[test]
     fn held_right_from_suppressed_boundary_forwards_down_and_release(){let directory=tempfile::tempdir().unwrap();let (sender,_)=std::sync::mpsc::sync_channel(1);let mut state=HookState::new(directory.path().join("snippets"),directory.path().join("settings.yml"),sender).unwrap();state.engine=typerelay_core::Engine::new(typerelay_core::Snapshot::new(vec![typerelay_core::Snippet{trigger:"apr".into(),replacement:"Corrected".into()}]).unwrap());for c in ";apr".chars(){state.engine.feed(typerelay_core::Input::Character(c));}state.suppress_right=true;assert!(!state.key(0x27,0x4d,true,true));assert!(!state.suppress_right);assert!(state.right_forwarded);assert!(!state.key(0x27,0x4d,true,false));assert!(!state.right_forwarded);assert!(state.engine.feed(typerelay_core::Input::Space).is_none());}
+    #[test]
+    fn matched_space_consumes_repeat_and_release_and_next_key_cancels() {
+        let directory = tempfile::tempdir().unwrap();
+        let (sender,_) = std::sync::mpsc::sync_channel(1);
+        let mut state = HookState::new(directory.path().join("snippets"),directory.path().join("settings.json"),sender).unwrap();
+        let (release,released) = std::sync::mpsc::sync_channel(1);
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.pending = Some(pending.clone());
+        state.engine = typerelay_core::Engine::new(typerelay_core::Snapshot::new(vec![typerelay_core::Snippet { trigger: "abc".into(), replacement: "X".into() }]).unwrap());
+        let field = "A;abc";
+        for c in field.chars() { state.engine.feed(typerelay_core::Input::Character(c)); }
+        let expansion = state.engine.feed(typerelay_core::Input::Space).unwrap();
+        assert_eq!(&field[..field.len() - expansion.erase], "A");
+        state.suppress_delimiter = Some(((0x20,0x39,false),release));
+        assert!(state.key(0x20,0x39,false,true));
+        assert!(state.key(0x20,0x39,false,false));
+        assert!(released.try_recv().is_ok());
+        assert!(!pending.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.key(0x58,0x2d,false,true));
+        assert!(pending.load(std::sync::atomic::Ordering::SeqCst));
+    }
     #[test]
     fn matching_delimiter_release_uses_physical_identity(){let directory=tempfile::tempdir().unwrap();let (sender,_)=std::sync::mpsc::sync_channel(1);let mut state=HookState::new(directory.path().join("snippets"),directory.path().join("settings.json"),sender).unwrap();let (release,released)=std::sync::mpsc::sync_channel(1);state.suppress_delimiter=Some(((0x0d,0x1c,false),release));assert!(state.key(0x0d,0x1c,false,true));assert!(!state.key(0x0d,0x1c,true,false));assert!(released.try_recv().is_err());assert!(state.key(0x0d,0x1c,false,false));assert!(released.try_recv().is_ok());assert!(matches!(HookState::input(0x0d,0x1c),typerelay_core::Input::Enter));}
 

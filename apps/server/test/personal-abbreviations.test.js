@@ -23,23 +23,30 @@ class Fixture {
 }
 
 before(async () => {
-	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_personal_test'));
+	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_personal_test', { majority: true }));
 	await TestDatabase.drop(mongoose.connection, 'typerelay_personal_test');
 	await Promise.all(Object.values(mongoose.models).map(model => model.init()));
 });
 after(async () => { await TestDatabase.drop(mongoose.connection, 'typerelay_personal_test'); await mongoose.disconnect(); });
 
-test('personal abbreviation replaces only its owner’s trigger, normalizes, resets and retries without changing shared revisions', async () => {
+test('personal abbreviation replaces only its owner’s trigger, normalizes, resets and retries without changing shared revisions', async t => {
 	const { contexts: [owner, editor], library, id } = await Fixture.setup();
 	const before = await Snippet.findOne({ id }).lean();
 	const operation = randomUUID();
+	const hydrate = t.mock.method(Libraries, 'hydrate');
 	await Fixture.set(editor, id, ';tww', 0, {}, operation);
 	await Fixture.set(editor, id, ';tww', 0, {}, operation);
+	assert.equal(hydrate.mock.callCount(), 0);
+	hydrate.mock.restore();
 	assert.equal((await Libraries.get(editor, library._id)).snippets.find(row => row.id === id).effective_trigger, 'tww');
 	assert.equal((await Libraries.get(owner, library._id)).snippets.find(row => row.id === id).effective_trigger, 'tw');
 	assert.deepEqual(await Snippet.findOne({ id }).lean(), before);
 	assert.equal((await Library.findById(library._id).lean()).revision, library.revision);
-	assert.equal((await Libraries.personalState(editor))[0].revision, 1);
+	process.env.NODE_ENV = 'test';
+	const { Server } = await import('../app.js');
+	const state = await Server.personalPresentation(editor);
+	assert.deepEqual(Object.keys(state).sort(), ['personal_abbreviations', 'personal_sequence']);
+	assert.deepEqual(state.personal_abbreviations, [{ snippet: id, trigger: 'tww', revision: 1, conflicts: [] }]);
 	assert.equal((await Libraries.download(editor, 0)).personal_abbreviations, undefined);
 	assert.equal((await Libraries.download(editor, 0, true)).personal_abbreviations[0].trigger, 'tww');
 	assert.deepEqual((await Libraries.download(owner, 0, true)).personal_abbreviations, []);

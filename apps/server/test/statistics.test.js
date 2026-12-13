@@ -3,7 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { parse } from 'csv-parse/sync';
-import { mongoose, Account, User, Member, Library, Snippet, UsageEvent, StatisticsPreference } from '../model/index.js';
+import { mongoose, Account, User, Member, Library, Snippet, Change, UsageEvent, StatisticsPreference } from '../model/index.js';
 import { Statistics } from '../services/statistics.js';
 import { Support } from '../services/support.js';
 
@@ -71,4 +71,24 @@ test('invalid events are discarded individually while valid events are ingested'
 	const result = await Statistics.ingest(Fixture.owner, { events: [badLibrary, valid, future, { action: 'copy' }] });
 	assert.deepEqual(result, { accepted: [valid.event_id], discarded: [badLibrary.event_id, future.event_id] });
 	assert.ok(await UsageEvent.exists({ event_id: valid.event_id })); assert.equal(await UsageEvent.exists({ event_id: { $in: [badLibrary.event_id, future.event_id] } }), null);
+});
+
+test('offline uses need a recorded departure and access to both libraries, and retain their original scope', async () => {
+	const account = Fixture.account._id;
+	const makeLibrary = shared => Library.create({ account, creator: Fixture.owner.user, state: 'active', name: randomUUID(), shared, members: [Fixture.member.user] });
+	const source = await makeLibrary(true);
+	const destination = await makeLibrary(true);
+	const privateLibrary = await makeLibrary(false);
+	const moved = Fixture.event(source);
+	const other = Fixture.event(source, { snippet: randomUUID() });
+	const personal = Fixture.event(privateLibrary);
+	for (const event of [moved, other, personal]) await Snippet.create({ account, library: destination._id, id: event.snippet, state: 'active' });
+	await Change.create([{ account, library: source._id, kind: 'move', sequence: 101, departures: [moved.snippet] }, { account, library: privateLibrary._id, kind: 'move', sequence: 102, departures: [personal.snippet, other.snippet] }]);
+	assert.deepEqual(await Statistics.ingest(Fixture.owner, { events: [moved, other, personal] }), { accepted: [moved.event_id, personal.event_id], discarded: [other.event_id] });
+	assert.deepEqual(await Statistics.ingest(Fixture.owner, { events: [moved] }), { accepted: [moved.event_id], discarded: [] });
+	assert.equal(await UsageEvent.countDocuments({ event_id: moved.event_id, library: source._id, shared: true }), 1);
+	assert.ok(await UsageEvent.exists({ event_id: personal.event_id, library: privateLibrary._id, shared: false }));
+	const revoked = Fixture.event(source);
+	await Library.updateOne({ _id: destination._id }, { $set: { members: [] } });
+	assert.deepEqual(await Statistics.ingest(Fixture.member, { events: [revoked, personal] }), { accepted: [], discarded: [revoked.event_id, personal.event_id] });
 });

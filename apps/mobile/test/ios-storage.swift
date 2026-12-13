@@ -21,6 +21,9 @@ func nativeCall(_ directory: UnsafePointer<CChar>, _ shared: UnsafePointer<CChar
     nativeCalls += 1
     let request = try! JSONSerialization.jsonObject(with: Data(String(cString: request).utf8)) as! [String: Any]
     let shared = URL(fileURLWithPath: String(cString: shared))
+    if request["action"] as? String == "keyboard_matches", request["generation"] as? String == "stale" {
+        return strdup(#"{"error":"Snippets changed; select again","status":409}"#)
+    }
     do {
         if request["action"] as? String == "state" {
             let snapshot = shared.appendingPathComponent("keyboard.json")
@@ -96,6 +99,10 @@ func check(_ condition: Bool, line: Int = #line) { assert(condition, "Check fail
             _ = try TypeRelayCore.execute(["action": "keyboard_usage"], directory: shared, shared: shared, keyboard: true)
             fatalError("Keyboard write reached native core")
         } catch { assert(nativeCalls == beforeReads + 3) }
+        do {
+            _ = try TypeRelayCore.execute(["action": "keyboard_matches", "generation": "stale"], directory: shared, shared: shared, keyboard: true)
+            fatalError("Stale snapshot status was lost")
+        } catch let error as NSError { check(error.domain == "TypeRelay" && error.code == 409) }
         // Counts and an invalid child detect metadata rewrites and recursive visits without timing.
         assert(manager.protectionWrites.contains { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == cached.resolvingSymlinksInPath().path })
         let invalidChild = assets.appendingPathComponent("invalid-child")
@@ -167,6 +174,18 @@ func check(_ condition: Bool, line: Int = #line) { assert(condition, "Check fail
             _ = try TypeRelayCore.execute(["action": "state"], directory: privateURL, shared: sharedURL)
             check(try privateURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
         }
+        // A durable sign-out suppresses recursive preparation until the next bind.
+        let marker = retryShared.appendingPathComponent("keyboard.signed-out")
+        try Data().write(to: marker)
+        try manager.removeItem(at: retryAssets)
+        try Data().write(to: retryAssets)
+        let beforeSignedOut = nativeCalls
+        _ = try TypeRelayCore.execute(["action": "state"], directory: retryDirectory, shared: retryShared)
+        check(nativeCalls == beforeSignedOut + 1)
+        try manager.removeItem(at: retryAssets)
+        try manager.removeItem(at: marker)
+        _ = try TypeRelayCore.execute(["action": "state"], directory: retryDirectory, shared: retryShared)
+        check(try retryAssets.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
         print("iOS storage policy checks passed (macOS filesystem; device protection still needs iOS verification)")
     }
 }

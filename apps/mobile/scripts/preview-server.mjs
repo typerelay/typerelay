@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 /** Development-only Vite middleware; authorization and account isolation stay server-side. */
 export class PreviewServer {
- static actions = new Set(['state', 'bind', 'save', 'delete', 'trash', 'trash_action', 'sync', 'reset', 'draft', 'render', 'keyboard', 'keyboard_render', 'keyboard_usage', 'asset', 'asset_import', 'asset_fetch', 'recovery', 'resolve']);
+ static actions = new Set(['state', 'bind', 'save', 'delete', 'trash', 'trash_action', 'sync', 'reset', 'draft', 'render', 'keyboard', 'keyboard_render', 'keyboard_usage', 'asset', 'asset_import', 'asset_fetch', 'recovery', 'dismiss_recovery', 'resolve']);
  static queues = new Map();
  static plugin() {
   return { name: 'typerelay-mobile-preview', configureServer(server) {
@@ -40,8 +40,8 @@ export class PreviewServer {
   const request = await PreviewServer.body(req);
   if (!PreviewServer.actions.has(request.action)) return PreviewServer.json(res, 400, { error: 'Unknown mobile action' });
   // Neither file paths nor API credentials/origins are accepted from request JSON.
-  delete request.server; delete request.account; delete request.access_token;
-  if (request.action === 'bind') { request.server = process.env.MOBILE_API_ORIGIN; request.account = identity.account; }
+  delete request.server; delete request.account; delete request.user; delete request.access_token;
+  if (request.action === 'bind') { request.server = process.env.MOBILE_API_ORIGIN; request.account = identity.account; request.user = identity.user; }
   if (['sync', 'asset_fetch'].includes(request.action)) { request.server = PreviewServer.backend(); request.access_token = req.headers.authorization.slice(7); }
   const key = createHash('sha256').update(JSON.stringify([identity.user, identity.account, client])).digest('hex');
   const root = join('/data/mobile-preview', key);

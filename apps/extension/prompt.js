@@ -1,4 +1,6 @@
-export function promptFields(root, fields, variables, submitLabel = 'Insert') {
+export function promptFields(root, rendered, submitLabel = 'Insert') {
+	const fields = rendered.fields;
+	const variables = rendered.variables ?? rendered.template?.variables;
 	const form = root.querySelector('form');
 	const container = root.querySelector('[data-fields]');
 	const answers = Object.create(null);
@@ -19,10 +21,15 @@ export function promptFields(root, fields, variables, submitLabel = 'Insert') {
 	form.querySelector('[type="submit"]').textContent = submitLabel;
 	return new Promise(resolve => {
 		const cancel = root.querySelector('[data-cancel]');
-		const finish = value => { form.removeEventListener('submit', submit); cancel.removeEventListener('click', abort); form.removeEventListener('keydown', keydown); resolve(value); };
+		const observer = root.host && new form.ownerDocument.defaultView.MutationObserver(() => { if (!root.host.isConnected) abort(); });
+		const finish = value => { observer?.disconnect(); form.removeEventListener('submit', submit); cancel.removeEventListener('click', abort); form.removeEventListener('keydown', keydown); resolve(value); };
 		const submit = event => { event.preventDefault(); if (!form.reportValidity()) return; const data = new form.ownerDocument.defaultView.FormData(form); for (const field of fields) answers[field] = data.get(field) || ''; finish(answers); };
 		const abort = () => finish(null);
-		const keydown = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); abort(); } };
+		const keydown = event => { if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); abort(); } };
+		if (observer) {
+			if (!root.host.isConnected) return abort();
+			observer.observe(form.ownerDocument, { childList: true, subtree: true });
+		}
 		form.addEventListener('submit', submit);
 		cancel.addEventListener('click', abort);
 		form.addEventListener('keydown', keydown);

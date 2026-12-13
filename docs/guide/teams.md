@@ -25,18 +25,17 @@ The initial account creator is its owner. The owner cannot be removed. Only the 
 
 ## Invite someone
 
-Enter the person’s email address under **Invite by email**. Invitations:
+Under **Settings → My team → Add teammate**, enter the person’s name and email to add them directly. Use **Send email notification** to send a welcome message. Adding someone directly cancels any invitation for that address. If the welcome email or billing refresh fails, the person is still a member. They can sign in with a magic link.
 
-- expire after seven days;
-- are bound to the invited email address;
-- use a Team seat while pending;
-- can be revoked by an owner or admin.
+For invitations that require acceptance, a signed-in owner or admin can send the email address to `POST /api/v2/team/invitations`. Repeat the request with the same address to resend. A pending invitation reserves one seat and expires after seven days. Owners and admins can revoke it under **Settings → My team**.
 
-The recipient opens the link, signs in with the same email address, and confirms **Join this TypeRelay team?**. A new user may complete account creation through the same verified email flow. If the team is already at its purchased capacity, increase seats under **Settings → Subscription** before inviting or accepting.
+If the first send stops before TypeRelay can confirm delivery, the seat reservation ends after 10 minutes. **Delivery unconfirmed** means the invitation holds no seat. You can resend or revoke it. If the email arrived, the recipient can still join while a seat is available.
+
+The recipient opens the link, signs in with the invited email address, and confirms **Join this TypeRelay team?**. Acceptance uses the reserved seat if the invitation has one. If you no longer belong to a workspace, open the invitation on the main TypeRelay site, sign in with the invited address and select **Join team**.
 
 ## Remove or change a member
 
-The owner can change a member between Member and Admin. Owners and admins can remove ordinary members; admins cannot change or remove other admins. Removing a member also removes them from every group and revokes their connected devices, personal access tokens and OAuth grants for that account.
+The owner can change a member between Member and Admin. Owners and admins can remove ordinary members; admins cannot change or remove other admins. Removing a member clears their direct library assignments and group memberships and revokes their connected devices, personal access tokens and OAuth grants for that account. If they rejoin, assign any direct shares they need again.
 
 On the removed person’s next successful desktop sync, shared libraries they can no longer read are removed from active search and expansion. Unsent edits are retained in local recovery instead of being uploaded to a library they no longer have permission to change.
 

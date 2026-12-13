@@ -20,3 +20,19 @@ test('rich HTML is cached by input hash, identical on hit, and rendered when the
 	ApiRateLimit.cache = { getMany: async () => { throw new Error('down'); }, setMany: async () => { throw new Error('down'); } };
 	assert.deepEqual(await Libraries.richHtml([snippet]), [direct]);
 });
+
+test('an old Enter action inside code stays editable and does not block another snippet', async t => {
+	const { default: pug } = await import('pug');
+	t.mock.method(ApiRateLimit, 'getCache', () => ({ getMany: async () => [], setMany: async () => {} }));
+	const markdown = '<pre>\n{{key:enter}}\n</pre>';
+	const legacy = { ...snippet, content: { ...snippet.content, markdown } };
+	const [invalid, valid] = await Libraries.richHtml([legacy, snippet]);
+	assert.equal(invalid, null);
+	assert.equal(valid, Libraries.entry(snippet).rich_html);
+	const entry = Libraries.entry(legacy);
+	assert.equal(entry.replace, markdown);
+	const row = pug.renderFile('./views/ajax/snippet.pug', { library: { permissions: { edit: true } }, snippet: entry });
+	assert.match(row, /Move the Enter action/);
+	assert.match(row, /&lt;pre&gt;/);
+	assert.doesNotMatch(row, /<pre>/);
+});

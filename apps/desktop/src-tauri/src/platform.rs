@@ -41,15 +41,22 @@ pub fn open_web_app(url:Option<&str>)->Result<()> {
     let saved=SettingsStore::open(root.join("settings.yml"))?.settings.sync_url;
     let identity=typerelay_client::database::Database::open(&root.join("snippets"))?.meta("statistics_identity")?.unwrap_or_default();
     let server=identity["server"].as_str().or((!saved.is_empty()).then_some(saved.as_str())).unwrap_or(US_SERVER);
+    let destination=workspace_url(server,identity["account"].as_str(),url==Some("#statistics"))?;
+    native::open_url(destination.as_str())
+}
+fn workspace_url(server:&str,account:Option<&str>,statistics:bool)->Result<tauri::Url>{
     let mut destination=tauri::Url::parse(server)?;
     anyhow::ensure!(destination.scheme()=="https" || (destination.scheme()=="http" && matches!(destination.host_str(),Some("localhost"|"127.0.0.1"))),"Invalid server URL");
     anyhow::ensure!(destination.username().is_empty() && destination.password().is_none(),"Invalid server URL");
     destination.set_path("/");
     destination.set_query(None);
     destination.set_fragment(None);
-    if let Some(account)=identity["account"].as_str(){destination.query_pairs_mut().append_pair("account",account);}
-    if url==Some("#statistics"){destination.set_fragment(Some("statistics"));}
-    native::open_url(destination.as_str())
+    if let Some(account)=account {
+        destination.query_pairs_mut().append_pair("account",account);
+        if statistics {destination.query_pairs_mut().append_pair("view","statistics");}
+    }
+    if statistics {destination.set_fragment(Some("statistics"));}
+    Ok(destination)
 }
 #[cfg(target_os="macos")]
 pub fn release_modifiers()->Result<()> {native::release_modifiers()}
@@ -84,7 +91,7 @@ pub fn insert_step(target: &Target, erase: usize, step: ClipboardStep, current:i
     ensure!(guarded(), "Expansion cancelled; nothing inserted");
     ensure!(target.focused()?, "Original window lost focus; nothing inserted");
     #[cfg(target_os="windows")]
-	if let Some(payload)=payload.as_ref()&&payload.cursor.is_none()&&payload.html.is_none()&&payload.rtf.is_none()&&target.replace_text(erase,&payload.plain)?{return Ok(());}
+	if let Some(payload)=payload.as_ref()&&payload.cursor.is_none()&&payload.html.is_none()&&payload.rtf.is_none()&&target.replace_text(erase,&payload.plain,&guarded)?{return Ok(());}
 	if payload.as_ref().is_some_and(|payload|payload.cursor.is_some()){ensure!(Target::input_ready().load(std::sync::atomic::Ordering::SeqCst),"Cursor positioning requires active keyboard monitoring. Restart TypeRelay or use Copy; nothing inserted");}
 	let mut clipboard=None;let cursor=payload.as_ref().and_then(|payload|payload.cursor.clone().map(|cursor|(cursor,payload.plain.clone())));
 	if let Some(payload)=payload {
@@ -112,9 +119,18 @@ pub fn insert_step(target: &Target, erase: usize, step: ClipboardStep, current:i
 
 pub fn start_observation(state:std::sync::Arc<crate::observation::Observation>) {native::ObservationAdapter::start(state);}
 
-#[cfg(all(test,not(target_os="linux")))]
+#[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn statistics_destination_survives_account_login() {
+		let server = "https://app.typerelay.com/old?query#fragment";
+		let account = Some("0123456789abcdef01234567");
+		assert_eq!(workspace_url(server, account, true).unwrap().as_str(), "https://app.typerelay.com/?account=0123456789abcdef01234567&view=statistics#statistics");
+		assert_eq!(workspace_url(server, account, false).unwrap().as_str(), "https://app.typerelay.com/?account=0123456789abcdef01234567");
+		assert_eq!(workspace_url(server, None, true).unwrap().as_str(), "https://app.typerelay.com/#statistics");
+	}
+	#[cfg(not(target_os="linux"))]
 	#[test]
 	fn cursor_fallback_skips_positioning_beyond_512_graphemes() {
 		assert!(!cursor_fallback_capped(0));

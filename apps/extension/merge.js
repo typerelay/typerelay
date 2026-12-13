@@ -5,7 +5,7 @@
 export function resolveCursor(stored = {}) {
 	const items = Array.isArray(stored.items) ? stored.items : null;
 	const cursor = Number.isSafeInteger(stored.cursor) && stored.cursor > 0 ? stored.cursor : 0;
-	return items === null ? 0 : cursor;
+	return items === null || items.some(item => !Number.isSafeInteger(item.revision)) ? 0 : cursor;
 }
 
 export function mergeItems(existing, snapshot) {
@@ -14,7 +14,7 @@ export function mergeItems(existing, snapshot) {
 	const tombstoned = new Set((snapshot.tombstones || []).map(row => row.id));
 	const departed = new Set((snapshot.departures || []).map(row => String(row.library) + ':' + row.id));
 	const overrides = new Map((snapshot.personal_abbreviations || []).map(row => [row.snippet, row.trigger]));
-	const itemFor = (library, snippet) => ({ id: snippet.id, trigger: library.shared ? (overrides.get(snippet.id) ?? snippet.trigger) : snippet.trigger, title: snippet.title, library: library.name, library_id: library._id, shared: library.shared === true, content: snippet.content });
+	const itemFor = (library, snippet) => ({ id: snippet.id, revision: snippet.revision, trigger: library.shared ? (overrides.get(snippet.id) ?? snippet.trigger) : snippet.trigger, title: snippet.title, library: library.name, library_id: library._id, shared: library.shared === true, content: snippet.content });
 	const byLibrary = new Map();
 	for (const item of existing) {
 		if (!byLibrary.has(item.library_id)) byLibrary.set(item.library_id, []);

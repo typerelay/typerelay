@@ -13,6 +13,10 @@ Start with library discovery and snippet search when an assistant needs approved
 
 For edits, use the current library and snippet revisions required by the operation. Save an operation ID with the exact intended mutation before sending it. A timeout does not prove that the edit failed; an identical retry must reuse the original ID. Read [API workflows](../api/workflows) for the sequence and conflict handling.
 
+Use `list_conflicts` to review the current `server` snippet alongside `local` and `base`. Any of these values can be `null`. Pass the reviewed row’s `library` as `base_library` and its `base_revision` to `resolve_conflict`. If the library changes, list the conflicts again and ask the user to review the latest version.
+
+When `preview_import` returns `trigger_error`, correct the abbreviation or clear it before sending that entry to `commit_import`.
+
 ## Understand scope and permission checks
 
 Each entry below identifies its required scope. Read access does not grant edit access, and content editing does not grant permanent-purge permission. The connected user's library permissions remain in force even when the credential has a broad set of scopes. Consult [MCP setup](./setup) to choose OAuth or a personal token and review [agent configuration](./agents) before enabling changes.
@@ -29,7 +33,7 @@ The `/mcp/app` endpoint preserves the content tools above except for these fixed
 
 | Existing `/mcp` tool | `/mcp/app` tool | Behavior |
 | --- | --- | --- |
-| `batch_snippets` | `move_snippets` | Move selected snippets; requires a destination library. |
+| `batch_snippets` | `move_snippets` | Move selected snippets to a destination library. Pass its reviewed `audience` as `destination_audience` to detect sharing changes. |
 | `batch_snippets` | `trash_snippets` | Trash selected snippets; accepts no destination library. |
 | `change_trash` | `trash_item` | Trash one selected library or snippet. |
 | `change_trash` | `restore_item` | Restore one selected unexpired Trash item. |

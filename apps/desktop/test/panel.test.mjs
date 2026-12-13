@@ -7,7 +7,8 @@ import pug from 'pug';
 class Fixture {
  static async create() {
   const dom=new JSDOM(pug.renderFile('ui/index.pug'),{url:'http://tauri.localhost',runScripts:'outside-only',pretendToBeVisual:true});
-  const calls=[];const callbacks={};const pending=[];
+  const calls=[];const callbacks={};const pending=[];const timers=new Map();
+  dom.window.setInterval=(callback,delay)=>timers.set(delay,callback);
   const style=dom.window.document.createElement('style');style.textContent=await readFile('ui/panel.css','utf8');dom.window.document.head.append(style);
   dom.window.HTMLElement.prototype.scrollIntoView=()=>{};
 	  dom.window.Swal={fire:async()=>({isConfirmed:true})};
@@ -16,7 +17,7 @@ class Fixture {
   dom.window.eval((await readFile('../server/public/server-region.js','utf8')).replace('export const','const').replace('export class ServerRegion','window.ServerRegion = class ServerRegion'));
   dom.window.eval((await readFile('ui/panel.js','utf8')).replace("import { ServerRegion } from './server-region.js';",'').replace("import { Suggestions } from './suggestions.js';",'').replace("import { AiClient } from './ai.js';",'').replace('new Panel();','window.panel = new Panel();'));
   await new Promise(resolve=>setTimeout(resolve,0));
-  return {dom,panel:dom.window.panel,calls,pending,callbacks};
+  return {dom,panel:dom.window.panel,calls,pending,callbacks,timers};
  }
  static hit(id){return{id,library:'one',revision:2,library_name:'Personal',title:'Title '+id,abbreviation:id,preview:'<b>literal</b>\n\tCode'};}
 }
@@ -53,6 +54,53 @@ test('search runs immediately, coalesces typing and publishes only the latest li
 test('cancelled model consent starts no download',async()=>{
  const f=await Fixture.create();try{
   f.dom.window.Swal.fire=async()=>({isConfirmed:false});await f.panel.modelAction('download',f.dom.window.document.querySelector('#native-enable'));assert.equal(f.calls.some(call=>call.args?.request?.op==='download'),false);
+ }finally{f.dom.window.close();}
+});
+
+test('native AI polls only while Advanced settings are visible',async()=>{
+ const f=await Fixture.create();try{
+  let polls=0;
+  f.panel.refreshAi=()=>{polls++;};
+  const tick=f.timers.get(1000);
+  await f.panel.settings(true);f.panel.settingsPage('advanced');tick();assert.equal(polls,1);
+  await f.panel.settings(false);tick();assert.equal(polls,1);
+  await f.panel.settings(true);tick();assert.equal(polls,2);
+  f.panel.cancel();tick();assert.equal(polls,2);
+ }finally{f.dom.window.close();}
+});
+
+test('delayed settings initialization preserves edited controls and initializes untouched controls',async()=>{
+ const f=await Fixture.create();try{
+  const {panel}=f;
+  const document=f.dom.window.document;
+  const settings=Promise.withResolvers();
+  const started=Promise.withResolvers();
+  const original=panel.invoke;
+  panel.invoke=(name,args)=>{if(name==='initialize'){started.resolve();return settings.promise;}return original(name,args);};
+  const opening=panel.settings(true);await started.promise;
+  const shortcut=document.querySelector('#shortcut');
+  shortcut.value='Alt+Shift+Space';shortcut.dispatchEvent(new f.dom.window.Event('input'));
+  settings.resolve({config:{shortcut:'Ctrl+Shift+Space',launch_at_login:true},theme:{os:'linux'}});await opening;
+  assert.equal(shortcut.value,'Alt+Shift+Space');
+  assert.equal(document.querySelector('#autostart').checked,true);
+ }finally{f.dom.window.close();}
+});
+
+test('macOS focus refreshes permissions without resetting unsaved settings',async()=>{
+ const f=await Fixture.create();try{
+  const {panel}=f;
+  const document=f.dom.window.document;
+  await panel.open({settings:true,theme:{os:'macos'}});
+  const shortcut=document.querySelector('#shortcut');
+  const autostart=document.querySelector('#autostart');
+  shortcut.value='Alt+Space';autostart.checked=true;
+  const original=panel.invoke;
+  panel.invoke=(name,args)=>name==='initialize'?Promise.resolve({config:{shortcut:'Ctrl+Shift+Space',launch_at_login:false},accessibility:true,notifications:true}):original(name,args);
+  f.dom.window.dispatchEvent(new f.dom.window.Event('focus'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(shortcut.value,'Alt+Space');assert.equal(autostart.checked,true);
+  assert.equal(document.querySelector('#accessibility-state').textContent,'Approved');
+  assert.equal(document.querySelector('#notifications-state').textContent,'Enabled');
  }finally{f.dom.window.close();}
 });
 
@@ -111,6 +159,39 @@ test('search has no magnifier, reserved left icon space or title bar shortcut ba
 test('search results have no abbreviation editor and Clear keeps focus',async()=>{
  const f=await Fixture.create();try{
   f.panel.rows=[{...Fixture.hit('one'),can_personal:true}];f.panel.query.value='meeting';f.panel.render();assert.equal(f.dom.window.document.querySelector('.result-personal,#personal-view'),null);assert.equal(f.dom.window.document.querySelector('.result-library').tagName,'SPAN');f.dom.window.document.querySelector('#clear-search').click();assert.equal(f.panel.query.value,'');assert.equal(f.dom.window.document.activeElement,f.panel.query);assert.equal(f.panel.rows.length,0);
+ }finally{f.dom.window.close();}
+});
+test('Enter activates the focused search button',async()=>{
+ const f=await Fixture.create();try{
+  const {document,KeyboardEvent}=f.dom.window;
+  f.panel.query.value='match';f.panel.rows=[Fixture.hit('match')];f.panel.render();
+  for(const id of ['copy','clear-search']){
+   const button=document.getElementById(id);
+   button.focus();assert.equal(document.activeElement,button);
+   assert.equal(button.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})),true);
+   // jsdom leaves key activation to the test after an uncancelled event.
+   button.click();await new Promise(resolve=>setTimeout(resolve,0));
+  }
+  assert.equal(f.calls.filter(call=>call.name==='copy_snippet').length,1);
+  assert.equal(f.calls.some(call=>call.name==='insert'),false);
+  assert.equal(f.panel.query.value,'');assert.equal(document.activeElement,f.panel.query);
+ }finally{f.dom.window.close();}
+});
+test('IME Enter and Escape pass through before ordinary panel shortcuts resume',async()=>{
+ const f=await Fixture.create();try{
+  const {KeyboardEvent}=f.dom.window;
+  f.panel.query.value='match';f.panel.rows=[Fixture.hit('match')];f.panel.render();f.panel.query.focus();
+  const press=(key,options)=>f.panel.query.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...options}));
+  for(const key of ['Enter','Escape']){
+   assert.equal(press(key,{isComposing:true}),true);
+   assert.equal(press(key,{keyCode:229}),true);
+  }
+  assert.equal(f.calls.some(call=>['prepare_template','dismiss'].includes(call.name)),false);
+  assert.equal(press('Enter'),false);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(f.calls.find(call=>call.name==='insert').args.hit.id,'match');
+  assert.equal(press('Escape'),false);
+  assert.ok(f.calls.some(call=>call.name==='dismiss'));
  }finally{f.dom.window.close();}
 });
 test('stale search cannot insert an old result; Enter waits for current query',async()=>{
@@ -369,16 +450,38 @@ test('Sync settings retain synced libraries and reconcile only changed rows afte
  }finally{f.dom.window.close();}
 });
 
+test('rejected merge refreshes the source version for another review',async()=>{
+ const f=await Fixture.create();try{
+  const rows=[{id:'source',version:'4:0',name:'Recovered',synced:false,snippets:5,can_merge:true}];
+  const original=f.panel.invoke;
+  f.panel.invoke=async(name,args)=>{
+   if(name==='libraries')return structuredClone(rows);
+   if(name==='merge_destinations')return [{id:'target',version:'3:0',name:'Notes',snippets:2}];
+   if(name==='merge_library'){rows[0].version='5:0';rows[0].snippets++;throw Error('Library changed');}
+   return original(name,args);
+  };
+  f.dom.window.Swal.fire=async()=>({isConfirmed:true});
+  await f.panel.refreshLibraries();
+  const node=f.dom.window.document.querySelector('#local-libraries [data-id="source"]');
+  const button=node.querySelector('.library-merge-submit');
+  await f.panel.openMerge(node);
+  await assert.rejects(f.panel.mergeLibrary(node,button),/Library changed/);
+  assert.equal(node._library.version,'5:0');
+  assert.equal(button.disabled,false);
+  assert.match(node.querySelector('.library-name').textContent,/6/);
+ }finally{f.dom.window.close();}
+});
+
 for(const os of ['macos','windows','linux'])test(`${os} library merge uses a Pug selector and updates only affected rows`,async()=>{
  const f=await Fixture.create();try{
-	 f.dom.window.document.body.dataset.os=os;let rows=[{id:'source',name:'Recovered',synced:false,snippets:5,can_merge:true,merge_pending:false},{id:'destination',name:'My snippets',synced:true,snippets:77,can_merge:true,merge_pending:false}];const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='libraries')return structuredClone(rows);if(name==='merge_destinations')return[{id:'destination',name:'My snippets',synced:true,snippets:77}];if(name==='merge_library'){f.calls.push({name,args});rows=[{...rows[1],snippets:82}];return{queued:true};}return original(name,args);};let confirmation;f.dom.window.Swal.fire=async options=>{confirmation=options;return{isConfirmed:true};};
-	 await f.panel.refreshLibraries();const container=f.dom.window.document.querySelector('#local-libraries');const source=container.querySelector('[data-id="source"]');const destination=container.querySelector('[data-id="destination"]');source.querySelector('.library-merge').click();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(source.querySelector('.library-merge-form').hidden,false);assert.match(source.querySelector('option').textContent,/My snippets · 77 snippets · Synced/);const selector=source.querySelector('.library-merge-destination');assert.equal(selector.closest('form'),null);selector.dispatchEvent(new f.dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true}));assert.ok(!f.calls.some(call=>call.name==='enroll'));
-	 await f.panel.mergeLibrary(source,source.querySelector('.library-merge-submit'));const call=f.calls.findLast(call=>call.name==='merge_library');assert.deepEqual(JSON.parse(JSON.stringify(call.args)),{source:'source',destination:'destination'});assert.match(confirmation.text,/Destination sharing applies/);assert.equal(container.querySelector('[data-id="source"]'),null);assert.equal(container.querySelector('[data-id="destination"]'),destination);assert.match(destination.querySelector('.library-name').textContent,/82/);assert.ok(!f.calls.some(call=>call.name==='dismiss'));
+	 f.dom.window.document.body.dataset.os=os;let rows=[{id:'source',version:'4:0',name:'Recovered',synced:false,snippets:5,can_merge:true,merge_pending:false},{id:'destination',version:'9:1',name:'My snippets',synced:true,snippets:77,can_merge:true,merge_pending:false}];const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='libraries')return structuredClone(rows);if(name==='merge_destinations')return[{id:'destination',version:'9:1',name:'My snippets',synced:true,shared:true,snippets:77}];if(name==='merge_library'){f.calls.push({name,args});rows=[{...rows[1],snippets:82}];return{queued:true};}return original(name,args);};let confirmation;f.dom.window.Swal.fire=async options=>{confirmation=options;rows[0].version='5:0';await f.panel.refreshLibraries();return{isConfirmed:true};};
+	 await f.panel.refreshLibraries();const container=f.dom.window.document.querySelector('#local-libraries');const source=container.querySelector('[data-id="source"]');const destination=container.querySelector('[data-id="destination"]');source.querySelector('.library-merge').click();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(source.querySelector('.library-merge-form').hidden,false);assert.match(source.querySelector('option').textContent,/My snippets · Shared · 77 snippets · Synced/);const selector=source.querySelector('.library-merge-destination');assert.equal(selector.closest('form'),null);selector.dispatchEvent(new f.dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true}));assert.ok(!f.calls.some(call=>call.name==='enroll'));
+	 await f.panel.mergeLibrary(source,source.querySelector('.library-merge-submit'));const call=f.calls.findLast(call=>call.name==='merge_library');assert.deepEqual(JSON.parse(JSON.stringify(call.args)),{source:'source',destination:'destination',sourceVersion:'4:0',destinationVersion:'9:1'});assert.match(confirmation.text,/Destination sharing applies/);assert.equal(container.querySelector('[data-id="source"]'),null);assert.equal(container.querySelector('[data-id="destination"]'),destination);assert.match(destination.querySelector('.library-name').textContent,/82/);assert.ok(!f.calls.some(call=>call.name==='dismiss'));
  }finally{f.dom.window.close();}
 });
 
 test('merge pending disables source mutation and remains visible',async()=>{
- const f=await Fixture.create();try{const original=f.panel.invoke;f.panel.invoke=async(name,args)=>name==='libraries'?[{id:'source',name:'Recovered',synced:false,snippets:5,can_merge:false,merge_pending:true}]:original(name,args);await f.panel.refreshLibraries();const row=f.dom.window.document.querySelector('[data-id="source"]');assert.equal(row.querySelector('.library-sync-state').textContent,'Merge pending');assert.equal(row.querySelector('input').disabled,true);assert.equal(row.querySelector('.library-merge').hidden,true);}finally{f.dom.window.close();}
+ const f=await Fixture.create();try{const original=f.panel.invoke;f.panel.invoke=async(name,args)=>name==='libraries'?[{id:'source',version:'4:0',name:'Recovered',synced:false,snippets:5,can_merge:false,merge_pending:true}]:original(name,args);await f.panel.refreshLibraries();const row=f.dom.window.document.querySelector('[data-id="source"]');assert.equal(row.querySelector('.library-sync-state').textContent,'Merge pending');assert.equal(row.querySelector('input').disabled,true);assert.equal(row.querySelector('.library-merge').hidden,true);}finally{f.dom.window.close();}
 });
 
 for(const os of ['macos','windows','linux'])test(`${os} search gear opens native settings focus mode`,async()=>{
@@ -413,8 +516,41 @@ test('library sync enrolls only selected local libraries and updates their exist
   f.panel.settings=()=>{throw Error('No settings reload allowed');};f.panel.render=()=>{throw Error('No surrounding render allowed');};const before=f.calls.length;const request=button.onclick();
   assert.equal(button.disabled,true);assert.equal(button.textContent,'Syncing…');await f.callbacks['sync-notice']({payload:{running:false}});assert.equal(button.disabled,true);
   enrolled();await request;
-  const calls=f.calls.slice(before);assert.deepEqual(JSON.parse(JSON.stringify(calls.find(call=>call.name==='enroll').args)),{names:['Local']});assert.equal(calls.filter(call=>call.name==='sync_now').length,1);assert.ok(!calls.some(call=>['initialize','set_settings_view'].includes(call.name)));
+  const calls=f.calls.slice(before);assert.deepEqual(JSON.parse(JSON.stringify(calls.find(call=>call.name==='enroll').args)),{ids:['local']});assert.equal(calls.filter(call=>call.name==='sync_now').length,1);assert.ok(!calls.some(call=>['initialize','set_settings_view'].includes(call.name)));
   assert.deepEqual([...container.children],nodes);assert.equal(nodes[1].querySelector('.library-sync-state').textContent,'Synced');assert.equal(input.checked,false);assert.equal(input.disabled,true);assert.equal(nodes[2].querySelector('.library-sync-state').textContent,'Local only');assert.equal(container.scrollTop,30);assert.equal(document.activeElement,button);assert.equal(button.disabled,false);
+ }finally{f.dom.window.close();}
+});
+
+test('retry after partial enrollment submits only libraries still local',async()=>{
+ const f=await Fixture.create();try{
+  f.panel.connection('connected');
+  const rows=['one','two'].map(id=>({id,name:id,synced:false,snippets:1}));
+  const attempts=[];
+  const original=f.panel.invoke;
+  f.panel.invoke=async(name,args)=>{
+   if(name==='libraries')return structuredClone(rows);
+   if(name==='enroll'){
+    attempts.push([...args.ids]);
+    if(attempts.length===1){rows[0].synced=true;throw Error('Second library unavailable');}
+    rows[1].synced=true;
+    return;
+   }
+   return original(name,args);
+  };
+  await f.panel.refreshLibraries();
+  const document=f.dom.window.document;
+  const [first,second]=document.querySelectorAll('#local-libraries input');
+  first.checked=second.checked=true;
+  const button=document.querySelector('#sync');
+  await button.onclick();
+  assert.equal(first.disabled,true);assert.equal(first.checked,false);
+  assert.equal(second.disabled,false);assert.equal(second.checked,true);
+  assert.equal(f.calls.findLast(call=>call.name==='notify').args.message,'Second library unavailable');
+  assert.equal(button.disabled,false);
+  await button.onclick();
+  assert.deepEqual(attempts,[['one','two'],['two']]);
+  assert.equal(second.disabled,true);
+  assert.equal(f.calls.filter(call=>call.name==='sync_now').length,1);
  }finally{f.dom.window.close();}
 });
 
@@ -493,11 +629,15 @@ for(const os of ['macos','windows','linux'])test(`${os} authentication stays vis
 
 test('desktop conflict review renders both records and submits an edited merge incrementally',async()=>{
  const f=await Fixture.create();try{
-  let rows=[{_id:'conflict-one',library:'library-one',library_name:'My snippets',base:{trigger:'same',title:'Base',content:{version:1,type:'plain_text',text:'Base'}},local:{trigger:'same',title:'Local',content:{version:1,type:'plain_text',text:'Local'}},server:{trigger:'same',title:'Server',content:{version:1,type:'plain_text',text:'Server'}}}];
-  const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='conflicts')return structuredClone(rows);if(name==='resolve_conflict'){f.calls.push({name,args});rows=[];return null;}return original(name,args);};
+  let rows=[{_id:'conflict-one',library:'library-one',base_revision:6,library_name:'My snippets',base:{trigger:'same',title:'Base',content:{version:1,type:'plain_text',text:'Base'}},local:{trigger:'same',title:'Local',content:{version:1,type:'plain_text',text:'Local'}},server:{trigger:'same',title:'Server',content:{version:1,type:'plain_text',text:'Server'}}}];
+  const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='conflicts')return structuredClone(rows);if(name==='resolve_conflict'){f.calls.push({name,args});rows=[];return 'Conflict resolved. Sync again to refresh local data.';}return original(name,args);};
   await f.panel.refreshConflicts();const section=f.dom.window.document.querySelector('#conflict-section');assert.equal(section.hidden,false);const row=section.querySelector('[data-id="conflict-one"]');row.querySelector('.conflict-open').click();assert.match(row.querySelector('.conflict-local').textContent,/Local/);assert.match(row.querySelector('.conflict-server').textContent,/Server/);
-	  row.querySelector('.conflict-body').value='Merged';await f.panel.resolveConflict(row,row.querySelector('.conflict-form button[type="submit"]'));
-  const call=f.calls.findLast(call=>call.name==='resolve_conflict');assert.equal(call.args.choice,'merged');assert.equal(call.args.value.content.text,'Merged');assert.equal(section.querySelector('[data-id="conflict-one"]'),null);assert.equal(section.hidden,true);
+  row.querySelector('.conflict-body').value='Merged';
+  rows[0].library='library-two';rows[0].base_revision=7;await f.panel.refreshConflicts();row.querySelector('.conflict-open').click();
+  assert.equal(row.querySelector('.conflict-body').value,'Merged');
+  await f.panel.resolveConflict(row,row.querySelector('.conflict-form button[type="submit"]'));
+  assert.match(f.calls.findLast(call=>call.name==='notify').args.message,/Conflict resolved.*Sync again/);
+  const call=f.calls.findLast(call=>call.name==='resolve_conflict');assert.equal(call.args.baseLibrary,'library-one');assert.equal(call.args.baseRevision,6);assert.equal(call.args.choice,'merged');assert.equal(call.args.value.content.text,'Merged');assert.equal(section.querySelector('[data-id="conflict-one"]'),null);assert.equal(section.hidden,true);
  }finally{f.dom.window.close();}
 });
 
@@ -510,6 +650,11 @@ test('desktop recovery list copies content and dismisses one item without reload
   const one=section.querySelector('[data-id="one"]');const two=section.querySelector('[data-id="two"]');assert.equal(one.querySelector('.recovery-title').textContent,'My snippets · Hello');assert.match(one.querySelector('.recovery-reason').textContent,/403/);assert.equal(one.querySelector('.recovery-content').textContent,'Hello there');
   await f.panel.refreshRecovery();assert.equal(section.querySelector('[data-id="one"]'),one);
   one.querySelector('.recovery-copy').click();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(copied,'Hello there');
+  rows[0].data={record:rows[0].data.value,item:{value:{title:'Moved',content:{markdown:'Edited text'}}}};
+  await f.panel.refreshRecovery();
+  assert.equal(one.querySelector('.recovery-title').textContent,'My snippets · Moved');
+  assert.equal(one.querySelector('.recovery-content').textContent,'Edited text');
+  one.querySelector('.recovery-copy').click();await new Promise(resolve=>setTimeout(resolve,0));assert.equal(copied,'Edited text');
   one.querySelector('.recovery-dismiss').click();await new Promise(resolve=>setTimeout(resolve,0));
   assert.equal(f.calls.findLast(call=>call.name==='dismiss_recovery').args.id,'one');assert.equal(section.querySelector('[data-id="one"]'),null);assert.equal(section.querySelector('[data-id="two"]'),two);assert.match(document.querySelector('#recovery-count').textContent,/^1 rejected edit /);
  }finally{f.dom.window.close();}
@@ -557,6 +702,73 @@ test('Tab is shown in the ordered fill preview and reported when copy omits it',
  }finally{f.dom.window.close();}
 });
 
+for(const command of ['insert','copy_snippet','set_prompt_view'])test(`failed ${command} before showing a fill form still allows Enter and search`,async()=>{
+ const f=await Fixture.create();try{
+  const {panel}=f;
+  const document=f.dom.window.document;
+  const original=panel.invoke;
+  const hit=Fixture.hit('first');
+  panel.rows=[hit];panel.query.value='first';panel.query.focus();panel.render();
+  const error=Error('Try again');
+  panel.invoke=(name,args)=>{
+   if(name===command)throw error;
+   if(command==='set_prompt_view'&&name==='prepare_template')return {fields:['name']};
+   return original(name,args);
+  };
+  await assert.rejects(panel.start(hit,command==='copy_snippet'?'copy':'insert'),error);
+  assert.equal(panel.filling,null);
+  assert.equal(document.querySelector('#fill-view').hidden,true);
+  assert.equal(document.querySelector('#search-view').hidden,false);
+  panel.invoke=original;
+  panel.query.value='next';panel.query.dispatchEvent(new f.dom.window.Event('input'));
+  f.pending[0].resolve([Fixture.hit('next')]);await panel.searchTask;
+  panel.query.dispatchEvent(new f.dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.calls.findLast(call=>call.name==='insert').args.hit.id,'next');
+ }finally{f.dom.window.close();}
+});
+
+test('failed prompted insertion preserves the visible form and its answers',async()=>{
+ const f=await Fixture.create();try{
+  const document=f.dom.window.document;
+  const original=f.panel.invoke;
+  f.panel.invoke=(name,args)=>{
+   if(name==='prepare_template')return {fields:['name'],template:{variables:{name:{label:'Name',default:'Ada'}}},steps:[]};
+   if(name==='insert')throw Error('Try again');
+   return original(name,args);
+  };
+  const hit=Fixture.hit('template');
+  await f.panel.start(hit,'insert');
+  const input=document.querySelector('#fill-name');input.value='Edited';
+  await assert.rejects(f.panel.commit(),/Try again/);
+  assert.equal(f.panel.filling,hit);
+  assert.equal(document.querySelector('#fill-view').hidden,false);
+  assert.equal(document.querySelector('#fill-name'),input);assert.equal(input.value,'Edited');
+ }finally{f.dom.window.close();}
+});
+
+test('a stale fill preview failure leaves the latest preview and notifications alone',async()=>{
+ const f=await Fixture.create();try{
+  const document=f.dom.window.document;
+  const original=f.panel.invoke;
+  const failed=Promise.withResolvers();
+  f.panel.invoke=(name,args)=>{
+   if(name==='prepare_template'){
+    if(args.values?.name==='Old')return failed.promise;
+    return {fields:['name'],template:{variables:{name:{label:'Name',default:'Ada'}}},steps:[{kind:'text',text:args.values?.name||'Ada'}]};
+   }
+   return original(name,args);
+  };
+  await f.panel.start(Fixture.hit('template'),'insert');
+  const input=document.querySelector('#fill-name');input.value='Old';
+  const stale=f.panel.previewFill();
+  input.value='New';await f.panel.previewFill();
+  failed.reject(Error('Stale failure'));await stale;
+  assert.equal(document.querySelector('#fill-preview').textContent,'New');
+  assert.equal(f.calls.some(call=>call.name==='notify'&&call.args.message==='Stale failure'),false);
+ }finally{f.dom.window.close();}
+});
+
 test('regional sign-in uses the chosen origin and restores saved custom origins', async () => {
  const f = await Fixture.create();
  try {
@@ -581,4 +793,170 @@ test('regional sign-in uses the chosen origin and restores saved custom origins'
   assert.equal(custom.disabled, false);
   assert.equal(custom.value, 'invalid');
  } finally { f.dom.window.close(); }
+});
+
+for (const mode of ['copy', 'insert']) test('cancel during preparation discards the pending ' + mode, async () => {
+ const f = await Fixture.create();
+ try {
+  const original = f.panel.invoke;
+  let finish;
+  f.panel.invoke = (name, args) => name === 'prepare_template' ? new Promise(resolve => { finish = resolve; }) : original(name, args);
+  const preparing = f.panel.start(Fixture.hit('cancelled'), mode);
+  f.panel.cancel();
+  finish({ fields: [] });
+  await preparing;
+  assert.equal(f.panel.filling, null);
+  assert.equal(f.calls.some(call => ['copy_snippet', 'insert'].includes(call.name)), false);
+ } finally { f.dom.window.close(); }
+});
+
+for (const mode of ['copy', 'insert']) test('native dismissal invalidates pending ' + mode + ' and reopening uses a new generation', async () => {
+ const f = await Fixture.create();
+ try {
+  f.panel.generation=10; const original=f.panel.invoke; let finish;
+  f.panel.invoke=(name,args)=>name==='prepare_template'?new Promise(resolve=>{finish=resolve;}):original(name,args);
+  const pending=f.panel.start(Fixture.hit('first'),mode);
+  f.callbacks['panel-dismissed']({payload:11});
+  finish({fields:[]}); await pending;
+  assert.equal(f.calls.some(call=>['copy_snippet','insert'].includes(call.name)),false);
+  f.panel.invoke=original; f.panel.generation=12;
+  await f.panel.start(Fixture.hit('second'),mode);
+  assert.equal(f.calls.findLast(call=>call.name===(mode==='copy'?'copy_snippet':'insert')).args.generation,12);
+  f.callbacks['panel-dismissed']({payload:11}); assert.equal(f.panel.generation,12);
+ } finally { f.dom.window.close(); }
+});
+
+test('cancel during opening cannot start stale prompt and newer prompt is not blocked by old preparation', async () => {
+ const f=await Fixture.create();
+ try {
+  const original=f.panel.invoke; let firstSettings; let firstPrepare;
+  f.panel.invoke=(name,args)=>{if(name==='set_settings_view'&&!firstSettings)return new Promise(resolve=>{firstSettings=resolve;});return original(name,args);};
+  const opening=f.panel.open({generation:1,theme:{},prompt:Fixture.hit('old')}); await new Promise(resolve=>setImmediate(resolve));
+  f.panel.cancel(); firstSettings(); await opening;
+  assert.equal(f.calls.some(call=>call.name==='prepare_template'),false);
+  f.panel.invoke=(name,args)=>name==='prepare_template'&&args.hit.id==='old'?new Promise(resolve=>{firstPrepare=resolve;}):original(name,args);
+  const old=f.panel.start(Fixture.hit('old'),'insert');
+  await f.panel.open({generation:3,theme:{},prompt:Fixture.hit('new')});
+  assert.equal(f.calls.some(call=>call.name==='insert'&&call.args.hit.id==='new'),true);
+  firstPrepare({fields:[]});await old;
+  assert.equal(f.calls.some(call=>call.name==='insert'&&call.args.hit.id==='old'),false);
+ } finally { f.dom.window.close(); }
+});
+
+test('sync reruns the current query, removes revoked hits and preserves the selected row',async()=>{
+ const f=await Fixture.create();try{
+  const {panel,callbacks,pending}=f;
+  panel.query.value='example';panel.query.focus();
+  panel.rows=[Fixture.hit('revoked'),Fixture.hit('retained')];panel.index=1;panel.render();panel.list.scrollTop=14;
+  const selected=panel.list.children[1];
+  const refresh=callbacks['sync-notice']({payload:{running:false}});
+  assert.equal(pending[0].query,'example');
+  assert.equal(panel.list.style.visibility,'');
+  pending[0].resolve([{...Fixture.hit('retained'),preview:'New content'},Fixture.hit('new')]);
+  await refresh;
+  assert.equal(panel.list.children[0],selected);
+  assert.equal(panel.index,0);
+  assert.equal(panel.list.scrollTop,14);
+  assert.equal(f.dom.window.document.activeElement,panel.query);
+  assert.equal(selected.querySelector('.result-preview').textContent,'New content');
+  assert.equal(panel.list.querySelector('[data-key="one:revoked"]'),null);
+  const second=callbacks['sync-notice']({payload:{running:false}});
+  panel.query.value='replacement';panel.query.dispatchEvent(new f.dom.window.Event('input'));
+  pending[1].resolve([Fixture.hit('stale')]);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(pending[2].query,'replacement');
+  pending[2].resolve([]);await second;
+  assert.equal(panel.rows.length,0);
+  assert.equal(panel.list.children.length,0);
+ }finally{f.dom.window.close();}
+});
+
+test('refresh during a pending copy cannot substitute a different search result',async()=>{
+ const f=await Fixture.create();try{
+  const {panel,callbacks,pending,calls}=f;
+  panel.query.value='example';panel.rows=[Fixture.hit('old')];panel.render();
+  const refresh=callbacks['sync-notice']({payload:{running:false}});
+  panel.copy();
+  pending[0].resolve([Fixture.hit('different')]);
+  await refresh;
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(calls.find(call=>call.name==='prepare_template').args.hit.id,'old');
+  assert.equal(calls.find(call=>call.name==='copy_snippet').args.hit.id,'old');
+ }finally{f.dom.window.close();}
+});
+
+test('copy, cancellation and failed exports keep image Recovery protected until the bundle is saved',async()=>{
+ const f=await Fixture.create();try{
+  const item={id:'recovered',has_images:true,preserved:false,data:{item:{value:{content:{markdown:'![Image](typerelay-asset:abc)',assets:['abc']}}}}};
+  const {document,navigator}=f.dom.window;
+  let copied;
+  Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
+  const original=f.panel.invoke;
+  const outcomes=[false,Error('Unable to write'),true];
+  f.panel.invoke=async(name,args)=>{
+   if(name==='recovery')return [structuredClone(item)];
+   if(name==='export_recovery'){
+    assert.equal(args.id,item.id);
+    const result=outcomes.shift();
+    if(result instanceof Error)throw result;
+    return result;
+   }
+   return original(name,args);
+  };
+  await f.panel.refreshRecovery();
+  const node=document.querySelector('#sync-recovery article');
+  const dismiss=node.querySelector('.recovery-dismiss');
+  const save=node.querySelector('.recovery-export');
+  assert.equal(node.querySelector('.recovery-warning').hidden,false);
+  assert.equal(dismiss.disabled,true);
+  assert.equal(save.hidden,false);
+  await node.querySelector('.recovery-copy').onclick();
+  assert.equal(copied,item.data.item.value.content.markdown);
+  assert.equal(dismiss.disabled,true);
+  await save.onclick();assert.equal(dismiss.disabled,true);
+  await save.onclick();assert.equal(dismiss.disabled,true);assert.equal(save.disabled,false);
+  assert.equal(f.calls.some(call=>call.name==='dismiss_recovery'),false);
+  await save.onclick();assert.equal(dismiss.disabled,false);
+  item.preserved=true;
+  await f.panel.refreshRecovery();assert.equal(dismiss.disabled,false);
+  await dismiss.onclick();assert.equal(node.isConnected,false);
+  assert.equal(f.calls.findLast(call=>call.name==='dismiss_recovery').args.id,item.id);
+ }finally{f.dom.window.close();}
+});
+
+test('manual and background sync update blank search after the first and last snippet',async()=>{
+ const f=await Fixture.create();try{
+  const {panel,callbacks}=f;
+  const empty=f.dom.window.document.querySelector('#empty-state');
+  let snippets=0;
+  const original=panel.invoke;
+  panel.invoke=async(name,args)=>name==='libraries'?[{id:'mine',name:'Mine',snippets}]:original(name,args);
+  panel.query.focus();
+  await callbacks['sync-notice']({payload:{running:false}});
+  assert.equal(empty.hidden,false);
+  snippets=1;
+  await callbacks['background-sync']();
+  assert.equal(empty.hidden,true);
+  snippets=0;
+  await callbacks['background-sync']();
+  assert.equal(empty.hidden,false);
+  assert.equal(f.dom.window.document.activeElement,panel.query);
+  assert.equal(f.pending.length,0);
+ }finally{f.dom.window.close();}
+});
+
+test('background sync refreshes open results without ending an explicit sync',async()=>{
+ const f=await Fixture.create();try{
+  const {panel,callbacks,pending}=f;
+  panel.connection('connected');
+  panel.query.value='example';panel.rows=[Fixture.hit('old')];panel.render();panel.query.focus();
+  callbacks['sync-notice']({payload:{running:true}});
+  const refresh=callbacks['background-sync']();
+  assert.equal(pending[0].query,'example');
+  pending[0].resolve([]);await refresh;
+  assert.equal(panel.rows.length,0);
+  assert.equal(panel.syncRunning,true);
+  assert.equal(f.dom.window.document.querySelector('#sync').disabled,true);
+  assert.equal(f.dom.window.document.activeElement,panel.query);
+ }finally{f.dom.window.close();}
 });

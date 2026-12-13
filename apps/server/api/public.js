@@ -7,7 +7,7 @@ import { Security } from '../services/security.js';
 import { Support, Yaml } from '../services/support.js';
 import { Libraries } from '../services/libraries.js';
 import { Team } from '../services/team.js';
-import { Integration, IntegrationToken, ApiAudit, Member, Account, Device, Conflict, Operation, OAuthClient } from '../model/index.js';
+import { mongoose, Integration, IntegrationToken, ApiAudit, Library, Snippet, Device, Conflict, OAuthClient } from '../model/index.js';
 import { operations } from './catalog.js';
 import { Billing } from '../services/billing.js';
 import { ApiRateLimit } from '../rate_limit.js';
@@ -20,21 +20,84 @@ export class PublicApi {
 	static clean(value, raw = false) {
 		if (value == null || typeof value !== 'object') return value;
 		if (value instanceof Date) return value.toISOString();
-		if (value._bsontype === 'ObjectId') return String(value);
+		if (value._bsontype === 'ObjectId' && typeof value.toHexString === 'function') return String(value);
 		if (Array.isArray(value)) return value.map(item => PublicApi.clean(item, raw));
+		if (raw) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, PublicApi.clean(item, true)]));
 		const result = {};
 		for (const [key, item] of Object.entries(value)) {
-			if (!raw && (['__v', 'records', 'replace', 'purge_readers', 'hash', 'refresh', 'api_scope'].includes(key) || (key === 'snippets' && value.creator))) continue;
-			if (key === '_id') { if (!value.id) result.id = String(item); } else result[key] = PublicApi.clean(item, raw || PublicApi.userKeys.includes(key));
+			if (['__v', 'records', 'replace', 'purge_readers', 'hash', 'refresh', 'api_scope'].includes(key) || (key === 'snippets' && value.creator)) continue;
+			if (key === '_id') { if (!value.id) result.id = String(item); } else result[key] = PublicApi.clean(item, PublicApi.userKeys.includes(key));
 		}
 		return result;
 	}
-	static page(rows, query) {
+	static pageLimit(query) {
 		const limit = Number(query.limit || 50);
 		Support.assert(Number.isInteger(limit) && limit >= 1 && limit <= 100, 'Limit must be 1–100');
-		const sorted = rows.map(row => PublicApi.clean(row)).sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
-		const rest = sorted.filter(row => !query.cursor || String(row.id) > String(query.cursor));
-		return { items: rest.slice(0, limit), next_cursor: rest.length > limit ? String(rest[limit - 1].id) : null };
+		return limit;
+	}
+	static page(rows, query, key = row => String(row.id ?? row._id)) {
+		const limit = PublicApi.pageLimit(query);
+		const rest = rows.filter(row => !query.cursor || key(row) > String(query.cursor)).sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+		return { items: rest.slice(0, limit), next_cursor: rest.length > limit ? key(rest[limit - 1]) : null };
+	}
+	static libraryFilter(ctx) {
+		const shared = Support.admin(ctx) ? { shared: true } : { shared: true, $or: [{ members: ctx.user }, { groups: { $in: ctx.groups } }] };
+		return { account: ctx.account, state: 'active', $or: [{ creator: ctx.user }, shared] };
+	}
+	static async search(ctx, query) {
+		const text = Support.text(query.q, 200).toLowerCase();
+		const limit = PublicApi.pageLimit(query);
+		const libraries = await Library.find(PublicApi.libraryFilter(ctx)).select('name shared').lean();
+		const visible = new Map(libraries.map(library => [String(library._id), library]));
+		const personal = await Libraries.personalMap(ctx);
+		const filter = { account: ctx.account, library: { $in: libraries.map(library => library._id) }, state: 'active' };
+		if (query.cursor) filter.id = { $gt: String(query.cursor) };
+		// Scan in cursor order. Only render the returned page, even for a very broad match.
+		const rows = [];
+		let next_cursor = null;
+		const cursor = Snippet.find(filter).sort({ id: 1 }).lean().cursor();
+		try {
+			for await (const row of cursor) {
+				const library = visible.get(String(row.library));
+				const override = library.shared ? personal.get(row.id)?.trigger : null;
+				if (![override, row.trigger, row.title, row.content.markdown ?? row.content.text].some(value => value?.toLowerCase().includes(text))) continue;
+				if (rows.length === limit) { next_cursor = rows.at(-1).id; break; }
+				rows.push(row);
+			}
+		} finally { await cursor.close(); }
+		const html = rows.length ? await Libraries.richHtml(rows) : [];
+		const items = rows.map((row, index) => ({ ...Libraries.entry(row, html[index]), library_name: visible.get(String(row.library)).name }));
+		const groups = Map.groupBy(items, item => String(item.library));
+		await Libraries.personalize(ctx, Array.from(groups, ([id, snippets]) => ({ shared: visible.get(id).shared, snippets })), null, personal);
+		return { items, next_cursor };
+	}
+	static async conflicts(ctx, query) {
+		const limit = PublicApi.pageLimit(query);
+		return mongoose.connection.transaction(async session => {
+			const actor = await Support.context(ctx.user, ctx.account, session);
+			const libraries = await Libraries.editable(actor, session);
+			const revisions = new Map(libraries.map(library => [String(library._id), library.revision]));
+			const filter = { account: ctx.account, library: { $in: libraries.map(library => library._id) }, resolved: false };
+			if (query.cursor) filter._id = { $gt: Support.id(query.cursor) };
+			const rows = await Conflict.find(filter).select('-server').sort({ _id: 1 }).limit(limit + 1).session(session).read('primary').lean();
+			const items = rows.slice(0, limit);
+			const records = await Snippet.find({ account: ctx.account, library: filter.library, id: { $in: items.map(item => item.snippet) }, state: { $ne: 'purged' } }).select('id account library title trigger content position revision state -_id').session(session).read('primary').lean();
+			const current = new Map(records.map(record => [record.id, record]));
+			for (const item of items) {
+				const record = current.get(item.snippet);
+				item.server = record && Support.equal(record.library, item.library) ? Libraries.entry(record) : null;
+				// Older desktop migrations sent a YAML match instead of a content envelope.
+				if (typeof item.base?.replace === 'string' && !item.base.content) {
+					try { item.base = Libraries.value(item.base); }
+					catch (error) {
+						if (!(error.status >= 400 && error.status < 500)) throw error;
+						item.base = { content: { version: 1, type: 'plain_text', text: item.base.replace } };
+					}
+				}
+				item.base_revision = revisions.get(String(item.library));
+			}
+			return { items, next_cursor: rows.length > limit ? String(items.at(-1)._id) : null };
+		}, { readConcern: { level: 'snapshot' } });
 	}
 	static async mount(app, authLimit, tokenLimit = authLimit) {
 		const validators = new Map(operations.filter(operation => operation.method !== 'get').map(operation => [operation.id, new Ajv({ strict: false }).compile(ApiSchema.body(operation))]));
@@ -52,8 +115,7 @@ export class PublicApi {
 			const { client, scopes } = await Auth.integrationRequest(req.query);
 			if (!req.session.user) return Security.login(req, res, { accountId: client.account, returnTo: req.originalUrl });
 			res.setHeader('Content-Security-Policy', String(res.getHeader('Content-Security-Policy') || '').replace("form-action 'self'", "form-action 'self' " + new URL(req.query.redirect_uri).origin));
-			const members = await Member.find({ user: req.session.user }).lean();
-			const accounts = (await Account.find({ _id: { $in: members.map(member => member.account) } }).lean()).filter(account => (!req.boundAccount || String(account._id) === req.boundAccount) && (!req.session.sso || String(account._id) === req.session.sso.account) && (!client.account || Support.equal(client.account, account._id)) && Billing.entitlements(account).capabilities.api);
+			const accounts = (await Support.availableAccounts(req)).filter(account => (!req.boundAccount || Support.equal(account._id, req.boundAccount)) && (!client.account || Support.equal(client.account, account._id)) && Billing.entitlements(account).capabilities.api);
 			Support.assert(accounts.length, 'API and MCP access require Pro or Team', 403);
 			res.render('integration-authorize', { client, scopes, request: req.query, accounts });
 		});
@@ -82,7 +144,11 @@ export class PublicApi {
 		app.post('/api/v3/assets/remote', async (req, res) => { Auth.requireScope(req.ctx, 'content:write'); res.json(await Assets.remote(req.ctx, req.body.url)); });
 		app.post('/api/v3/assets/:id/refresh', async (req, res) => { Auth.requireScope(req.ctx, 'content:write'); const asset = await Assets.get(req.ctx, req.params.id); Support.assert(asset.source_urls?.length, 'Asset has no remote source', 409); res.json(await Assets.remote(req.ctx, asset.source_urls.at(-1))); });
 		app.get('/api/v3/libraries/:id/export-bundle', async (req, res) => { Auth.requireScope(req.ctx, 'content:read'); const bundle = await Bundles.export(req.ctx, req.params.id); res.set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="${bundle.name}"`, 'Content-Length': String(bundle.bytes.length) }).send(bundle.bytes); });
-		app.post('/api/v3/imports/bundle', express.raw({ type: ['application/zip', 'application/octet-stream'], limit: '16mb' }), async (req, res) => { Auth.requireScope(req.ctx, 'content:write'); const operation = String(req.headers['x-operation-id'] || ''); const bundle = await Bundles.import(req.ctx, req.body); const result = await Libraries.mutate(req.ctx, operation, { bundle: Support.hash(req.body) }, async (ctx, session) => ({ library: await Libraries.create(ctx, bundle, session), api_scope: 'content:write' }), { input: bundle }); res.json(PublicApi.clean(result)); });
+		app.post('/api/v3/imports/bundle', express.raw({ type: ['application/zip', 'application/octet-stream'], limit: '16mb' }), async (req, res) => {
+			const apiScope = 'content:write';
+			Auth.requireScope(req.ctx, apiScope);
+			res.json(PublicApi.clean(await Bundles.import(req.ctx, String(req.headers['x-operation-id'] || ''), req.body, { apiScope, authorize: (ctx, session) => PublicApi.assertMutationGrant(req.ctx, ctx, apiScope, session) })));
+		});
 		for (const operation of operations) app[operation.method]('/api/v3' + operation.path, async (req, res) => {
 			// Plain TTL insert: fencing would bump activity_sequence on every read and conflict with real edits.
 			res.on('finish', () => ApiAudit.create({ account: req.ctx.account, user: req.ctx.user, credential: req.ctx.credential, operation: operation.id, status: res.statusCode, expires: new Date(Date.now() + 90 * 86400000) }).catch(error => console.error('API audit write failed: ' + error.message)));
@@ -91,14 +157,13 @@ export class PublicApi {
 			if (operation.scope === 'sharing:write') Billing.assertTeam(req.ctx, 'sharing');
 			const validate = validators.get(operation.id);
 			Support.assert(!validate || validate(req.body), 'Invalid request: ' + (validate?.errors?.map(error => error.instancePath + " " + error.message).join('; ') || 'body required'));
-			const result = operation.mutation ? await Libraries.mutate(req.ctx, req.body.operation_id, { operation: operation.id, params: req.params, body: req.body }, async (ctx, session) => {
-				// Recheck grant revocation/scopes inside the same write transaction.
-				const grant = await Integration.findOne({ _id: req.ctx.credential, revoked: false, $or: [{ expires: { $gt: new Date() } }, { kind: 'pat', expires: { $type: 'null' } }] }).session(session).read('primary').lean();
-				Support.assert(grant?.scopes.includes(operation.scope), 'Integration revoked or scope removed', 403);
-				return { ...await PublicApi.run(operation.id, ctx, req.params, req.body, req.query, session), api_scope: operation.scope };
-			}) : await PublicApi.run(operation.id, req.ctx, req.params, req.body, req.query);
+			const result = operation.mutation ? await Libraries.mutate(req.ctx, req.body.operation_id, { operation: operation.id, params: req.params, body: req.body }, async (ctx, session) => ({ ...await PublicApi.run(operation.id, ctx, req.params, req.body, req.query, session), api_scope: operation.scope }), { authorize: (ctx, session) => PublicApi.assertMutationGrant(req.ctx, ctx, operation.scope, session) }) : await PublicApi.run(operation.id, req.ctx, req.params, req.body, req.query);
 			res.json(PublicApi.clean(result));
 		});
+	}
+	static async assertMutationGrant(requested, ctx, scope, session) {
+		const grant = await Integration.findOne({ _id: requested.credential, account: ctx.account, user: ctx.user, revoked: false, $or: [{ expires: { $gt: new Date() } }, { kind: 'pat', expires: { $type: 'null' } }] }).session(session).read('primary').select('scopes').lean();
+		Support.assert(grant?.scopes?.includes(scope), 'Integration revoked or scope removed', 403);
 	}
 	static mountSettings(app) {
 		app.use(['/api/v2/access-tokens', '/api/v2/oauth'], async (req, res, next) => { if (req.method !== 'GET') await Security.assertConfirmed(req.ctx.user, 'creating API credentials'); res.set('Cache-Control', 'no-store'); next(); });
@@ -125,50 +190,71 @@ export class PublicApi {
 		app.post('/api/v2/oauth/clients', async (req, res) => {
 			const client = await Auth.createOAuthClient(req.ctx, req.body); res.status(201).json({ id: client.id, html: Support.render('./views/ajax/oauth-client.pug', { client }), ...(client.client_secret ? { secret_html: Support.render('./views/ajax/oauth-client-secret.pug', { secret: client.client_secret }) } : {}) });
 		});
-		app.delete('/api/v2/oauth/clients/:id', async (req, res) => {
-			Support.assert(Support.admin(req.ctx), 'Owner or admin access required', 403);
-			const client = await OAuthClient.findOneAndDelete({ _id: Support.id(req.params.id), account: req.ctx.account, registration_source: 'manual' }).lean(); Support.assert(client, 'OAuth client not found', 404);
-			const grants = await Integration.find({ account: req.ctx.account, client: client.client_id, kind: 'oauth', revoked: false }).select('_id').lean(); const ids = grants.map(grant => grant._id);
-			await Integration.updateMany({ _id: { $in: ids } }, { $set: { revoked: true } }); if (ids.length) await IntegrationToken.deleteMany({ grant: { $in: ids } }); res.json({ deleted: req.params.id });
-		});
+		app.delete('/api/v2/oauth/clients/:id', async (req, res) => res.json(await Auth.deleteOAuthClient(req.ctx, req.params.id)));
 	}
 	static async run(operation, ctx, params, body, query, session) {
 		const id = params.id;
 		switch (operation) {
 			case 'get_identity': return { user: ctx.user, account: ctx.account, scopes: ctx.scopes };
-			case 'list_libraries': return PublicApi.page(await Libraries.list(ctx), query);
-			case 'get_library': return Libraries.view(ctx, await Libraries.get(ctx, id));
+			case 'list_libraries': {
+				const limit = PublicApi.pageLimit(query);
+				const filter = PublicApi.libraryFilter(ctx);
+				if (query.cursor) filter._id = { $gt: Support.id(query.cursor) };
+				const rows = await Library.find(filter).sort({ _id: 1 }).limit(limit + 1).lean();
+				const items = rows.slice(0, limit).map(library => Libraries.view(ctx, library));
+				return { items, next_cursor: rows.length > limit ? items.at(-1)._id : null };
+			}
+			case 'get_library': {
+				const library = await Libraries.raw(ctx, id);
+				Support.assert(library.state === 'active', 'Library not found', 404);
+				return Libraries.view(ctx, library);
+			}
 			case 'create_library': return { library: await Libraries.create(ctx, body, session) };
 			case 'update_library': return Libraries.settings(ctx, id, body, session);
-			case 'list_snippets': return PublicApi.page((await Libraries.get(ctx, id)).snippets, query);
-			case 'get_snippet': { const snippet = (await Libraries.get(ctx, id)).snippets.find(item => item.id === params.snippet); Support.assert(snippet, 'Snippet not found', 404); return snippet; }
+			case 'list_snippets':
+			case 'get_snippet': {
+				const library = await Libraries.raw(ctx, id);
+				Support.assert(library.state === 'active', 'Library not found', 404);
+				const single = operation === 'get_snippet';
+				const limit = single ? 1 : PublicApi.pageLimit(query);
+				const filter = { library: library._id, state: 'active' };
+				if (single) filter.id = params.snippet;
+				else if (query.cursor) filter.id = { $gt: String(query.cursor) };
+				const rows = await Snippet.find(filter).sort({ id: 1 }).limit(single ? 1 : limit + 1).lean();
+				const hasMore = rows.length > limit;
+				if (hasMore) rows.pop();
+				if (single) Support.assert(rows.length, 'Snippet not found', 404);
+				if (rows.length) {
+					const html = await Libraries.richHtml(rows);
+					library.snippets = rows.map((row, index) => Libraries.entry(row, html[index]));
+					await Libraries.personalize(ctx, [library]);
+				}
+				return single ? library.snippets[0] : { items: library.snippets || [], next_cursor: hasMore ? rows.at(-1).id : null };
+			}
 			case 'create_snippet':
 			case 'update_snippet': {
 				Support.assert(Number.isInteger(body.base_revision), 'Library base_revision required');
 				const snippet = operation === 'create_snippet' ? body.id : params.snippet;
 				Support.assert(operation === 'create_snippet' || Number.isInteger(body.snippet_revision), 'snippet_revision required');
-				return Libraries.upload(ctx, id, { base_revision: body.base_revision, changes: [{ id: snippet, base_revision: operation === 'create_snippet' ? null : body.snippet_revision, base: body.base, value: body.value }] }, session);
+				return Libraries.upload(ctx, id, { base_revision: body.base_revision, destination_audience: body.destination_audience, changes: [{ id: snippet, base_revision: operation === 'create_snippet' ? null : body.snippet_revision, base: body.base, value: body.value }] }, session);
 			}
 			case 'batch_snippets': return Libraries.batch(ctx, body, session);
-			case 'search_snippets': {
-				const text = Support.text(query.q, 200).toLowerCase();
-				const items = (await Libraries.list(ctx)).flatMap(library => library.snippets.filter(snippet => [snippet.trigger, snippet.title, snippet.content.text].some(value => value?.toLowerCase().includes(text))).map(snippet => ({ ...snippet, library_name: library.name })));
-				return PublicApi.page(items, query);
-			}
-			case 'get_asset_metadata': return Assets.metadata(await Assets.get(ctx, id));
+			case 'search_snippets': return PublicApi.search(ctx, query);
+			case 'get_asset_metadata': return Assets.get(ctx, id);
 			case 'export_library': return Yaml.export((await Libraries.get(ctx, id)).snippets.map(Libraries.exportEntry));
 			case 'preview_import': return Libraries.previewImport(params.format, body);
 			case 'commit_import': return Libraries.commitImport(ctx, params.format, body, session);
-			case 'list_trash': return PublicApi.page(await Libraries.trash(ctx), query);
+			case 'list_trash': {
+				// ! sorts before all ID characters. Older cursors consumed every type for the given ID.
+				const cursor = query.cursor && !String(query.cursor).includes('!') ? query.cursor + '!snippet' : query.cursor;
+				return PublicApi.page(await Libraries.trash(ctx), { ...query, cursor }, row => row.id + '!' + row.type);
+			}
 			case 'change_trash': Support.assert(['trash', 'restore'].includes(body.action), 'Use the purge endpoint for permanent deletion'); return Libraries.trashAction(ctx, body.target, body.action, session);
 			case 'purge_item': return Libraries.trashAction(ctx, body.target, 'purge', session);
 			case 'empty_trash': return Libraries.empty(ctx, body.targets, session);
-			case 'list_conflicts': {
-				const libraries = (await Libraries.list(ctx)).filter(library => library.permissions.edit);
-				return PublicApi.page(await Conflict.find({ account: ctx.account, library: { $in: libraries.map(library => library._id) }, resolved: false }).lean(), query);
-			}
+			case 'list_conflicts': return PublicApi.conflicts(ctx, query);
 			case 'resolve_conflict': return Libraries.resolve(ctx, id, body, session);
-			case 'get_operation': { const prior = await Operation.findOne({ account: ctx.account, user: ctx.user, operation: id }).lean(); if (prior) Auth.requireScope(ctx, prior.result.api_scope || 'internal:receipt'); return prior ? { found: true, ...await Libraries.receipt(ctx, prior.result) } : { found: false }; }
+			case 'get_operation': { const prior = await Libraries.operation(ctx, id); if (prior) Auth.requireScope(ctx, prior.result.api_scope || 'internal:receipt'); return prior ? { found: true, ...await Libraries.receipt(ctx, prior.result) } : { found: false }; }
 			case 'get_team': return Team.list(ctx);
 			case 'create_group': return Team.group(ctx, null, body, session);
 			case 'update_group': return Team.group(ctx, id, body, session);

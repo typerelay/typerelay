@@ -17,6 +17,7 @@ if kind === 'library'
 	label.form-label.fw-bold(for="name") Library name
 	input#name.form-control.form-control-sm.mb-4(name="name" value=library ? library.name : '' required maxlength="100")
 	if library
+		input(type="hidden" name="base_revision" value=library.revision)
 		if ctx.entitlements.capabilities.sharing
 			.form-check.d-flex.align-items-center.ps-0.mb-4
 				input#shared.form-check-input.m-0(type="checkbox" name="shared" checked=library.shared)
@@ -35,7 +36,7 @@ if kind === 'library'
 					option(value=group._id selected=library.groups.map(String).includes(String(group._id)))= group.name
 		else if library.shared
 			.alert.alert-warning Sharing is disabled. Saving this library removes its stored sharing grants.
-		button.btn.btn-outline-danger.btn-sm(type="button" data-delete-library=library._id) Move library to Trash
+		button.btn.btn-outline-danger.btn-sm(type="button" data-delete-library=library._id data-revision=library.revision) Move library to Trash
 	else
 		button.btn.btn-outline-secondary.btn-sm.mb-3(type="button" data-bs-toggle="collapse" data-bs-target="#library-import" aria-expanded="false" aria-controls="library-import") Import YAML (optional)
 		#library-import.collapse
@@ -50,7 +51,7 @@ if kind === 'move'
 	label.form-label.fw-bold(for="destination-library") Destination library
 	select#destination-library.form-select.form-select-sm.mb-4(name="destination_library" required disabled=!destinations.length)
 		each destination in destinations
-			option(value=destination._id)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
+			option(value=destination._id data-audience=destination.audience)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
 	if !destinations.length
 		p.text-muted No other editable libraries are available.
 	p.text-muted Moved snippets inherit the destination library’s sharing and editing permissions.
@@ -58,7 +59,12 @@ if kind === 'snippet' || kind === 'conflict'
 	- const aiAuthorCompact = kind === 'snippet' && !snippet
 	if aiAuthorCompact
 		include ai-author
-	div(class=aiAuthorCompact ? 'card card-body' : '')
+	fieldset(id=kind === 'conflict' ? 'merge-fields' : undefined class=aiAuthorCompact ? 'card card-body' : '')
+		if kind === 'snippet'
+			input(type="hidden" name="library_revision" value=library.revision)
+			input(type="hidden" name="library_audience" value=library.audience)
+			if snippet
+				input(type="hidden" name="snippet_base" value=JSON.stringify({ id: snippet.id, revision: snippet.revision, title: snippet.title, trigger: snippet.trigger, content: snippet.content }))
 		.row.align-items-center.g-0
 			.col-md-4
 				label.form-label.snippet-label(for="trigger")= library && library.shared ? 'Shared abbreviation' : 'Abbreviation'
@@ -76,7 +82,7 @@ if kind === 'snippet' || kind === 'conflict'
 					option(value="rich_text" selected=snippet && (snippet.content && snippet.content.type) === 'rich_text') Rich text
 		label.form-label.snippet-label(for="replace") Expansion
 		include template-editor
-		textarea#replace.form-control.form-control-sm.mb-4(name="replace" rows="8")= '\n' + (snippet ? snippet.replace : '')
+		textarea#replace.form-control.form-control-sm.mb-4(name="replace" rows="8" data-original-type=snippet && snippet.content && snippet.content.type)= '\n' + (snippet ? snippet.replace : '')
 		include rich-editor
 		if kind === 'snippet' && snippet
 			include ai-author
@@ -105,18 +111,19 @@ if kind === 'snippet' || kind === 'conflict'
 				select#destination-library.form-select.form-select-sm.mb-3(name="destination_library" disabled=!library.permissions.edit)
 					option(value=library._id selected)= library.name + (library.shared ? ' · Shared' : ' · Personal')
 					each destination in destinations
-						option(value=destination._id)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
+						option(value=destination._id data-audience=destination.audience)= destination.name + (destination.shared ? ' · Shared' : ' · Personal')
 				p.small.text-muted.mb-0 Changing the library moves this snippet when you save. Destination sharing permissions apply.
-		if kind === 'conflict'
-			label.form-label.fw-bold(for="choice") Resolution
-			select#choice.form-select.form-select-sm(name="choice")
-				option(value="merged") Use fields above
-				option(value="local") Use local version (including deletion)
-				option(value="server") Keep current server version
-			h3.h6.mt-3.fw-bold Local version
-			pre= JSON.stringify(conflict.local, null, 2)
-			h3.h6.fw-bold Current server version
-			pre= JSON.stringify(current, null, 2)
+	if kind === 'conflict'
+		input(type="hidden" name="base_revision" value=library.revision)
+		label.form-label.fw-bold(for="choice") Resolution
+		select#choice.form-select.form-select-sm(name="choice")
+			option(value="merged") Use fields above
+			option(value="local") Use local version (including deletion)
+			option(value="server") Keep current server version
+		h3.h6.mt-3.fw-bold Local version
+		pre= JSON.stringify(conflict.local, null, 2)
+		h3.h6.fw-bold Current server version
+		pre= JSON.stringify(current, null, 2)
 if kind === 'snippetslab' || kind === 'import'
 	label.form-label.fw-bold(for="import-file")= importFormat.name + ' export'
 	.input-group.input-group-sm.mb-3

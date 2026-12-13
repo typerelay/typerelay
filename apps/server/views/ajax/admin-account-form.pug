@@ -1,6 +1,8 @@
 form(data-admin-account=(account && account.id) || '')
 	if account
 		input(type="hidden" name="revision" value=account.revision)
+		if account.owner
+			input(type="hidden" name="owner_version" value=account.owner_version)
 		p.text-muted Account ID: #{account.id}
 		.row.mb-5
 			each value, key in account.usage

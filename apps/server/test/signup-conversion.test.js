@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import session from 'express-session';
 import MongoStore from 'connect-mongo';
+import { Libraries } from '../services/libraries.js';
 import { Auth } from '../services/auth.js';
 import { Billing } from '../services/billing.js';
 import { Helpmonks } from '../services/helpmonks.js';
@@ -68,6 +69,7 @@ before(async () => {
 	mock.method(Account, 'updateOne', async (query, update) => { for (const [key, value] of Object.entries(update.$set)) { const field = key.replace('acquisition.', ''); if (!Fixture.account.acquisition[field]) Fixture.account.acquisition[field] = value; } });
 	mock.method(User, 'exists', () => Fixture.thenable(Fixture.user ? { _id: Fixture.user._id } : null));
 	mock.method(User, 'findOneAndUpdate', (filter, update) => { if (update.$unset?.email_confirm_by && Fixture.user) Fixture.user.email_confirm_by = undefined; return Fixture.query(Fixture.user); });
+	mock.method(Ticket, 'updateOne', async () => ({ matchedCount: 1 }));
 	mock.method(Ticket, 'exists', () => Fixture.thenable(null));
 	mock.method(Ticket, 'deleteMany', async () => ({}));
 	mock.method(Member, 'findOne', () => Fixture.query(Fixture.owner ? { account: 'synthetic-account', user: Fixture.user?._id, role: 'owner' } : null));
@@ -187,4 +189,26 @@ test('conversion script dispatches an opaque ID and never blocks navigation on G
 		assert.deepEqual(redirects, [link.href]);
 		timer(); event[2].event_callback(); assert.equal(redirects.length, 1);
 	}
+});
+
+test('the library view checks access and personalizes a trashed library once', async t => {
+	const { Server } = await import('../app.js');
+	const route = Fixture.server.listeners('request')[0].router.stack.find(layer => layer.route?.path === '/api/v2/library-view/:id').route;
+	const raw = t.mock.method(Libraries, 'raw', async () => ({ _id: 'library', state: 'deleted', creator: 'user' }));
+	t.mock.method(Libraries, 'hydrate', async library => ({ ...library, snippets: [] }));
+	const personalize = t.mock.method(Libraries, 'personalize', async (_, libraries) => libraries);
+	t.mock.method(Server, 'presentation', library => ({ library }));
+	await route.stack.at(-1).handle({ ctx: { user: 'user' }, params: { id: 'library' } }, { json: result => assert.equal(result.library.deleted, true) });
+	assert.equal(raw.mock.callCount(), 1);
+	assert.equal(personalize.mock.callCount(), 1);
+});
+
+test('device selection omits unavailable memberships and enforces the SSO account', async t => {
+	const { Support } = await import('../services/support.js');
+	const accounts = [{ _id: 'a' }, { _id: 'b' }, { _id: 'c', is_active: false }, { _id: 'd', deletion: { requested_at: new Date() } }, { _id: 'e' }];
+	t.mock.method(Member, 'find', () => ({ lean: () => accounts.map(row => ({ account: row._id })) }));
+	t.mock.method(Account, 'find', () => ({ select: () => ({ lean: () => accounts }) }));
+	t.mock.method(Billing, 'memberAllowed', async (_, member) => member.account !== 'e');
+	assert.deepEqual(await Support.availableAccounts({ session: {} }), accounts.slice(0, 2));
+	assert.deepEqual(await Support.availableAccounts({ session: { sso: { account: 'a' } } }), [accounts[0]]);
 });

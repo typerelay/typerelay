@@ -4,7 +4,7 @@ form.group-form.d-none(id=groupForm ? 'group-form-' + groupForm._id : 'group-cre
 	label.form-label(for=groupForm ? 'group-users-' + groupForm._id : 'group-users-new') Members
 	select.form-select.form-select-sm.mb-3(id=groupForm ? 'group-users-' + groupForm._id : 'group-users-new' name="users" multiple)
 		each member in team.members
-			option(value=member.user selected=groupForm && groupForm.users.map(String).includes(String(member.user)))= member.profile.email
+			include group-member
 	.d-flex.justify-content-between
 		button.btn.btn-outline-secondary.btn-sm(type="button" data-cancel-group) Cancel
 		button.btn.btn-primary.btn-sm(type="submit") Save

@@ -21,7 +21,9 @@ fn bundles_roundtrip_500_images_and_preserve_existing_destinations() {
     let archive = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap(); assert_eq!(archive.len(), 502);
     let target = Database::open(&root.path().join("target")).unwrap(); assert_eq!(target.import_bundle("Restored", &path).unwrap().entries.len(), 500);
     let id = entries[0]["replace"].as_str().unwrap().trim_start_matches("![](typerelay-asset:").trim_end_matches(')');
-    assert_eq!(target.asset(id).unwrap().unwrap().0["source_urls"], json!(["https://example.test/one.png","https://example.test/two.png"]));
+    let (restored, bytes) = target.asset(id).unwrap().unwrap();
+    assert_eq!(restored["source_urls"], json!([]));
+    assert_eq!(format!("{:x}", Sha256::digest(bytes)), id);
     let more: Vec<_> = (0..999).map(|i| json!({"trigger":format!("many{i}"),"type":"rich_text","replace":format!("![](typerelay-asset:{})",image(&db,i))})).collect();
     db.import("Too many", &json!({"matches":more}).to_string()).unwrap();
     let refused = root.path().join("refused.typerelay.zip"); assert!(db.export("Too many", &refused).is_err()); assert!(!refused.exists());
@@ -60,7 +62,7 @@ fn sync_only_transfers_pending_references_and_checks_each_account() {
     let root = tempfile::tempdir().unwrap(); let directory = root.path().join("data"); let db = Database::open(&directory).unwrap(); let id = image(&db, 1); let private_id = image(&db, 2);
     db.import("Private", &json!({"matches":[{"trigger":"private","type":"rich_text","replace":format!("![](typerelay-asset:{private_id})")}]}).to_string()).unwrap();
     db.import("Selected", &json!({"matches":[{"trigger":"selected","type":"rich_text","replace":format!("![](typerelay-asset:{id})")}]}).to_string()).unwrap();
-    assert!(db.pending_asset_ids().unwrap().is_empty()); db.enroll("Selected").unwrap(); assert_eq!(db.pending_asset_ids().unwrap(), vec![id.clone()]);
+    assert!(db.pending_asset_ids(db.latest_pending_seq().unwrap()).unwrap().is_empty()); db.enroll("Selected").unwrap(); assert_eq!(db.pending_asset_ids(db.latest_pending_seq().unwrap()).unwrap(), vec![id.clone()]);
     // An earlier account's uploaded flag must never suppress the current account's presence check.
     for account in ["first", "second", "present", "complete"] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let server = format!("http://{}", listener.local_addr().unwrap()); let expected = id.clone();
@@ -82,7 +84,7 @@ fn sync_only_transfers_pending_references_and_checks_each_account() {
             paths
         });
         let sync = Sync::new(root.path().join("sync-root"), directory.clone()).unwrap();
-        assert!(sync.cycle_authenticated(&mut Credentials { server, access_token:"test".into(), refresh_token:String::new(), account:Some(account.into()), device:None }).is_err());
+        assert!(sync.cycle_authenticated(&mut Credentials { user:None, server, access_token:"test".into(), refresh_token:String::new(), account:Some(account.into()), device:None }).is_err());
         let paths = worker.join().unwrap(); assert!(paths[1].contains("assets/presence")); assert_eq!(paths.iter().any(|path| path.starts_with("PUT ")), account == "first" || account == "second"); assert_eq!(paths.iter().any(|path| path.starts_with("PATCH ")), account != "complete"); assert!(!paths.iter().any(|path| path.contains(&private_id)));
     }
 }
@@ -103,11 +105,13 @@ fn oversized_bundles_are_rejected_before_import() {
 #[test]
 fn bundle_import_merges_existing_sources_and_rolls_back_all_writes_on_failure() {
     let root=tempfile::tempdir().unwrap(); let source=Database::open(&root.path().join("source")).unwrap(); let id=image(&source,1); let other=image(&source,2);
-    source.import("Images",&json!({"matches":[{"trigger":"images","type":"rich_text","replace":format!("![](typerelay-asset:{id}) ![](typerelay-asset:{other})")}]}).to_string()).unwrap();
+    let library = source.import("Images",&json!({"matches":[{"trigger":"images","type":"rich_text","replace":format!("![](typerelay-asset:{id}) ![](typerelay-asset:{other})")}]}).to_string()).unwrap();
+    let proven = json!(["https://example.test/one.png","https://example.test/two.png"]);
+    source.connection.execute("INSERT INTO library_asset_sources(library,asset,urls) VALUES(?1,?2,?3)", rusqlite::params![library.id, id, proven.to_string()]).unwrap();
     let bundle=root.path().join("sources.typerelay.zip"); source.export("Images",&bundle).unwrap();
     for mode in ["failure","merged","null","empty"] {
         let target=Database::open(&root.path().join(mode)).unwrap(); let(mut metadata,bytes)=source.asset(&id).unwrap().unwrap(); metadata["source_urls"]=json!(["https://existing.test/original.png","https://example.test/one.png"]); if mode=="null" { metadata["source_urls"]=serde_json::Value::Null; } target.put_asset(&metadata,&bytes,false).unwrap();
-        if mode=="empty" { source.connection.execute("UPDATE assets SET source_urls='[]'",[]).unwrap(); fs::remove_file(&bundle).unwrap(); source.export("Images",&bundle).unwrap(); }
+        if mode=="empty" { source.connection.execute("DELETE FROM library_asset_sources WHERE library=?1",[&library.id]).unwrap(); fs::remove_file(&bundle).unwrap(); source.export("Images",&bundle).unwrap(); }
         if mode=="failure" {
             assert!(target.import_bundle("invalid/name",&bundle).is_err());
             assert_eq!(target.asset(&id).unwrap().unwrap().0["source_urls"],metadata["source_urls"]);
@@ -118,7 +122,7 @@ fn bundle_import_merges_existing_sources_and_rolls_back_all_writes_on_failure() 
             assert_eq!(target.asset(&id).unwrap().unwrap().0["source_urls"],expected);
             let exported=root.path().join(format!("{mode}.typerelay.zip")); target.export("Imported",&exported).unwrap();
             let mut zip=zip::ZipArchive::new(fs::File::open(exported).unwrap()).unwrap(); let mut text=String::new(); zip.by_name("bundle.json").unwrap().read_to_string(&mut text).unwrap();
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["asset_metadata"][&id]["source_urls"],expected);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["asset_metadata"][&id]["source_urls"], if mode == "empty" { json!([]) } else { proven.clone() });
         }
     }
 }
@@ -148,7 +152,7 @@ fn cached_image_sync_merges_sources_without_fetching_or_rewriting_unchanged_byte
     let root = tempfile::tempdir().unwrap(); let db = Database::open(&root.path().join("data")).unwrap(); let id = image(&db, 1);
     let (mut metadata, original) = db.asset(&id).unwrap().unwrap(); metadata["source_urls"] = json!(["https://example.test/two.png", "https://example.test/new.png"]);
     let sync = Sync::new(root.path().join("sync-root"), root.path().join("data")).unwrap();
-    let credentials = Credentials { server:"http://127.0.0.1:1".into(), access_token:"test".into(), refresh_token:String::new(), account:None, device:None };
+    let credentials = Credentials { user:None, server:"http://127.0.0.1:1".into(), access_token:"test".into(), refresh_token:String::new(), account:None, device:None };
     sync.download_asset(&credentials, &db, &metadata).unwrap();
     let (merged, bytes) = db.asset(&id).unwrap().unwrap(); assert_eq!(bytes, original);
     assert_eq!(merged["source_urls"], json!(["https://example.test/one.png","https://example.test/two.png","https://example.test/new.png"]));
@@ -162,7 +166,7 @@ fn cached_image_sync_merges_sources_without_fetching_or_rewriting_unchanged_byte
     db.import("Images", &json!({"matches":[{"trigger":"image","type":"rich_text","replace":format!("![](typerelay-asset:{id})")}]}).to_string()).unwrap();
     let bundle = root.path().join("merged.typerelay.zip"); db.export("Images", &bundle).unwrap();
     let mut archive = zip::ZipArchive::new(fs::File::open(bundle).unwrap()).unwrap(); let mut text = String::new(); archive.by_name("bundle.json").unwrap().read_to_string(&mut text).unwrap();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["asset_metadata"][&id]["source_urls"], merged["source_urls"]);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["asset_metadata"][&id]["source_urls"], json!([]));
 }
 
 #[test]

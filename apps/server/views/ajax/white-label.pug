@@ -9,15 +9,16 @@
 				each label, kind in {logo: 'Top navigation logo', login_logo: 'Login logo', favicon: 'Favicon'}
 					.col-lg-4
 						label.form-label(for='white-label-' + kind)= label
-						if whiteLabelSettings[kind] && whiteLabelSettings[kind].url
-							img.white-label-preview.mb-3(src=whiteLabelSettings[kind].url alt=label)
-						input.form-control.form-control-sm.mb-3(type="file" id='white-label-' + kind accept="image/png,image/jpeg,image/webp,image/gif,image/avif,image/x-icon" data-white-label-file=kind)
+						- const url = whiteLabelSettings[kind] && whiteLabelSettings[kind].url
+						if url
+							img.white-label-preview.mb-3(src=url alt=label)
+						input.form-control.form-control-sm.mb-3(type="file" id='white-label-' + kind accept="image/png,image/jpeg,image/webp,image/gif,image/avif,image/x-icon" data-white-label-file=kind data-url=url || '')
 						.d-flex.justify-content-end
-							button.btn.btn-outline-danger.btn-sm(type="button" data-white-label-delete=kind disabled=!(whiteLabelSettings[kind] && whiteLabelSettings[kind].url)) Remove
+							button.btn.btn-outline-danger.btn-sm(type="button" data-white-label-delete=kind data-url=url disabled=!url) Remove
 		.card.p-3.mb-5
 			h3.h6.fw-bold Custom domain
 			p.text-muted Save your hostname, then add the CNAME and ownership TXT records below before selecting Verify.
-			form#white-label-domain-form
+			form#white-label-domain-form(data-version=whiteLabelSettings.domain_version)
 				label.form-label(for="white-label-hostname") Hostname
 				input#white-label-hostname.form-control.form-control-sm.mb-3(name="hostname" value=whiteLabelSettings.hostname autocomplete="off" required)
 				label.form-label(for="white-label-cname") CNAME target
@@ -29,7 +30,7 @@
 					input#white-label-txt-value.form-control.form-control-sm.mb-3(value=whiteLabelSettings.txt_value readonly)
 				div.small.text-muted.mb-3 Use DNS-only mode for the CNAME. Copy the TXT value exactly for this account.
 				.d-flex.justify-content-between
-					button#white-label-remove.btn.btn-outline-danger.btn-sm(type="button" data-white-label-remove-domain disabled=!whiteLabelSettings.hostname) Remove
+					button#white-label-remove.btn.btn-outline-danger.btn-sm(type="button" data-white-label-remove-domain=whiteLabelSettings.domain_version disabled=!whiteLabelSettings.hostname) Remove
 					.d-flex.gap-3
 						button#white-label-refresh.btn.btn-outline-secondary.btn-sm(type="button" data-white-label-refresh disabled=!whiteLabelSettings.hostname) Refresh
 						button#white-label-verify.btn.btn-outline-primary.btn-sm(type="button" data-white-label-verify disabled=!whiteLabelSettings.hostname) Verify

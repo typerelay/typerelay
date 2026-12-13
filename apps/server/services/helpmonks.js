@@ -32,7 +32,8 @@ export class Helpmonks {
 		if (!response.ok || !body.success || !body.results?._id || !body.sequence_enrollment || String(body.sequence_enrollment.campaign_id || '') !== config.sequenceId) throw new Error(`Helpmonks signup sequence enrollment failed${response.ok ? ': incomplete response' : ` with HTTP ${response.status}`}`);
 		return String(body.results._id);
 	}
-	static async enrollPendingUsers(now = new Date(), options = {}) {
+	static async enrollPendingUsers(fixedTime, options = {}) {
+		const now = fixedTime ?? new Date();
 		if (!Billing.hosted()) return { checked: 0, enrolled: 0, retrying: 0, failed: 0, configured: false };
 		const config = Helpmonks.configuration(options);
 		const invalid = Helpmonks.configurationErrors(config);
@@ -44,7 +45,8 @@ export class Helpmonks {
 		const expired = await accountModel.updateMany({ ...AccountAccess.available, 'billing.helpmonks_sequence.status': 'pending', 'billing.helpmonks_sequence.attempts': { $gte: maxAttempts }, 'billing.helpmonks_sequence.next_attempt_at': { $lte: now } }, { $set: { 'billing.helpmonks_sequence.status': 'failed', 'billing.helpmonks_sequence.last_error': 'Helpmonks signup sequence attempt expired before completion' } });
 		const summary = { checked: expired.modifiedCount, enrolled: 0, retrying: 0, failed: expired.modifiedCount, configured: true };
 		for (let index = 0; index < limit; index++) {
-			const account = await accountModel.findOneAndUpdate({ ...AccountAccess.available, 'billing.helpmonks_sequence.status': 'pending', 'billing.helpmonks_sequence.attempts': { $lt: maxAttempts }, 'billing.helpmonks_sequence.next_attempt_at': { $lte: now } }, { $inc: { 'billing.helpmonks_sequence.attempts': 1 }, $set: { 'billing.helpmonks_sequence.next_attempt_at': new Date(now.getTime() + retryDelay) } }, { returnDocument: 'after' }).lean();
+			const claimedAt = fixedTime ?? new Date();
+			const account = await accountModel.findOneAndUpdate({ ...AccountAccess.available, 'billing.helpmonks_sequence.status': 'pending', 'billing.helpmonks_sequence.attempts': { $lt: maxAttempts }, 'billing.helpmonks_sequence.next_attempt_at': { $lte: claimedAt } }, { $inc: { 'billing.helpmonks_sequence.attempts': 1 }, $set: { 'billing.helpmonks_sequence.next_attempt_at': new Date(claimedAt.getTime() + retryDelay) } }, { returnDocument: 'after' }).lean();
 			if (!account) break;
 			summary.checked++;
 			const sequence = account.billing.helpmonks_sequence;
@@ -57,7 +59,7 @@ export class Helpmonks {
 				const contactId = options.accountModel ? await enroll() : await AccountAccess.run(account._id, enroll);
 				// A legacy trial may have queued before confirmation. Deferral does not use up an attempt.
 				if (contactId === null) { const result = await accountModel.updateOne(claim, { $inc: { 'billing.helpmonks_sequence.attempts': -1 } }); if (result.modifiedCount) summary.deferred = (summary.deferred || 0) + 1; continue; }
-				const result = await accountModel.updateOne(claim, { $set: { 'billing.helpmonks_sequence.status': 'completed', 'billing.helpmonks_sequence.contact_id': contactId, 'billing.helpmonks_sequence.enrolled_at': now, 'billing.helpmonks_sequence.last_error': '' } });
+				const result = await accountModel.updateOne(claim, { $set: { 'billing.helpmonks_sequence.status': 'completed', 'billing.helpmonks_sequence.contact_id': contactId, 'billing.helpmonks_sequence.enrolled_at': fixedTime ?? new Date(), 'billing.helpmonks_sequence.last_error': '' } });
 				if (result.modifiedCount) summary.enrolled++;
 			} catch (error) {
 				const failed = sequence.attempts >= maxAttempts;

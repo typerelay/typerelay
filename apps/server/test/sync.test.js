@@ -32,9 +32,11 @@ class Fixture {
 	}
 	static change(snippet, replace) { return { id: snippet.id, base_revision: snippet.revision, base: snippet, value: replace === null ? null : { trigger: snippet.trigger, replace } }; }
 }
+// Concurrent runs must never drop another run’s sync fixtures.
+const database = 'typerelay_sync_' + randomUUID().replaceAll('-', '') + '_test';
 before(async () => {
-	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_sync_test'));
-	await TestDatabase.drop(mongoose.connection, 'typerelay_sync_test');
+	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, database, { majority: true }));
+	await TestDatabase.drop(mongoose.connection, database);
 	await Promise.all(Object.values(mongoose.models).map(model => model.init()));
 	const account = await Account.create({ name: 'One' });
 	Fixture.account = account._id;
@@ -43,7 +45,40 @@ before(async () => {
 	Fixture.member = await Fixture.user('member', account._id);
 	Fixture.outsider = await Fixture.user('owner', (await Account.create({ name: 'Two' }))._id);
 });
-after(async () => { await TestDatabase.drop(mongoose.connection, 'typerelay_sync_test'); await mongoose.disconnect(); });
+after(async () => { await TestDatabase.drop(mongoose.connection, database); await mongoose.disconnect(); });
+
+test('v2 receipts bind the request to its route and target, including body-only legacy retries', async () => {
+	const ctx = Fixture.owner;
+	const id = new mongoose.Types.ObjectId().toString();
+	const other = new mongoose.Types.ObjectId().toString();
+	const req = { ctx, method: 'PATCH', route: { path: '/api/v2/team/members/:id' }, params: { id }, body: { operation_id: randomUUID(), role: 'member' } };
+	const stored = { member: id, role: 'member' };
+	const duplicate = () => assert.fail('retried the action');
+	for (const legacy of [false, true]) {
+		req.body.operation_id = randomUUID();
+		if (legacy) await Libraries.mutate(ctx, req.body.operation_id, req.body, () => stored);
+		else await Libraries.mutateV2(req, () => stored);
+		await assert.rejects(Libraries.mutateV2({ ...req, params: { id: other } }, duplicate), { status: 409 });
+		await assert.rejects(Libraries.mutateV2({ ...req, route: { path: '/api/v2/team/groups/:id' } }, duplicate), { status: 409 });
+		await assert.rejects(Libraries.mutateV2({ ...req, body: { ...req.body, role: 'admin' } }, duplicate), { status: 409 });
+		assert.deepEqual(await Libraries.mutateV2(req, duplicate), stored);
+		assert.deepEqual(await Libraries.mutateV2(req, duplicate), stored);
+		await assert.rejects(Libraries.mutateV2({ ...req, method: 'POST' }, duplicate), { status: 409 });
+	}
+});
+
+test('legacy v2 receipts never treat library settings as creation or guess an import format or group route', () => {
+	const id = new mongoose.Types.ObjectId().toString();
+	const settings = { name: 'Team', base_revision: 2, shared: false, editable: false, members: [], groups: [] };
+	const matches = (route, body, result) => Libraries.legacyReceipt({ route: '/api/v2/' + route, params: { id } }, body, { fingerprint: Support.hash(JSON.stringify(body)), result });
+	assert.equal(matches('libraries', settings, { library_id: id }), false);
+	assert.equal(matches('libraries/:id', settings, { library_id: id }), true);
+	assert.equal(matches('libraries/:id', { name: 'Team' }, { library_id: id }), false);
+	assert.equal(matches('trash/action', { deleted: true, base_revision: 2 }, { library_id: id, affected: [{ id }] }), false);
+	assert.equal(matches('import/:format', {}, { import_summary: {} }), false);
+	assert.equal(matches('team/groups', {}, { group: { _id: id } }), false);
+	assert.equal(matches('team/groups/:id', {}, { group: { _id: id } }), false);
+});
 
 test('editing legacy snippets updates sort order while unchanged saves and retries preserve timestamps', async () => {
 	let { library } = await Fixture.create(Fixture.owner);
@@ -96,8 +131,15 @@ test('sharing, groups, creator and admin permissions', async () => {
 	assert.equal(Support.access(assigned, library).edit, false);
 	await assert.rejects(Fixture.upload(assigned, library, []), /read-only/);
 	await assert.rejects(Fixture.settings(assigned, library, {}), /Only creator/);
-	await Group.updateOne({ _id: group._id }, { $set: { users: [] } });
+	const revised = await Group.findByIdAndUpdate(group._id, { $set: { users: [] }, $inc: { revision: 1 } }, { new: true }).lean();
 	await assert.rejects(Libraries.get(await Support.context(another.user, another.account), library._id), /not found/);
+	const removed = { deleted: true, base_revision: revised.revision };
+	await Libraries.mutate(Fixture.owner, randomUUID(), removed, (ctx, session) => Team.group(ctx, String(group._id), removed, session));
+	const fresh = Libraries.view(Fixture.member, await Libraries.get(Fixture.member, library._id));
+	assert.deepEqual(fresh.groups, []);
+	assert.equal(fresh.revision, library.revision + 1);
+	({ library } = await Fixture.settings(Fixture.member, fresh, { name: 'Renamed', groups: fresh.groups }));
+	assert.equal(library.name, 'Renamed');
 	({ library } = await Fixture.settings(Fixture.member, library, { shared: false }));
 	await assert.rejects(Libraries.get(Fixture.admin, library._id), /not found/);
 });
@@ -140,6 +182,30 @@ test('same snippet and edit/delete retain conflict; explicit resolution', async 
 	assert.equal(resolved.library.snippets.length, 1);
 	assert.equal(await Conflict.findById(conflict._id).lean(), null);
 });
+test('conflict resolution restores the chosen trigger even after the old trigger is reused', async () => {
+	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Restore choices' }))._id);
+	let { library } = await Fixture.create(ctx);
+	const original = library.snippets[0];
+	({ library } = await Fixture.upload(ctx, library, [Fixture.change(original, null)]));
+	const trashed = library.records.find(entry => entry.id === original.id);
+	const draft = { ...Fixture.change(original, 'Offline edit'), value: { trigger: 'renamed', replace: 'Offline edit' } };
+	const { conflicts } = await Fixture.upload(ctx, library, [draft]);
+	const replacement = randomUUID();
+	({ library } = await Fixture.upload(ctx, library, [{ id: replacement, base_revision: null, value: { trigger: original.trigger, replace: 'New snippet' } }]));
+	const resolve = body => Libraries.mutate(ctx, randomUUID(), body, (actor, session) => Libraries.resolve(actor, conflicts[0], body, session));
+	await assert.rejects(resolve({ choice: 'local', base_library: 'previous-library', base_revision: library.revision }), /Library changed/);
+	await assert.rejects(resolve({ choice: 'merged', base_revision: library.revision, value: { trigger: original.trigger, replace: 'Colliding choice' } }), /duplicate/i);
+	assert.ok(await Conflict.exists({ _id: conflicts[0] }));
+	assert.equal((await Snippet.findOne({ account: ctx.account, id: original.id }).lean()).state, 'trashed');
+	const result = await resolve({ choice: 'local', base_revision: library.revision });
+	assert.equal(result.library.revision, library.revision + 1);
+	assert.equal(result.library.snippets.find(entry => entry.id === replacement).trigger, original.trigger);
+	const restored = result.library.snippets.find(entry => entry.id === original.id);
+	assert.equal(restored.trigger, 'renamed');
+	assert.equal(restored.replace, 'Offline edit');
+	assert.equal(restored.revision, trashed.revision + 1);
+	assert.equal(await Conflict.exists({ _id: conflicts[0] }), null);
+});
 test('cursor access manifest reflects revocation and library deletion', async () => {
 	let { library } = await Fixture.create(Fixture.owner);
 	({ library } = await Fixture.settings(Fixture.owner, library, { members: [Fixture.member.user] }));
@@ -161,6 +227,7 @@ test('PKCE account binding, one-time code, rotating token, device revoke', async
 	const exchange = { grant_type: 'authorization_code', code: redirect.searchParams.get('code'), client_id: body.client_id, redirect_uri: body.redirect_uri, code_verifier: verifier };
 	await assert.rejects(Auth.exchange({ ...exchange, code_verifier: Support.token() }), /Invalid authorization/);
 	const tokens = await Auth.exchange(exchange);
+	assert.equal(tokens.user, Fixture.owner.user);
 	const connected = await Device.findById(tokens.device).lean();
 	assert.equal(connected.client_type, 'desktop'); assert.equal(connected.os, 'macos'); assert.ok(connected.createdAt); assert.ok(connected.last_active);
 	await Device.updateOne({ _id: tokens.device }, { $set: { last_active: new Date(0) } });
@@ -168,6 +235,7 @@ test('PKCE account binding, one-time code, rotating token, device revoke', async
 	assert.ok((await Device.findById(tokens.device).lean()).last_active > new Date(0));
 	await assert.rejects(Auth.exchange(exchange), /Invalid authorization/);
 	const rotated = await Auth.exchange({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+	assert.equal(rotated.user, Fixture.owner.user);
 	await assert.rejects(Auth.exchange({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token }), /Invalid refresh/);
 	await Device.updateOne({ _id: tokens.device }, { $set: { revoked: true } });
 	await assert.rejects(Auth.bearer(rotated.access_token), /revoked/);
@@ -203,10 +271,36 @@ test('removing a member revokes their integration grants and invite acceptance r
 	const [pat, oauth] = await Integration.create([{ account: Fixture.account, user: removed.user, kind: 'pat', hash: randomUUID() }, { account: Fixture.account, user: removed.user, kind: 'oauth', refresh: randomUUID() }]);
 	await IntegrationToken.create({ grant: oauth._id, hash: randomUUID() });
 	const member = await Member.findOne({ user: removed.user, account: Fixture.account }).lean();
-	await Libraries.mutate(Fixture.owner, randomUUID(), {}, (ctx, session) => Team.member(ctx, String(member._id), {}, session));
+	const legacy = await Group.create({ account: Fixture.account, name: 'Legacy group', users: [removed.user] });
+	await Group.updateOne({ _id: legacy._id }, { $unset: { revision: 1 } });
+	const reviewed = (await Team.list(Fixture.owner)).groups.find(group => String(group._id) === String(legacy._id));
+	assert.equal(reviewed.revision, 0);
+	const result = await Libraries.mutate(Fixture.owner, randomUUID(), {}, (ctx, session) => Team.member(ctx, String(member._id), {}, session));
+	assert.deepEqual(result.removed.groups.map(group => [String(group.id), group.revision]), [[String(legacy._id), 1]]);
+	await assert.rejects(Libraries.mutate(Fixture.owner, randomUUID(), {}, (ctx, session) => Team.group(ctx, String(legacy._id), { base_revision: reviewed.revision, deleted: true }, session)), { status: 409 });
+	const retained = await Group.findById(legacy._id).lean();
+	assert.equal(retained.revision, 1);
+	assert.deepEqual(retained.users, []);
 	assert.deepEqual((await Integration.find({ _id: { $in: [pat._id, oauth._id] } }).lean()).map(grant => grant.revoked), [true, true]);
 	assert.equal(await IntegrationToken.countDocuments({ grant: oauth._id }), 0);
 	await assert.rejects(mongoose.connection.transaction(session => Team.accept({ user: removed.user }, undefined, session)), error => error.status === 400);
+});
+
+test('removing and re-adding a member does not restore their direct library shares', async () => {
+	const removed = await Fixture.user('member', Fixture.account);
+	const { library } = await Fixture.create(Fixture.owner);
+	await Fixture.settings(Fixture.owner, library, { members: [removed.user, Fixture.member.user] });
+	const before = await Library.findById(library._id).lean();
+	assert.ok(Support.access(removed, before).edit);
+	const member = await Member.findOne({ user: removed.user, account: Fixture.account }).lean();
+	await Libraries.mutate(Fixture.owner, randomUUID(), {}, (ctx, session) => Team.member(ctx, String(member._id), {}, session));
+	await Member.create({ account: Fixture.account, user: removed.user, role: 'member' });
+	const rejoined = await Support.context(String(removed.user), String(Fixture.account));
+	const after = await Library.findById(library._id).lean();
+	assert.equal(after.revision, before.revision + 1);
+	assert.deepEqual(Support.access(rejoined, after), { read: false, edit: false, manage: false });
+	assert.ok(Support.access(Fixture.member, after).edit);
+	assert.ok(Support.access(Fixture.owner, after).manage);
 });
 
 test('Trash restores IDs, keeps independent snippet trash, and removes canonical YAML storage', async () => {
@@ -235,8 +329,11 @@ test('Trash restores IDs, keeps independent snippet trash, and removes canonical
 	await Libraries.mutate(ctx, randomUUID(), { parentTarget }, (fresh, session) => Libraries.trashAction(fresh, parentTarget, 'trash', session));
 	const parentTrash = (await Libraries.trash(ctx))[0];
 	await Libraries.mutate(ctx, randomUUID(), { parentTrash }, (fresh, session) => Libraries.empty(fresh, [parentTrash], session));
+	const purged = await Library.findById(library._id).lean();
+	assert.equal(purged.name, undefined);
+	assert.deepEqual(purged.purge_readers.map(String), [ctx.user]);
+	assert.equal((await Member.findOne({ account: ctx.account, user: ctx.user }).lean())?.role, 'owner');
 	assert.ok((await Libraries.download(ctx, 0)).purged.includes(library._id));
-	assert.equal((await Library.findById(library._id).lean()).name, undefined);
 	assert.ok((await Snippet.find({ library: library._id }).lean()).every(row => row.state === 'purged' && !row.content));
 
 });
@@ -356,6 +453,36 @@ test('batch moves preserve IDs/order, update both libraries and retry idempotent
 	assert.ok(first.libraries.every(row => row.revision === 2));
 	await assert.rejects(Fixture.upload(ctx, source, [Fixture.change(source.snippets[0], 'Stale edit')]), /moved/);
 	assert.equal(await Snippet.countDocuments({ account: ctx.account, id: source.snippets[0].id }), 1);
+});
+test('moving a snippet with an unpublished conflict preserves its editor audience', async () => {
+	const account = await Account.create({ name: 'Conflict audience' });
+	const ctx = await Fixture.user('owner', account._id);
+	const member = await Fixture.user('member', account._id);
+	const group = await Group.create({ account: ctx.account, name: 'Editors', users: [member.user] });
+	let { library: source } = await Fixture.create(ctx);
+	let { library: destination } = await Fixture.create(ctx, 'matches: []');
+	({ library: source } = await Fixture.settings(ctx, source, { members: [member.user], editable: false }));
+	({ library: destination } = await Fixture.settings(ctx, destination, { groups: [String(group._id)] }));
+	const original = source.snippets[0];
+	await Fixture.upload(ctx, source, [Fixture.change(original, 'Server edit')]);
+	const contested = await Fixture.upload(ctx, source, [Fixture.change(original, 'Unpublished draft')]);
+	source = contested.library;
+	const snippet = source.snippets.find(entry => entry.id === original.id);
+	const move = { action: 'move', source_library: source._id, destination_library: destination._id, items: [{ id: snippet.id, base_revision: snippet.revision }] };
+	const perform = () => Libraries.mutate(ctx, randomUUID(), move, (actor, session) => Libraries.batch(actor, move, session));
+	await assert.rejects(perform(), /more editors/);
+	assert.equal(String((await Conflict.findById(contested.conflicts[0]).lean()).library), source._id);
+	assert.equal((await Libraries.get(ctx, source._id)).revision, source.revision);
+	assert.equal((await Libraries.get(ctx, destination._id)).revision, destination.revision);
+	await assert.rejects(Fixture.settings(ctx, source, { members: [member.user] }), /Resolve conflicts/);
+	({ library: destination } = await Fixture.settings(ctx, destination, { groups: [String(group._id)], editable: false }));
+	const { libraries } = await perform();
+	assert.equal(String((await Conflict.findById(contested.conflicts[0]).lean()).library), destination._id);
+	const decision = { choice: 'server', base_revision: libraries[1].revision };
+	const resolve = body => Libraries.mutate(ctx, randomUUID(), body, (actor, session) => Libraries.resolve(actor, contested.conflicts[0], body, session));
+	await assert.rejects(resolve(decision), /Library changed/);
+	await assert.rejects(resolve({ ...decision, base_library: source._id }), /Library changed/);
+	assert.equal((await resolve({ ...decision, base_library: destination._id })).resolved, contested.conflicts[0]);
 });
 test('incremental sync reports a departure only from the library a snippet last left', async () => {
 	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Departures' }))._id);
@@ -636,9 +763,11 @@ test('mobile OAuth binds callback, client, device metadata and rotated refresh t
   const tokens = await Auth.exchange(exchange);
   await assert.rejects(Auth.exchange(exchange), /Invalid authorization code/);
   const device = await Device.findById(tokens.device).lean();
+  assert.equal(tokens.user, String(device.user));
   assert.equal(device.os, os); assert.equal(device.client_type, 'mobile'); assert.equal(device.oauth_client, 'typerelay-mobile');
   await assert.rejects(Auth.exchange({ grant_type: 'refresh_token', client_id: 'typerelay-desktop', refresh_token: tokens.refresh_token }), /Invalid refresh client/);
   const rotated = await Auth.exchange({ grant_type: 'refresh_token', client_id: 'typerelay-mobile', refresh_token: tokens.refresh_token });
+  assert.equal(rotated.user, tokens.user);
   await assert.rejects(Auth.exchange({ grant_type: 'refresh_token', client_id: 'typerelay-mobile', refresh_token: tokens.refresh_token }), /Invalid refresh/);
   assert.equal((await Auth.bearer(rotated.access_token)).device, tokens.device);
   await Device.updateOne({ _id: tokens.device }, { $set: { revoked: true } });
@@ -735,13 +864,16 @@ test('asset access follows libraries, conflicts and consumed staging grants, inc
 	assert.equal((await Assets.get(member, asset.id)).id, asset.id);
 	const own = await Libraries.mutate(member, randomUUID(), body, (ctx, session) => Libraries.create(ctx, body, session));
 	assert.equal(own.snippets.length, 1);
+	const admin = await Fixture.user('admin', owner.account);
 	const conflictAsset = await Assets.put(owner, await (await import('sharp')).default(png).resize(2, 2).png().toBuffer());
 	await Conflict.create({ account: owner.account, library: library._id, user: owner.user, snippet: randomUUID(), local: { content: { type: 'rich_text', assets: [conflictAsset.id] } } });
 	await SnippetAsset.updateOne({ account: owner.account, id: conflictAsset.id }, { $unset: { staged_by: '' } });
 	({ library } = await Fixture.settings(owner, library, { members: [member.user], editable: false }));
 	await assert.rejects(Assets.get(member, conflictAsset.id), /not found/);
-	({ library } = await Fixture.settings(owner, library, { members: [member.user], editable: true }));
-	assert.equal((await Assets.get(member, conflictAsset.id)).id, conflictAsset.id);
+	await assert.rejects(Fixture.settings(owner, library, { members: [member.user], editable: true }), /Resolve conflicts/);
+	await assert.rejects(Assets.get(member, conflictAsset.id), /not found/);
+	assert.equal((await Assets.get(owner, conflictAsset.id)).id, conflictAsset.id);
+	assert.equal((await Assets.get(admin, conflictAsset.id)).id, conflictAsset.id);
 });
 
 test('downgraded retained members do not block purge; cleanup continues after another account fails', async () => {
@@ -774,6 +906,14 @@ test('downgraded retained members do not block purge; cleanup continues after an
 	} finally { replacement.mock.restore(); }
 });
 
+test('YAML export and web import preserve literal RTF in code and plain text', async () => {
+	const text = String.raw`{\rtf1\ansi literal source}`;
+	const entries = ['code', 'plain_text'].map(type => Libraries.exportEntry({ title: type, content: { type, version: 1, text, language: 'rtf' } }));
+	const { yaml } = await Yaml.export(entries);
+	const preview = await Libraries.previewImport('yaml', { source: yaml });
+	assert.deepEqual(preview.entries.map(entry => entry.content), entries.map(entry => Libraries.content(entry)));
+});
+
 test('near-limit libraries survive web import, restore and a move without counting display copies', async () => {
 	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Size boundary' }))._id);
 	await Fixture.create(ctx);
@@ -794,6 +934,25 @@ test('near-limit libraries survive web import, restore and a move without counti
 	assert.equal((await Libraries.get(ctx, library._id)).snippets.length, 17);
 });
 
+test('server creation, sync and moves enforce the canonical size of one library', async () => {
+	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Canonical size limit' }))._id);
+	const entries = Array.from({ length: 17 }, (_, index) => ({ trigger: 'large' + index, replace: 'x'.repeat(64000) }));
+	const create = snippets => {
+		const body = { name: 'Canonical size', snippets };
+		return Libraries.mutate(ctx, randomUUID(), body, async (actor, session) => ({ library: await Libraries.create(actor, body, session) }));
+	};
+	const tooLarge = error => error.status === 409 && /Library exceeds the engine limit/.test(error.message);
+	await assert.rejects(create(entries), tooLarge);
+	assert.equal(await Library.countDocuments({ account: ctx.account }), 0);
+	const { library } = await create(entries.slice(0, 16));
+	const extra = (await create(entries.slice(16))).library;
+	await assert.rejects(Fixture.upload(ctx, library, [{ id: randomUUID(), base_revision: null, value: entries[16] }]), tooLarge);
+	const move = { action: 'move', source_library: extra._id, destination_library: library._id, items: [{ id: extra.snippets[0].id, base_revision: extra.snippets[0].revision }] };
+	await assert.rejects(Libraries.mutate(ctx, randomUUID(), move, (actor, session) => Libraries.batch(actor, move, session)), tooLarge);
+	assert.equal((await Libraries.get(ctx, library._id)).revision, library.revision);
+	assert.equal((await Libraries.get(ctx, extra._id)).snippets[0].id, extra.snippets[0].id);
+});
+
 test('native image source merges are idempotent, visible in sync and isolated by account', async () => {
 	const ctx = await Fixture.user('owner', (await Account.create({ name: 'Source boundary' }))._id);
 	const sharp = (await import('sharp')).default;
@@ -803,10 +962,25 @@ test('native image source merges are idempotent, visible in sync and isolated by
 	await Assets.mergeSources(ctx, image.id, [sources[0]]);
 	await Assets.mergeSources(ctx, image.id, sources);
 	await Assets.mergeSources(ctx, image.id, sources);
-	const body = { name: 'Sources', snippets: [{ trigger: 'image', content: { version: 2, type: 'rich_text', markdown: `![](typerelay-asset:${image.id})`, variables: {} } }] };
-	await Libraries.mutate(ctx, randomUUID(), body, async (fresh, session) => ({ library: await Libraries.create(fresh, body, session) }));
+	const body = { name: 'Sources', snippets: [{ trigger: 'image', content: { version: 2, type: 'rich_text', markdown: `![](typerelay-asset:${image.id})`, variables: {} } }], library_asset_sources: { [image.id]: [sources[0]] } };
+	const invalid = { ...body, library_asset_sources: { ['f'.repeat(64)]: sources } };
+	await assert.rejects(Libraries.mutate(ctx, randomUUID(), invalid, (fresh, session) => Libraries.create(fresh, invalid, session)), /image in this library/);
+	const { library } = await Libraries.mutate(ctx, randomUUID(), body, async (fresh, session) => ({ library: await Libraries.create(fresh, body, session) }));
+	const reader = await Fixture.user('member', ctx.account);
+	await Fixture.settings(ctx, library, { members: [reader.user], editable: false });
+	await SnippetAsset.updateOne({ account: ctx.account, id: image.id }, { $set: { source_urls: ['https://legacy.test/private.png'] } });
+	assert.deepEqual((await Assets.get(reader, image.id)).source_urls, []);
+	const readerAsset = (await Libraries.download(reader, 0)).assets.find(asset => asset.id === image.id);
+	assert.deepEqual(readerAsset.source_urls, []);
+	assert.equal(readerAsset.library_source_urls, undefined);
+	assert.deepEqual((await Assets.presence(reader, [image.id])).assets[0].source_urls, []);
+	const readerUrls = ['https://reader.test/local.png'];
+	await Assets.mergeSources(reader, image.id, readerUrls);
+	assert.deepEqual((await Assets.get(reader, image.id)).source_urls, readerUrls);
 	assert.deepEqual((await Assets.presence(ctx, [image.id])).assets[0].source_urls, sources);
-	assert.deepEqual((await Libraries.download(ctx, 0)).assets.find(asset => asset.id === image.id).source_urls, sources);
+	const ownerAsset = (await Libraries.download(ctx, 0)).assets.find(asset => asset.id === image.id);
+	assert.deepEqual(ownerAsset.source_urls, sources);
+	assert.deepEqual(ownerAsset.library_source_urls, { [library._id]: [sources[0]] });
 	assert.deepEqual((await Assets.get(ctx, image.id)).source_urls, sources);
 	await assert.rejects(Assets.mergeSources(Fixture.outsider, image.id, ['https://other.test/']), error => error.status === 404);
 	assert.deepEqual((await Assets.get(ctx, image.id)).source_urls, sources);
@@ -824,10 +998,159 @@ test('expired incremental cursors receive full deletion state and cannot restore
 	const history = Support.changeHistory; Support.changeHistory = 2; t.after(() => { Support.changeHistory = history; });
 	for (let index = 0; index < 3; index++) await mongoose.connection.transaction(session => Support.change(ctx.account, library._id, 'snippets', session));
 	assert.ok(await Change.countDocuments({ account: ctx.account }) <= 2);
-	const snapshot = await Libraries.download(ctx, old); assert.equal(snapshot.resync, true); assert.ok(snapshot.libraries.some(row => row._id === library._id)); assert.ok(snapshot.tombstones.some(row => row.id === record.id));
+	// A retried callback must still compare the original client cursor with the history floor.
+	const transaction = mongoose.connection.transaction.bind(mongoose.connection);
+	const retry = t.mock.method(mongoose.connection, 'transaction', async (read, options) => {
+		await transaction(read, options);
+		return transaction(read, options);
+	}, { times: 1 });
+	const snapshot = await Libraries.download(ctx, old);
+	retry.mock.restore();
+	assert.equal(snapshot.resync, true); assert.ok(snapshot.libraries.some(row => row._id === library._id)); assert.ok(snapshot.tombstones.some(row => row.id === record.id));
 	assert.deepEqual((await Libraries.download(ctx, snapshot.cursor)).tombstones, []);
 	await assert.rejects(Fixture.upload(ctx, snapshot.libraries.find(row => row._id === library._id), [{ id: record.id, base_revision: record.revision, value: { trigger: record.trigger, replace: 'Old offline edit' } }]), error => error.status === 410);
 	await Account.updateOne({ _id: ctx.account }, { $unset: { sync_history_version: 1, sync_floor: 1 } });
 	await Snippet.updateOne({ library: library._id, id: record.id }, { $unset: { purge_sequence: 1 } });
 	const legacy = await Libraries.download(ctx, snapshot.cursor); assert.equal(legacy.resync, true); assert.ok(legacy.tombstones.some(row => row.id === record.id));
+});
+
+test('moves and draft uploads check the reviewed destination sharing without pinning unrelated edits', async () => {
+	const account = await Account.create({ name: 'Sharing review' });
+	const ctx = await Fixture.user('owner', account._id);
+	const member = await Fixture.user('member', account._id);
+	const { library: source } = await Fixture.create(ctx);
+	let { library: destination } = await Fixture.create(ctx, 'matches: []');
+	const move = { action: 'move', source_library: source._id, destination_library: destination._id, destination_audience: destination.audience, items: source.snippets.map(row => ({ id: row.id, base_revision: row.revision })) };
+	const upload = { base_revision: destination.revision, destination_audience: destination.audience, changes: [{ id: randomUUID(), base_revision: null, value: { trigger: 'draft', replace: 'Private draft' } }] };
+	const send = () => Libraries.mutate(ctx, randomUUID(), move, (actor, session) => Libraries.batch(actor, move, session));
+	assert.equal(move.destination_audience, 'personal');
+	({ library: destination } = await Fixture.settings(ctx, destination, {}));
+	await assert.rejects(send(), { status: 409, message: /sharing changed/ });
+	await assert.rejects(Libraries.mutate(ctx, randomUUID(), upload, (actor, session) => Libraries.upload(actor, destination._id, upload, session)), { status: 409, message: /sharing changed/ });
+	move.destination_audience = destination.audience;
+	({ library: destination } = await Fixture.settings(ctx, destination, { members: [member.user] }));
+	await assert.rejects(send(), { status: 409, message: /sharing changed/ });
+	assert.equal(destination.snippets.length, 0);
+	const group = await Group.create({ account: ctx.account, name: 'Team', users: [] });
+	const groupId = String(group._id);
+	({ library: destination } = await Fixture.settings(ctx, destination, { groups: [groupId] }));
+	move.destination_audience = destination.audience;
+	const editGroup = body => Libraries.mutate(ctx, randomUUID(), body, (actor, session) => Team.group(actor, groupId, body, session));
+	const updated = await editGroup({ name: 'Team', users: [member.user], base_revision: group.revision || 0 });
+	await assert.rejects(send(), { status: 409, message: /sharing changed/ });
+	const audience = async () => Libraries.view(ctx, await Libraries.raw(ctx, destination._id)).audience;
+	move.destination_audience = await audience();
+	const promoted = await Fixture.user('member', account._id);
+	const membership = await Member.findOne({ account: ctx.account, user: promoted.user }).lean();
+	await Libraries.mutate(ctx, randomUUID(), { role: 'admin' }, (actor, session) => Team.member(actor, String(membership._id), { role: 'admin' }, session));
+	await assert.rejects(send(), { status: 409, message: /sharing changed/ });
+	move.destination_audience = await audience();
+	await editGroup({ name: 'Renamed', users: [member.user], base_revision: updated.group.revision });
+	assert.deepEqual((await send()).moved, source.snippets.map(row => row.id));
+});
+
+test('mixed uploads identify just the conflicted snippets on first delivery and replay', async () => {
+	const { library } = await Fixture.create(Fixture.owner);
+	const [a, b] = library.snippets;
+	await Fixture.upload(Fixture.owner, library, [Fixture.change(a, 'Peer')]);
+	const changes = [Fixture.change(a, 'Offline'), Fixture.change(b, 'Accepted')];
+	const op = randomUUID();
+	for (let i = 0; i < 2; i++) {
+		const result = await Fixture.upload(Fixture.owner, library, changes, op);
+		assert.equal(result.conflicts.length, 1);
+		assert.deepEqual(result.conflict_snippets, [a.id]);
+		assert.equal(result.library.snippets.find(row => row.id === b.id).replace, 'Accepted');
+	}
+});
+
+test('unresolved drafts stay within their editor audience across sharing, group and admin changes', async () => {
+	const account = await Account.create({ name: 'Private drafts' });
+	const owner = await Fixture.user('owner', account._id);
+	const reader = await Fixture.user('member', account._id);
+	const group = await Group.create({ account: account._id, name: 'Editors', users: [] });
+	const groups = [String(group._id)];
+	let { library } = await Fixture.create(owner);
+	({ library } = await Fixture.settings(owner, library, { groups }));
+	const change = Fixture.change(library.snippets[0], 'Draft');
+	await Fixture.upload(owner, library, [Fixture.change(library.snippets[0], 'Peer')]);
+	const conflict = await Fixture.upload(owner, library, [change]);
+	const blocked = { status: 409, message: /Resolve conflicts/ };
+	await assert.rejects(Fixture.settings(owner, conflict.library, { groups, members: [reader.user] }), blocked);
+	const add = { name: group.name, users: [reader.user], base_revision: group.revision || 0 };
+	await assert.rejects(Libraries.mutate(owner, randomUUID(), add, (ctx, session) => Team.group(ctx, groups[0], add, session)), blocked);
+	const member = await Member.findOne({ account: account._id, user: reader.user }).lean();
+	const promote = { role: 'admin' };
+	await assert.rejects(Libraries.mutate(owner, randomUUID(), promote, (ctx, session) => Team.member(ctx, String(member._id), promote, session)), blocked);
+	const shared = await Fixture.settings(owner, conflict.library, { members: [reader.user], editable: false });
+	assert.equal((await Libraries.download(await Support.context(reader.user, reader.account), 0)).conflicts.length, 0);
+	const resolve = { base_revision: shared.library.revision, choice: 'server' };
+	await Libraries.mutate(owner, randomUUID(), resolve, (ctx, session) => Libraries.resolve(ctx, conflict.conflicts[0], resolve, session));
+	await Fixture.settings(owner, shared.library, { members: [reader.user] });
+});
+
+test('regular creates and new readers cannot exceed 256 active libraries', async () => {
+	const account = await Account.create({ name: 'Library count' });
+	const owner = await Fixture.user('owner', account._id);
+	const reader = await Fixture.user('member', account._id);
+	const { library } = await Fixture.create(owner);
+	await Library.insertMany(Array.from({ length: 256 }, (_, i) => ({ account: account._id, creator: reader.user, state: 'active', revision: 1, name: 'Library ' + i })));
+	await assert.rejects(Fixture.create(reader, 'matches: []'), /Active libraries exceed/);
+	await assert.rejects(Fixture.settings(owner, library, { members: [reader.user], editable: false }), /Active libraries exceed/);
+	assert.equal(await Library.countDocuments({ creator: reader.user }), 256);
+	assert.equal((await Libraries.get(owner, library._id)).shared, false);
+});
+
+test('ordinary edits enforce aggregate bytes for each reader and measure older libraries', async () => {
+	const account = await Account.create({ name: 'Reader capacity' });
+	const owner = await Fixture.user('owner', account._id);
+	const reader = await Fixture.user('member', account._id);
+	let { library } = await Fixture.create(owner);
+	({ library } = await Fixture.settings(owner, library, { members: [reader.user], editable: false }));
+	const others = await Library.insertMany(Array.from({ length: 8 }, (_, i) => ({ account: account._id, creator: reader.user, state: 'active', revision: 1, engine_bytes: 1048576 - 1024, name: 'Library ' + i })));
+	await assert.rejects(Fixture.upload(owner, library, [Fixture.change(library.snippets[0], 'x'.repeat(10000))]), /Active snippets exceed/);
+	await Library.updateOne({ _id: others[0]._id }, { $unset: { engine_bytes: 1 } });
+	const result = await Fixture.upload(owner, library, [Fixture.change(library.snippets[0], 'x'.repeat(10000))]);
+	assert.equal(result.library.revision, library.revision + 1);
+	assert.equal((await Library.findById(others[0]._id).lean()).engine_bytes, 2);
+});
+
+test('an oversized legacy account can shrink a library with an unknown prior size', async () => {
+	const account = await Account.create({ name: 'Legacy account' });
+	const owner = await Fixture.user('owner', account._id);
+	const { library } = await Fixture.create(owner);
+	await Library.updateOne({ _id: library._id }, { $unset: { engine_bytes: 1 } });
+	await Library.insertMany(Array.from({ length: 8 }, (_, i) => ({ account: account._id, creator: owner.user, state: 'active', revision: 1, engine_bytes: 1048576, name: 'Legacy ' + i })));
+	const result = await Fixture.upload(owner, library, [Fixture.change(library.snippets[0], 'A')]);
+	assert.equal(result.library.revision, library.revision + 1);
+	await assert.rejects(Fixture.upload(owner, result.library, [Fixture.change(result.library.snippets[0], 'Growth')]), /Active snippets exceed/);
+});
+
+test('unsharing by another admin commits, returns only the access removal and safely replays', async () => {
+	const { library } = await Fixture.create(Fixture.member);
+	const { library: shared } = await Fixture.settings(Fixture.member, library, { editable: false });
+	const body = { name: shared.name, base_revision: shared.revision, shared: false, editable: false, members: [], groups: [] };
+	const operation = randomUUID();
+	const disable = () => Libraries.mutate(Fixture.admin, operation, body, (ctx, session) => Libraries.settings(ctx, shared._id, body, session));
+	const expected = { access_removed: { id: shared._id, revision: shared.revision + 1 } };
+	assert.deepEqual(await disable(), expected);
+	await assert.rejects(Libraries.get(Fixture.admin, shared._id), { status: 404 });
+	const current = await Libraries.get(Fixture.member, shared._id);
+	assert.equal(current.shared, false);
+	assert.equal(current.revision, shared.revision + 1);
+	assert.equal(current.snippets.length, library.snippets.length);
+	assert.deepEqual(await disable(), expected);
+});
+
+test('a web receipt keeps the committed snippet revision even when the latest library has advanced', async () => {
+	const ctx = Fixture.owner;
+	const { library } = await Fixture.create(ctx);
+	const snippet = library.snippets[0];
+	const body = { operation_id: randomUUID(), base_revision: library.revision, changes: [Fixture.change(snippet, 'First revision')] };
+	const req = { ctx, body, method: 'POST', route: { path: '/api/v2/libraries/:id/snippets' }, params: { id: library._id } };
+	const result = await Libraries.mutateV2(req, (fresh, session) => Libraries.upload(fresh, library._id, body, session));
+	const edited = result.library.snippets.find(item => item.id === snippet.id);
+	await Fixture.upload(ctx, result.library, [Fixture.change(edited, 'Newer revision')]);
+	const receipt = await Libraries.receipt(ctx, (await Libraries.operation(ctx, body.operation_id)).result);
+	assert.equal(receipt.saved_revision, edited.revision);
+	assert.equal(receipt.library.snippets.find(item => item.id === snippet.id).revision, edited.revision + 1);
 });

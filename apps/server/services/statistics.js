@@ -1,4 +1,4 @@
-import { mongoose, UsageEvent, StatisticsPreference, Library, Snippet, User, Member } from '../model/index.js';
+import { mongoose, UsageEvent, StatisticsPreference, Library, Snippet, Change, User, Member } from '../model/index.js';
 import { Support } from './support.js';
 import { Billing } from './billing.js';
 import { AccountAccess } from './account_access.js';
@@ -26,7 +26,7 @@ export class Statistics {
 		Support.assert(value && typeof value.event_id === 'string' && /^[a-zA-Z0-9-]{16,80}$/.test(value.event_id), 'Invalid usage event ID');
 		Support.assert(['copy', 'insert'].includes(value.action), 'Invalid usage action');
 		Support.assert(['web', 'desktop', 'terminal', 'extension', 'ios', 'android', 'mobile'].includes(value.client), 'Invalid usage client');
-		Support.assert(typeof value.snippet === 'string' && value.snippet.length <= 100 && value.snippet.length > 0, 'Invalid snippet ID');
+		Support.assert(typeof value.snippet === 'string' && value.snippet.length <= 128 && value.snippet.length > 0, 'Invalid snippet ID');
 		Support.assert(typeof value.occurred_at === 'string' || typeof value.occurred_at === 'number', 'Invalid usage date');
 		const occurred_at = new Date(value.occurred_at);
 		Support.assert(Number.isFinite(occurred_at.getTime()) && occurred_at.getTime() >= 0 && occurred_at.getTime() <= Date.now() + 300000, 'Invalid usage date');
@@ -43,14 +43,26 @@ export class Statistics {
 		const malformed = [...discarded];
 		await AccountAccess.write(ctx.account, async session => {
 			accepted.length = 0; discarded.splice(0, discarded.length, ...malformed);
-			const libraries = new Map((await Library.find({ account: ctx.account, _id: { $in: events.map(event => event.library) } }).session(session).read('primary').lean()).map(row => [String(row._id), row]));
-			const snippets = new Set((await Snippet.find({ account: ctx.account, id: { $in: events.map(event => event.snippet) } }).select('id library').session(session).read('primary').lean()).map(row => row.id + ':' + row.library));
+			const locations = new Map((await Support.transactionRead(Snippet.find({ account: ctx.account, id: { $in: events.map(event => event.snippet) } }).select('id library').lean(), session)).map(row => [row.id, String(row.library)]));
+			const ids = new Set([...events.map(event => event.library), ...locations.values()]);
+			const libraries = await Support.transactionRead(Library.find({ account: ctx.account, _id: { $in: [...ids] } }).lean(), session);
+			const readable = new Map(libraries.filter(library => Support.access(ctx, library).read).map(library => [String(library._id), library]));
+			// Offline uses stay with their original library. Require sync history and access at both ends.
+			const moved = events.filter(event => readable.has(event.library) && locations.get(event.snippet) !== event.library && readable.has(locations.get(event.snippet)));
+			const departures = new Set();
+			if (moved.length) {
+				const snippets = moved.map(event => event.snippet);
+				const filter = { account: ctx.account, kind: 'move', library: { $in: moved.map(event => event.library) }, departures: { $in: snippets } };
+				const changes = await Support.transactionRead(Change.find(filter).select({ library: 1, departures: { $setIntersection: ['$departures', { $literal: snippets }] } }).lean(), session);
+				for (const change of changes) for (const id of change.departures) departures.add(change.library + ':' + id);
+			}
 			const previous = new Set((await UsageEvent.find({ account: ctx.account, user: ctx.user, event_id: { $in: events.map(event => event.event_id) } }).select('event_id').session(session).read('primary').lean()).map(row => row.event_id));
 			const inserts = [];
 			for (const event of events) {
 				if (previous.has(event.event_id)) { accepted.push(event.event_id); continue; }
-				const library = libraries.get(event.library);
-				if (!library || !Support.access(ctx, library).read || !snippets.has(event.snippet + ':' + event.library)) { discarded.push(event.event_id); continue; }
+				const library = readable.get(event.library);
+				const current = locations.get(event.snippet);
+				if (!library || !readable.has(current) || (current !== event.library && !departures.has(event.library + ':' + event.snippet))) { discarded.push(event.event_id); continue; }
 				inserts.push({ ...event, account: ctx.account, user: ctx.user, shared: event.shared && library.shared === true });
 				previous.add(event.event_id);
 				accepted.push(event.event_id);

@@ -49,7 +49,7 @@ export class AdminSettings {
 		const template = await AdminSettings.template(key);
 		const values = { ...variables };
 		if (template.variables.includes('name') && !values.name) values.name = (await User.findOne({ email: to }).select('name').lean())?.name || 'there';
-		return Auth.mail.sendMail({ to, ...AdminSettings.render(template, values) });
+		return Auth.mail.sendMail({ to, ...AdminSettings.render(template, values) }, key);
 	}
 	static key() { const raw = process.env.GIT_ENCRYPTION_KEY || ''; const key = /^[a-f0-9]{64}$/i.test(raw) ? Buffer.from(raw, 'hex') : Buffer.from(raw); Support.assert(key.length === 32, 'Configure GIT_ENCRYPTION_KEY with 32 bytes or 64 hex characters', 503); return key; }
 	static encrypt(value) { const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', AdminSettings.key(), iv); const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]); return [iv, cipher.getAuthTag(), data].map(item => item.toString('hex')).join(':'); }
@@ -142,7 +142,13 @@ export class AdminSettings {
 		if (query.action) filter.operation = String(query.action).slice(0, 100);
 		if (query.actor) filter.actor = String(query.actor).slice(0, 254);
 		if (query.result === 'success') filter.status = { $lt: 400 }; else if (query.result === 'failure') filter.status = { $gte: 400 };
-		for (const [key, op] of [['from', '$gte'], ['to', '$lte']]) if (query[key]) { const date = new Date(query[key]); Support.assert(Number.isFinite(+date), 'Invalid date'); filter.createdAt = { ...filter.createdAt, [op]: date }; }
+		for (const [key, op] of [['from', '$gte'], ['to', '$lte']]) {
+			if (!query[key]) continue;
+			const date = new Date(query[key]);
+			Support.assert(Number.isFinite(+date), 'Invalid date');
+			if (key === 'to' && /^\d{4}-\d{2}-\d{2}$/.test(query[key])) date.setUTCHours(23, 59, 59, 999);
+			filter.createdAt = { ...filter.createdAt, [op]: date };
+		}
 		const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
 		const rows = await AdminAudit.aggregate([{ $unionWith: { coll: ApiAudit.collection.name, pipeline: [{ $addFields: { actor: { $toString: '$user' } } }] } }, { $match: filter }, { $sort: { createdAt: -1, _id: -1 } }, { $skip: (page - 1) * 50 }, { $limit: 51 }]);
 		return { rows: rows.slice(0, 50), more: rows.length > 50, page, query };

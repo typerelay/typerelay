@@ -104,6 +104,36 @@ test('failed account save preserves form and rows; success updates immediately w
 	} finally { dom.window.close(); }
 });
 
+for (const [query, name, status] of [
+	[{ q: 'Account', plan: 'free', page: 2 }, 'Renamed', 'active'],
+	[{ status: 'active', plan: 'free', page: 2 }, 'Account', 'suspended'],
+]) test(`an edit that leaves the ${query.q ? 'search' : 'status'} filter reconciles pagination`, async () => {
+	const original = Fixture.result('original', 1);
+	const search = '?' + new URLSearchParams(query);
+	const dom = await Fixture.browser('accounts', { accounts: [original.account], total: 51, page: 2, pages: 2, query }, search + '#accounts');
+	const { document, AdminUI } = dom.window;
+	try {
+		const container = document.getElementById('admin-accounts');
+		const rows = Array.from({ length: 50 }, (_, index) => Fixture.result('remaining-' + index, 1));
+		const pager_html = pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 1, query });
+		const calls = [];
+		AdminUI.request = (path, method) => { calls.push([path, method]); return method === 'PUT' ? Fixture.result(original.id, 2, name, status) : { rows, total: 50, page: 1, pager_html }; };
+		Object.assign(original.account, { domain: {}, override: {}, members: [] });
+		document.getElementById('admin-modal-body').innerHTML = pug.renderFile('./views/ajax/admin-account-form.pug', { account: original.account });
+		const form = document.querySelector('[data-admin-account]');
+		await AdminUI.submit({ target: form, submitter: form.querySelector('[type="submit"]'), preventDefault() {} });
+		assert.deepEqual(calls, [['/admin/api/accounts/original', 'PUT'], ['/admin/api/accounts' + search + '&format=fragments', undefined]]);
+		assert.equal(document.getElementById('admin-accounts'), container);
+		assert.equal(container.rows.length, 50);
+		assert.equal(document.getElementById('account-original'), null);
+		assert.equal(document.getElementById('account-total').textContent, '50');
+		assert.equal(document.getElementById('account-empty').hidden, true);
+		assert.equal(document.querySelector('#account-pager span').textContent, 'Page 1 of 1');
+		assert.equal(dom.window.location.search, '?' + new URLSearchParams({ ...query, page: 1 }));
+		assert.equal(dom.window.location.hash, '#accounts');
+	} finally { dom.window.close(); }
+});
+
 test('new account form keeps generated password readonly, copies it and normalizes creation fields', async () => {
 	const dom = await Fixture.browser(); const { document, AdminUI } = dom.window;
 	try {
@@ -119,5 +149,153 @@ test('new account form keeps generated password readonly, copies it and normaliz
 		dom.window.fetch = async (path, options) => { requestBody = JSON.parse(options.body); return { ok: false, json: async () => ({ error: 'Creation failed' }) }; };
 		await AdminUI.submit({ target: form, submitter, preventDefault() {} });
 		assert.equal(requestBody.password, password); assert.equal(requestBody.plan, 'free'); assert.equal(requestBody.send_signup_email, false); assert.equal(input.value, password); assert.equal(form.elements.owner_email.value, 'new@example.test'); assert.equal(errorShown, true);
+	} finally { dom.window.close(); }
+});
+
+test('late form loads and saves leave a newer admin draft open', async () => {
+	const dom = await Fixture.browser(); const { document, AdminUI } = dom.window;
+	try {
+		AdminUI.update(Fixture.result('one', 1));
+		const details = document.querySelector('#account-one [data-admin-form]');
+		const create = document.querySelector('[data-admin-form*="/new/"]');
+		const html = pug.renderFile('./views/ajax/admin-account-form.pug', { account: null, password: 'password' });
+		const slow = Promise.withResolvers();
+		AdminUI.request = path => path === details.dataset.adminForm ? slow.promise : html;
+		const opening = AdminUI.click({ target: details });
+		await AdminUI.click({ target: create });
+		const form = document.querySelector('[data-admin-account]');
+		form.elements.name.value = 'Unsaved';
+		slow.resolve('Outdated form');
+		await opening;
+		assert.equal(document.querySelector('[data-admin-account]'), form);
+		assert.equal(form.elements.name.value, 'Unsaved');
+		const save = Promise.withResolvers();
+		AdminUI.request = (_, method) => method === 'POST' ? save.promise : html;
+		let hides = 0;
+		AdminUI.modal = () => ({ hide() { hides++; }, show() {} });
+		const saving = AdminUI.submit({ target: form, submitter: form.querySelector('[type="submit"]'), preventDefault() {} });
+		document.getElementById('admin-modal').dispatchEvent(new dom.window.Event('hide.bs.modal'));
+		await AdminUI.click({ target: create });
+		const newer = document.querySelector('[data-admin-account]');
+		newer.elements.name.value = 'Keep';
+		const result = Fixture.result('two', 1, 'Unsaved');
+		AdminUI.request = async () => ({ rows: [result, Fixture.result('one', 1)], total: 2, pager_html: pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 1, query: {} }) });
+		save.resolve(result);
+		await saving;
+		assert.ok(document.getElementById('account-two'));
+		assert.equal(hides, 0);
+		assert.equal(newer.elements.name.value, 'Keep');
+	} finally { dom.window.close(); }
+});
+
+for (const page of [1, 2]) test(`creating an account reconciles filtered page ${page} without replacing retained rows`, async () => {
+	const query = { q: 'Account', status: 'active', plan: 'free', page };
+	const rows = Array.from({ length: 50 }, (_, index) => Fixture.result('existing-' + index, 1));
+	const dom = await Fixture.browser('accounts', { accounts: rows.map(row => row.account), page, pages: 2, query, total: 100 }, '?' + new URLSearchParams(query));
+	const { document, AdminUI } = dom.window;
+	try {
+		const table = document.getElementById('admin-accounts');
+		const retained = table.children[5];
+		const focused = retained.querySelector('button');
+		const search = document.getElementById('q');
+		search.value = 'Unsaved filter';
+		focused.focus();
+		const created = Fixture.result('newest', 1, 'New account');
+		const first = page === 1 ? created : Fixture.result('from-first-page', 1);
+		const calls = [];
+		AdminUI.request = async (path, method) => {
+			calls.push([path, method]);
+			return method === 'POST' ? created : { rows: [first, ...rows.slice(0, 49)], total: 101, pager_html: pug.renderFile('./views/ajax/admin-account-pager.pug', { page, pages: 3, query }) };
+		};
+		document.getElementById('admin-modal-body').innerHTML = pug.renderFile('./views/ajax/admin-account-form.pug', { account: null, password: 'password' });
+		const form = document.querySelector('[data-admin-account]');
+		await AdminUI.submit({ target: form, submitter: form.querySelector('[type="submit"]'), preventDefault() {} });
+		assert.deepEqual(calls, [['/admin/api/accounts', 'POST'], ['/admin/api/accounts?' + new URLSearchParams({ ...query, format: 'fragments' }), undefined]]);
+		assert.equal(document.getElementById('admin-accounts'), table);
+		assert.equal(table.rows.length, 50);
+		assert.equal(table.rows[0].dataset.accountId, first.id);
+		assert.equal(table.rows[6], retained);
+		assert.equal(document.activeElement, focused);
+		assert.equal(search.value, 'Unsaved filter');
+		assert.equal(document.getElementById('account-total').textContent, '101');
+		assert.equal(document.querySelector('#account-pager span').textContent, `Page ${page} of 3`);
+		const next = new URL(document.querySelector('#account-pager a:last-child').href);
+		assert.deepEqual(Object.fromEntries(next.searchParams), { ...query, page: String(page + 1) });
+		assert.equal(dom.window.location.search, '?' + new URLSearchParams(query));
+	} finally { dom.window.close(); }
+});
+
+test('admin AI model discovery forwards the abort signal', async () => {
+	const dom = await Fixture.browser('settings', { managani: {}, customCode: { js: '', css: '', origins: [] }, status: { smtp: true } });
+	try {
+		const { AdminUI } = dom.window;
+		const controller = new dom.window.AbortController();
+		const observed = Promise.withResolvers();
+		dom.window.fetch = (path, options) => {
+			observed.resolve({ path, signal: options.signal });
+			return new Promise((_, reject) => options.signal?.addEventListener('abort', () => reject(options.signal.reason), { once: true }));
+		};
+		const request = AdminUI.ai.request('/models', 'POST', { connection: 'provider' }, controller.signal);
+		const result = await observed.promise;
+		assert.equal(result.path, '/admin/api/ai/models');
+		assert.equal(result.signal, controller.signal);
+		controller.abort();
+		await assert.rejects(request, { name: 'AbortError' });
+	} finally { dom.window.close(); }
+});
+
+test('a late deletion poll cannot put a displaced row back on the current page', async () => {
+	const deleting = Fixture.result('old', 1, 'Old', 'deleting');
+	const dom = await Fixture.browser('accounts', { accounts: [deleting.account], total: 1 });
+	const { document, AdminUI } = dom.window;
+	try {
+		const poll = Promise.withResolvers();
+		const newest = Fixture.result('new', 1);
+		const pager_html = pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 2, query: {} });
+		AdminUI.request = path => path.endsWith('/deletion') ? poll.promise : { rows: [newest], total: 51, pager_html };
+		const pending = AdminUI.poll();
+		await AdminUI.reconcileAccounts();
+		poll.resolve(Fixture.result('old', 2, 'Old', 'deleting'));
+		await pending;
+		assert.equal(document.querySelector('#account-old'), null);
+		assert.equal(document.querySelector('#admin-accounts').rows.length, 1);
+		assert.equal(document.querySelector('#account-total').textContent, '51');
+	} finally { dom.window.close(); }
+});
+
+for (const page of [1, 2]) test(`a completed deletion redirects page ${page} to the last available page without losing filters`, async () => {
+	const deleting = Fixture.result('old', 1, 'Old', 'deleting');
+	const query = { plan: 'free', page };
+	const dom = await Fixture.browser('accounts', { accounts: [deleting.account], total: 51, pages: 2, page, query }, '?' + new URLSearchParams(query) + '#accounts');
+	const { document, AdminUI } = dom.window;
+	try {
+		const pager_html = pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 1, query });
+		const rows = Array.from({ length: 50 }, (_, index) => Fixture.result('remaining-' + index, 1));
+		AdminUI.request = async path => path.endsWith('/deletion') ? { deleted: 'old' } : { rows, page: 1, total: 50, pager_html };
+		await AdminUI.poll();
+		assert.equal(document.querySelector('#account-old'), null);
+		assert.equal(document.querySelector('#admin-accounts').rows.length, 50);
+		assert.equal(document.querySelector('#account-total').textContent, '50');
+		assert.equal(document.querySelector('#account-pager span').textContent, 'Page 1 of 1');
+		assert.equal(dom.window.location.href, 'https://app.example.test/admin?plan=free&page=1#accounts');
+	} finally { dom.window.close(); }
+});
+
+test('a failed page refresh still confirms that a purge retry was queued', async () => {
+	const failed = Fixture.result('one', 1, 'One', 'failed');
+	const dom = await Fixture.browser('accounts', { accounts: [failed.account], total: 1, query: { status: 'failed' } }, '?status=failed');
+	const { document, AdminUI, Swal } = dom.window;
+	try {
+		const alerts = [];
+		Swal.fire = options => alerts.push(options);
+		AdminUI.request = async (path, method) => {
+			if (method === 'POST') return Fixture.result('one', 2, 'One', 'deleting');
+			throw new Error('Refresh unavailable');
+		};
+		await AdminUI.click({ target: document.querySelector('[data-admin-retry]') });
+		assert.equal(alerts.length, 1);
+		assert.equal(alerts[0].icon, 'warning');
+		assert.equal(alerts[0].title, 'Purge retry queued');
+		assert.match(alerts[0].text, /list could not be updated/);
 	} finally { dom.window.close(); }
 });

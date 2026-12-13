@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mongoose, Account, Library, Snippet, SnippetAsset, Conflict, Change, Operation, UsageEvent, Device, Member } from '../model/index.js';
+import { mongoose, User, Account, Library, Snippet, SnippetAsset, Conflict, Change, Operation, UsageEvent, Device, Member, PersonalAbbreviation } from '../model/index.js';
 import { Libraries } from '../services/libraries.js';
+import Ajv from 'ajv';
+import { ApiSchema } from '../api/openapi.js';
+import { PublicApi } from '../api/public.js';
 import { Statistics } from '../services/statistics.js';
 import { Assets } from '../services/assets.js';
 import { RichText } from '../services/rich_text.js';
@@ -101,7 +104,7 @@ test('usage batches discard invalid IDs/dates, deduplicate, and insert once per 
 	const invalidIds = [null, false, {}, ['abcdefghijklmnop'], 1234567890123456].map(event_id => ({ ...valid, event_id }));
 	t.mock.method(Library, 'find', () => Fixture.query([Fixture.library])); t.mock.method(Snippet, 'find', () => Fixture.query([{ id: valid.snippet, library: valid.library }])); t.mock.method(UsageEvent, 'find', () => Fixture.query([]));
 	t.mock.method(UsageEvent, 'insertMany', async rows => { assert.equal(rows.length, 1); assert.equal(rows[0].account, Fixture.ctx.account); });
-	t.mock.method(AccountAccess, 'write', async (id, action) => { await action({}); return action({}); });
+	t.mock.method(AccountAccess, 'write', async (id, action) => { const session = { inTransaction: () => true }; await action(session); return action(session); });
 	assert.deepEqual(await Statistics.ingest(Fixture.ctx, { events: [...invalid, ...invalidIds, valid, valid] }), { accepted: [valid.event_id, valid.event_id], discarded: invalid.map(event => event.event_id) });
 	assert.equal(UsageEvent.insertMany.mock.callCount(), 2); assert.equal(Library.find.mock.callCount(), 2); assert.equal(Snippet.find.mock.callCount(), 2);
 });
@@ -135,4 +138,142 @@ for (const cursor of [0, 1, 50, 100, 101]) test(`sync cursor ${cursor} uses a fu
 test('helper failure does not spawn a process per entry', async t => {
 	t.mock.method(Yaml, 'each', async () => { throw new Error('helper unavailable'); }); t.mock.method(Yaml, 'validate', async () => assert.fail('per-entry fallback ran'));
 	await assert.rejects(Libraries.failures([{ replace: 'one' }, { replace: 'two' }]), /helper unavailable/); assert.equal(Yaml.each.mock.callCount(), 1);
+});
+
+test('personal state skips empty overrides and queries only their accessible snippet IDs', async t => {
+	const overrides = [];
+	t.mock.method(PersonalAbbreviation, 'find', () => Fixture.query(overrides));
+	t.mock.method(Library, 'find', () => assert.fail('library visibility is already available'));
+	t.mock.method(Snippet, 'find', filter => {
+		assert.deepEqual(filter.id.$in, ['kept', 'removed']);
+		assert.deepEqual(filter.library.$in, [Fixture.library._id]);
+		assert.equal(filter.state.$ne, 'purged');
+		return Fixture.query([{ id: 'kept' }]);
+	});
+	assert.deepEqual(await Libraries.personalState(Fixture.ctx), []);
+	overrides.push({ snippet: 'kept' }, { snippet: 'removed' });
+	assert.deepEqual(await Libraries.personalState(Fixture.ctx, null, [Fixture.library]), [overrides[0]]);
+});
+
+test('HTML and RTF commands stay literal until reviewed, ordinary rich text keeps formatting', async () => {
+	const source = { folders: [{ name: 'Source', snippets: [
+		{ shortcut: 'day', html: '<p>Hello &#123;&#123;date}}</p>' },
+		{ shortcut: 'who', body: String.raw`{\rtf1 Hello \{\{name\}\}}` },
+		{ shortcut: 'key', html: '<p>Hello {{key:enter}}</p>' },
+		{ shortcut: 'safe', html: '<p>Hello <b>world</b></p>' }
+	] }] };
+	const { entries } = await Libraries.previewImport('textblaze', { source });
+	for (const [index, marker] of ['date', 'name', 'key:enter'].entries()) {
+		const item = entries[index];
+		assert.equal(item.error, undefined);
+		assert.equal(item.trigger, null);
+		assert.equal(item.review, true);
+		assert.equal(item.content.type, 'code');
+		assert.equal(item.content.text.trim(), 'Hello {{' + marker + '}}');
+	}
+	assert.equal(entries[3].trigger, 'safe');
+	assert.equal(entries[3].content.type, 'rich_text');
+	assert.equal(entries[3].content.text, 'Hello world');
+});
+
+test('usage keeps valid long snippet IDs through the creation limit', () => {
+	const event = { event_id: randomUUID(), library: Fixture.library._id, occurred_at: Date.now(), action: 'copy', client: 'web', characters: 1 };
+	for (const length of [100, 101, 128]) assert.equal(Statistics.event({ ...event, snippet: 'x'.repeat(length) }).snippet.length, length);
+	assert.throws(() => Statistics.event({ ...event, snippet: 'x'.repeat(129) }), /Invalid snippet ID/);
+});
+
+test('forms fetch one record and only the metadata used by that form', async t => {
+	const previous = process.env.NODE_ENV;
+	process.env.NODE_ENV = 'test';
+	t.after(() => { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; });
+	const { Server } = await import('../app.js');
+	const { Team } = await import('../services/team.js');
+	const library = { ...Fixture.library, name: 'Here', shared: true };
+	const ctx = { ...Fixture.ctx, entitlements: { capabilities: { sharing: true } } };
+	const snippet = { id: 'test-snippet-001', content: { version: 1, type: 'plain_text', text: 'Hello' } };
+	t.mock.method(Library, 'findOne', () => Fixture.query(library));
+	t.mock.method(Library, 'find', () => Fixture.query([library, { ...library, _id: 'other', name: 'Other' }, { ...library, _id: 'private', creator: 'another', shared: false }]));
+	t.mock.method(Snippet, 'find', () => assert.fail('read the full snippet list'));
+	t.mock.method(Snippet, 'findOne', filter => { assert.equal(filter.library, library._id); assert.equal(filter.id, snippet.id); return Fixture.query(snippet); });
+	t.mock.method(PersonalAbbreviation, 'findOne', () => Fixture.query(null));
+	t.mock.method(Team, 'list', async () => ({ members: [], groups: [] }));
+	const render = async (kind, id) => {
+		let html;
+		await Server.form({ params: { kind }, ctx, query: { library: library._id, snippet: id } }, { render(view, data) { html = Support.render('./views/' + view + '.pug', data); } });
+		return html;
+	};
+	await render('snippet');
+	assert.equal(Snippet.findOne.mock.callCount(), 0);
+	assert.match(await render('personal', snippet.id), /personal-trigger/);
+	assert.equal(Library.find.mock.callCount(), 0);
+	const html = await render('snippet', snippet.id);
+	assert.match(html, /Hello/);
+	assert.match(html, /Other/);
+	assert.doesNotMatch(html, /value="private"/);
+	assert.match(await render('move'), /Other/);
+	assert.equal(Team.list.mock.callCount(), 0);
+	await render('library');
+	assert.equal(Team.list.mock.callCount(), 1);
+	assert.equal(Library.find.mock.callCount(), 2);
+	assert.equal(Snippet.findOne.mock.callCount(), 2);
+});
+
+test('v3 resolution requires the reviewed library even when a destination has the same revision', async t => {
+	const validate = new Ajv({ strict: false }).compile(ApiSchema.body({ id: 'resolve_conflict', mutation: true }));
+	const body = { operation_id: randomUUID(), base_revision: 1, choice: 'server' };
+	assert.equal(validate(body), false);
+	assert.equal(validate.errors[0].params.missingProperty, 'base_library');
+	const { _id: id } = Fixture.library;
+	t.mock.method(Conflict, 'findOne', () => Fixture.query({ _id: id, library: id }));
+	t.mock.method(Libraries, 'get', async () => Fixture.library);
+	t.mock.method(Conflict, 'deleteOne', async () => {});
+	const resolve = base_library => PublicApi.run('resolve_conflict', Fixture.ctx, { id }, { ...body, base_library }, {}, {});
+	await assert.rejects(resolve(Fixture.ctx.account), /Library changed/);
+	assert.equal(Conflict.deleteOne.mock.callCount(), 0);
+	assert.equal(validate({ ...body, base_library: id }), true);
+	assert.equal((await resolve(id)).resolved, id);
+});
+
+test('missing SnippetsLab folders share one fallback and the active limit is checked before creating libraries', async t => {
+	const contents = { snippets: ['missing1', 'missing2', ''].map(folder => ({ folder, fragments: [{ content: 'Text' }] })) };
+	const preview = await Libraries.snippetsLab({ contents });
+	assert.deepEqual(preview.entries.map(entry => entry.folder), ['', '', '']);
+	assert.equal(preview.warnings.length, 1);
+	const active = Array.from({ length: 255 }, () => ({ snippets: [] }));
+	t.mock.method(Libraries, 'list', async () => active);
+	t.mock.method(Library, 'find', () => Fixture.query([]));
+	const create = t.mock.method(Libraries, 'create', async (ctx, body) => body);
+	t.mock.method(Libraries, 'validateVisible', async () => {});
+	const body = { [Libraries.importPreview]: preview, selected: preview.entries.map(({ key }) => ({ key })) };
+	const result = await Libraries.commitImport(Fixture.ctx, 'snippetslab', body, {});
+	assert.equal(result.libraries.length, 1);
+	assert.equal(result.libraries[0].snippets.length, 3);
+	active.push({ snippets: [] });
+	await assert.rejects(Libraries.commitImport(Fixture.ctx, 'snippetslab', body, {}), /Active libraries exceed/);
+	assert.equal(create.mock.callCount(), 1);
+});
+
+test('SnippetsLab rejects malformed nested records as invalid input', async () => {
+	for (const contents of [{ folders: [null], snippets: [] }, { snippets: [null] }, { snippets: [{ fragments: [null] }] }]) {
+		await assert.rejects(Libraries.snippetsLab({ contents }), error => error.status === 400);
+	}
+});
+
+test('unconfirmed account cleanup advances past failures and retries them only on another run', async t => {
+	const users = Array.from({ length: 50 }, (_, index) => ({ _id: index + 1 }));
+	const seen = [];
+	t.mock.method(User, 'find', filter => ({
+		select() { return this; },
+		sort(order) { assert.deepEqual(order, { _id: 1 }); return this; },
+		limit(count) { return { lean: async () => users.filter(user => user._id > (filter._id?.$gt || 0)).slice(0, count) }; },
+	}));
+	t.mock.method(mongoose.connection, 'transaction', async action => action({}));
+	t.mock.method(User, 'findOneAndUpdate', ({ _id }) => {
+		seen.push(_id);
+		if (_id <= 25) throw new Error('Retry this account');
+		return { lean: async () => null };
+	});
+	t.mock.method(console, 'error', () => {});
+	assert.deepEqual(await AdminAccounts.expireUnconfirmed(), { checked: 50, deleted: 0, kept: 0, failed: 25 });
+	assert.deepEqual(seen, users.map(user => user._id));
 });

@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
-use typerelay_client::{database::Database, editor::Paths, settings::{EU_SERVER, US_SERVER}, sync::Sync};
+use typerelay_client::{database::Database, settings::{EU_SERVER, US_SERVER}, sync::Sync};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action { Connect, Disconnect, Enroll, ImportYaml, ImportBundle, ImportEspanso, Export, Drafts, Recovery, Conflicts, Personal, Language, Indent, Validate, MigrateCheck, Migrate, Help, SaveAsNew, Review, DraftExport, DraftDestination, MergeConflict }
@@ -41,14 +41,18 @@ impl Workflow {
 impl App {
     pub(super) fn refresh_draft(&mut self) -> Result<()> {
         self.check_identity()?;
-        self.refresh_saved_draft()
+        if self.draft_record.is_none() { return Ok(()); }
+        self.refresh_saved_draft(&Database::open(&self.store.directory)?)
     }
-    fn refresh_saved_draft(&mut self) -> Result<()> {
-        let Some(previous)=self.draft_record.clone() else{return Ok(());};
-        let db=Database::open(&self.store.directory)?;
-        if let Some(stored)=db.drafts(&self.identity)?.into_iter().find(|row|row.id==previous.id) {
+    fn refresh_saved_draft(&mut self, db: &Database) -> Result<()> {
+        let Some(previous)=&self.draft_record else{return Ok(());};
+        if let Some(stored)=db.draft(&self.identity,&previous.id)? {
             anyhow::ensure!(stored.entry==previous.entry && stored.updated_at==previous.updated_at,"Draft changed outside this terminal; reload it");
-            if let Some(file)=&mut self.file {file.id=stored.file.id.clone();}
+            if let Some(file) = &mut self.file {
+                anyhow::ensure!(file.id == previous.file.id && self.editing.and_then(|index| file.ids.get(index)) == previous.file.ids.first(), "Draft belongs to another snippet. Reopen Drafts");
+                file.id = stored.file.id.clone();
+                if let (Some(index), Some(id)) = (self.editing, stored.file.ids.first()) { file.ids[index] = id.clone(); }
+            }
             if self.move_destination==previous.destination{self.move_destination=stored.destination.clone();}
             self.draft_record=Some(stored);
         } else {
@@ -57,19 +61,20 @@ impl App {
         }
         Ok(())
     }
-    pub(super) fn verify_draft(&self, draft: &Draft) -> Result<()> { self.check_identity()?;anyhow::ensure!(Database::open(&self.store.directory)?.drafts(&self.identity)?.iter().any(|row|serde_json::to_value(row).ok()==serde_json::to_value(draft).ok()),"Draft changed or was removed; reload Drafts");Ok(()) }
+    pub(super) fn verify_draft(&self, draft: &Draft) -> Result<()> { self.check_identity()?;anyhow::ensure!(Database::open(&self.store.directory)?.draft(&self.identity,&draft.id)?.is_some_and(|row|serde_json::to_value(row).ok()==serde_json::to_value(draft).ok()),"Draft changed or was removed; reload Drafts");Ok(()) }
     pub(super) fn check_identity(&self) -> Result<()> { anyhow::ensure!(Draft::identity(self.settings.config_dir())?==self.identity,"Connection changed in another session. Quit and reopen; drafts remain isolated by account and server");Ok(()) }
     pub(crate) fn persist_draft(&mut self, force: bool) -> Result<()> {
         if !matches!(self.effective_screen(),Screen::Edit|Screen::Image) || self.file.is_none() || (!force && !self.dirty() && self.draft_record.is_none()) { return Ok(()); }
         if !self.quit {self.check_identity()?;}
-        self.refresh_saved_draft()?;
+        let db=Database::open(&self.store.directory)?;
+        self.refresh_saved_draft(&db)?;
         if self.file.is_none(){return Ok(());}
         let entry=self.draft();
-        if self.draft_record.as_ref().is_some_and(|draft|draft.entry==entry&&draft.destination==self.move_destination) { return Ok(()); }
+        if self.draft_record.as_ref().is_some_and(|draft|draft.entry==entry&&draft.destination==self.move_destination&&draft.destination_audience==self.move_audience) { return Ok(()); }
         let mut draft=self.draft_record.clone().unwrap_or_else(||Draft::new(self.file.as_ref().unwrap(),self.editing,entry.clone(),self.move_destination.clone()));
         if self.draft_lock.is_none() { self.draft_lock=Some(Draft::claim(&self.store.directory,&draft.id)?); }
-        draft.entry=entry;draft.destination=self.move_destination.clone();draft.updated_at=chrono::Utc::now().to_rfc3339();
-        Database::open(&self.store.directory)?.put_draft(&self.identity,&draft,self.draft_record.as_ref())?;
+        draft.entry=entry;draft.destination=self.move_destination.clone();draft.destination_audience=self.move_audience.clone();draft.updated_at=chrono::Utc::now().to_rfc3339();
+        db.put_draft(&self.identity,&draft,self.draft_record.as_ref())?;
         self.draft_record=Some(draft);
         Ok(())
     }
@@ -84,12 +89,20 @@ impl App {
         if let Some(draft)=&self.draft_record { Database::open(&self.store.directory)?.discard_draft(&self.identity,draft)?; }
         self.draft_record=None;self.draft_lock=None;Ok(())
     }
+    pub(super) fn conflict_copy(&self) -> bool {
+        self.draft_record.as_ref().is_some_and(|draft| draft.conflict.is_some() && self.move_destination.as_ref().unwrap_or(&draft.file.id) != &draft.origin_library)
+    }
     pub(super) fn save_snippet(&mut self, as_new: bool) -> Result<()> {
         self.persist_draft(true)?;
         let draft=self.draft_record.as_ref().context("No draft to save")?;
-        if !as_new && let Some(id)=&draft.conflict {return self.start_operation(Action::MergeConflict,json!({"id":id,"choice":"merged","value":draft.entry.value(),"draft":draft}));}
+        if !as_new && let Some(id)=&draft.conflict {
+            anyhow::ensure!(!self.conflict_copy(), "To save in another library, use Save as New. To resolve the conflict, select its original library");
+            let library = Database::open(&self.store.directory)?.library(&draft.origin_library)?;
+            anyhow::ensure!(Some(Database::audience(&library)) == draft.destination_audience.as_deref(), "Sharing changed. Review the destination again");
+            return self.start_operation(Action::MergeConflict,json!({"id":id,"library":draft.origin_library,"base_revision":draft.conflict_revision,"choice":"merged","value":draft.entry.value(),"draft":draft}));
+        }
         let saved=Database::open(&self.store.directory)?.save_draft(&self.identity,draft,as_new)?;
-        self.original_entry=Some(draft.entry.clone());self.file=Some(saved);self.editing=None;self.move_destination=None;self.draft_record=None;self.draft_lock=None;
+        self.original_entry=Some(draft.entry.clone());self.file=Some(saved);self.editing=None;self.move_destination=None;self.move_audience=None;self.draft_record=None;self.draft_lock=None;
         self.screen=if std::mem::take(&mut self.global_edit){Screen::Files}else{Screen::Browse};
         self.reload_files(false)?;self.snippets_state.select(Some(0));self.retain_selection();
         self.message("Saved locally. Enrolled-library changes are queued for background sync.",false);
@@ -99,16 +112,19 @@ impl App {
     pub(super) fn show_drafts(&mut self) -> Result<()> {
         // An active resumed draft keeps navigation gated until it is saved or discarded.
         if self.draft_record.is_some() {self.draft_gate=true;return Ok(());}
-        self.check_identity()?;let rows=Draft::available(&self.store.directory,Database::open(&self.store.directory)?.drafts(&self.identity)?)?;
+        self.check_identity()?;
+        let db = Database::open(&self.store.directory)?;
+        db.restore_draft_identity(self.settings.config_dir(), &self.identity)?;
+        let rows = Draft::available(&self.store.directory,db.drafts(&self.identity)?)?;
         self.draft_gate = !rows.is_empty();self.workflow=Some(Workflow::drafts(rows));
         if !self.draft_gate { self.workflow=None;self.screen=Screen::Files;self.reload_files(false)?;self.message("All drafts resolved",false); }
         Ok(())
     }
     pub(super) fn resume_draft(&mut self, draft: Draft) -> Result<()> {
         self.ensure_idle()?;self.check_identity()?;let lock=Draft::claim(&self.store.directory,&draft.id)?;
-        anyhow::ensure!(Database::open(&self.store.directory)?.drafts(&self.identity)?.iter().any(|row|row.id==draft.id&&row.updated_at==draft.updated_at),"Draft changed; reopen Drafts");
+        anyhow::ensure!(Database::open(&self.store.directory)?.draft(&self.identity,&draft.id)?.is_some_and(|row|row.updated_at==draft.updated_at),"Draft changed; reopen Drafts");
         self.file=Some(draft.file.clone());self.editing=(!draft.file.ids.is_empty()).then_some(0);self.original_entry=draft.file.entries.first().cloned();
-        self.title=Self::text(&draft.entry.title);self.trigger=Self::text(&draft.entry.trigger);self.expansion=Self::text(&draft.entry.replace);self.language=draft.entry.language.clone();self.variables=draft.entry.variables.clone();self.code=draft.entry.kind=="code";self.rich=draft.entry.kind=="rich_text";self.template=draft.entry.kind=="template";self.rich_preview=false;self.move_destination=draft.destination.clone();self.editor_focus=1;self.screen=Screen::Edit;self.workflow=None;self.draft_record=Some(draft);self.draft_lock=Some(lock);self.writing_undo.clear();self.message("Draft resumed. Commands: save as new, destination, code settings, or export.",false);Ok(())
+        self.title=Self::text(&draft.entry.title);self.trigger=Self::text(&draft.entry.trigger);self.expansion=Self::text(&draft.entry.replace);self.language=draft.entry.language.clone();self.variables=draft.entry.variables.clone();self.code=draft.entry.kind=="code";self.rich=draft.entry.kind=="rich_text";self.template=draft.entry.kind=="template";self.rich_preview=false;self.move_destination=draft.destination.clone();self.move_audience=draft.destination_audience.clone();self.editor_focus=1;self.screen=Screen::Edit;self.workflow=None;self.draft_record=Some(draft);self.draft_lock=Some(lock);self.writing_undo.clear();self.message("Draft resumed. Commands: save as new, destination, code settings, or export.",false);Ok(())
     }
     pub(super) fn show_recovery(&mut self) -> Result<()> {
         let db = Database::open(&self.store.directory)?;
@@ -117,14 +133,7 @@ impl App {
         self.sync_details = super::SyncDetails::load(&db)?;
         view.rows=rows.into_iter().rev().map(|mut row|{row["label"]=json!(format!("{} · {}",row["library_name"].as_str().unwrap_or("Unavailable library"),row["reason"].as_str().unwrap_or("Rejected edit")));row}).collect();self.workflow=Some(view);Ok(())
     }
-    pub(super) fn recovered_entry(row: &Value) -> Result<Match> {
-        let data=&row["data"];
-        let value=[&data["value"],&data["record"],&data["item"]["value"],data].into_iter().find(|value|value["content"].is_object()).context("This recovery contains an operation; export it before dismissal")?;
-        Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?.into_iter().next().context("No recoverable snippet")
-    }
     pub(super) fn current_library(&self) -> Result<(String,String)> { if self.screen==Screen::Files {self.file_state.selected().and_then(|i|i.checked_sub(1)).and_then(|i|self.files.get(i)).map(|file|(file.id.clone(),file.name.clone()))}else{self.file.as_ref().map(|file|(file.id.clone(),file.name.clone()))}.context("Select a library first") }
-    pub(super) fn current_name(&self) -> Result<String> { Ok(self.current_library()?.1) }
-    fn recovery_has_assets(row: &Value) -> bool { Self::recovered_entry(row).is_ok_and(|entry|entry.value()["content"]["assets"].as_array().is_some_and(|assets|!assets.is_empty())) }
     pub(super) fn cancel_operation(&mut self) { if let Some((cancelled,_))=&self.operation { cancelled.store(true,std::sync::atomic::Ordering::SeqCst); } }
     pub(super) fn operation_tick(&mut self) -> bool {
         let result=self.operation.as_ref().and_then(|(_,receiver)|receiver.try_recv().ok());
@@ -139,7 +148,27 @@ impl App {
         self.check_identity()?;
         anyhow::ensure!(self.operation.is_none(),"An operation is running; use Cancel operation in Commands (esc)");
         let root=self.settings.config_dir().to_path_buf();let expected=self.identity.clone();let directory=self.store.directory.clone();let cancelled=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let signal=cancelled.clone();let(sender,receiver)=std::sync::mpsc::channel();
-        std::thread::spawn(move||{let result=(||{let identity=Draft::identity(&root)?;let sync=Sync::new(root,directory.clone())?;match action {Action::Connect=>sync.connect_cancellable(context["server"].as_str().context("Server URL required")?,true,false,&signal)?,Action::Disconnect=>sync.disconnect()?,Action::Enroll=>sync.enroll(context["name"].as_str().context("Library required")?)?,Action::Conflicts|Action::MergeConflict=>sync.resolve_conflict_as(Some(&expected),context["id"].as_str().context("Conflict required")?,context["choice"].as_str().context("Choice required")?,context.get("value").cloned())?,_=>anyhow::bail!("Unsupported operation")};if let Some(draft)=context.get("draft"){let draft:Draft=serde_json::from_value(draft.clone())?;Database::open(&directory)?.discard_draft(&identity,&draft)?;}Ok(format!("{} complete",action.label()))})();let _=sender.send(result);});
+        std::thread::spawn(move || {
+            let result = (|| {
+                let sync = Sync::new(root, directory.clone())?;
+                match action {
+                    Action::Connect => sync.connect_cancellable(context["server"].as_str().context("Server URL required")?, true, false, &signal)?,
+                    Action::Disconnect => sync.disconnect()?,
+                    Action::Enroll => sync.enroll_id(context["id"].as_str().context("Library required")?)?,
+                    Action::Conflicts | Action::MergeConflict => {
+                        let draft = context.get("draft").cloned().map(serde_json::from_value::<Draft>).transpose()?;
+                        let warning = sync.resolve_conflict_as(Some(&expected), context["id"].as_str().context("Conflict required")?, context["library"].as_str().context("Conflict library required")?, context["base_revision"].as_i64().context("Review the conflict again before submitting")?, context["choice"].as_str().context("Choice required")?, context.get("value").cloned())?;
+                        if let Some(draft) = draft {
+                            Database::open(&directory).and_then(|db| db.discard_draft(&expected, &draft)).context("Conflict resolved. Could not remove the local draft")?;
+                        }
+                        return Ok(warning.unwrap_or_else(|| "Conflict resolved".into()));
+                    }
+                    _ => anyhow::bail!("Unsupported operation"),
+                }
+                Ok(format!("{} complete", action.label()))
+            })();
+            let _ = sender.send(result);
+        });
         self.operation=Some((cancelled,receiver));self.workflow=None;if matches!(action,Action::Connect|Action::Disconnect|Action::MergeConflict){self.screen=Screen::Files;}self.message("Operation running · ctrl+p, esc cancels browser authentication · terminal remains responsive",false);Ok(())
     }
     pub(super) fn command(&mut self, action: Action) -> Result<()> {
@@ -163,7 +192,7 @@ impl App {
                 }
                 else { let mut view=Workflow::new(Mode::Confirm,"Disconnect this device? Local libraries are retained.");view.context=json!({"disconnect":true});self.workflow=Some(view); }
             },
-            Action::Enroll=>{let name=self.current_name()?;self.start_operation(action,json!({"name":name}))?;},
+            Action::Enroll=>{let(id,_)=self.current_library()?;self.start_operation(action,json!({"id":id}))?;},
             Action::ImportYaml|Action::ImportBundle=>self.workflow=Some(Workflow::form(action,&[("Source path",String::new()),("New library name",String::new())],Value::Null)),
             Action::ImportEspanso=>self.workflow=Some(Workflow::form(action,&[("Espanso source path",String::new()),("New YAML destination path",String::new())],Value::Null)),
             Action::Export=>{let(id,name)=self.current_library()?;self.workflow=Some(Workflow::form(action,&[("Destination path (.yml or .typerelay.zip)",String::new())],json!({"id":id,"name":name})));},
@@ -188,15 +217,19 @@ impl App {
             Action::ImportYaml=>{db.import(&values[1],&std::fs::read_to_string(first)?)?;},
             Action::ImportBundle=>{db.import_bundle(&values[1],std::path::Path::new(first))?;},
             Action::ImportEspanso=>{let(imported,warnings)=typerelay_client::config::FileStore::convert_espanso(std::path::Path::new(first),std::path::Path::new(&values[1]))?;self.workflow=Some(Workflow::message("Espanso converted",format!("{imported} static snippets converted. {} skipped. Import the new YAML to create a library.\n{}",warnings.len(),warnings.join("\n"))));return Ok(());},
-            Action::Export=>{let file=db.editor_id(context["id"].as_str().context("Library required")?)?;db.export_entries(&file.name,&file.entries,std::path::Path::new(first))?;},
+            Action::Export=>{db.export_library(context["id"].as_str().context("Library required")?,std::path::Path::new(first))?;},
             Action::DraftExport=>{
                 if !context["draft"].is_null() {let draft:Draft=serde_json::from_value(context["draft"].clone())?;self.verify_draft(&draft)?;db.export_entries(&draft.file.name,&[draft.entry],std::path::Path::new(first))?;}
-                else {anyhow::ensure!(db.recovery()?.iter().any(|row|row["id"]==context["recovery"]["id"]),"Recovery removed; reopen Recovery");if Self::recovery_has_assets(&context["recovery"]) {anyhow::ensure!(first.ends_with(".typerelay.zip"),"Export a .typerelay.zip bundle to preserve images");db.export_entries(context["recovery"]["library_name"].as_str().unwrap_or("Recovery"),&[Self::recovered_entry(&context["recovery"])?],std::path::Path::new(first))?;}else{Paths::atomic_write(std::path::Path::new(first),serde_json::to_string_pretty(&context["recovery"])?.as_bytes(),true)?;}let id=context["recovery"]["id"].as_str().context("Recovery ID missing")?;db.set_meta(&format!("tui_recovery_preserved:{id}"),&json!(true))?;}
+                else {db.export_recovery(context["recovery"]["id"].as_str().context("Recovery ID missing")?,std::path::Path::new(first))?;}
             },
             Action::DraftDestination=>{
                 let destination=db.editor(first)?;db.editable(&destination.id)?;
                 if let Some(draft)=context.get("draft").filter(|draft|!draft.is_null()&&context["active"]!=true) {self.resume_draft(serde_json::from_value(draft.clone())?)?;}
-                self.move_destination=Some(destination.id);self.persist_draft(true)?;
+                let library = db.library(&destination.id)?;
+                self.move_audience = Some(Database::audience(&library).to_owned());
+                self.move_destination = self.file.as_ref().is_none_or(|file| file.id != destination.id).then_some(destination.id);
+                self.move_choices = vec![library];
+                self.persist_draft(true)?;
             },
             Action::Personal=>db.personal_edit(context["library"].as_str().context("Library required")?,context["id"].as_str().context("Snippet required")?,(!first.is_empty()).then_some(first),context["revision"].as_i64().unwrap_or(0),values.get(1).filter(|value|!value.is_empty()).map(String::as_str))?,
             Action::MigrateCheck|Action::Migrate=>{
@@ -280,17 +313,32 @@ impl App {
                         }
                     },
                     Mode::Recovery=>{anyhow::ensure!(Database::open(&self.store.directory)?.recovery()?.iter().any(|current|current["id"]==row["id"]),"Recovery removed; reopen Recovery");match code.unwrap() {
-                        KeyCode::Char('c')=>{typerelay_client::clipboard::PasteJob::copy_text(serde_json::to_string_pretty(&row["data"])?)?;if Self::recovery_has_assets(&row) {self.message("Recovery copied without images; export a .typerelay.zip bundle to preserve them",true);}else{Database::open(&self.store.directory)?.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.message("Recovery copied; d explicitly dismisses",false);}},
-                        KeyCode::Char('e')=>{let label=if Self::recovery_has_assets(&row) {"New .typerelay.zip path (preserves images)"}else{"New JSON export path"};self.workflow=Some(Workflow::form(Action::DraftExport,&[(label,String::new())],json!({"recovery":row})));},
+                        KeyCode::Char('c')=>{typerelay_client::clipboard::PasteJob::copy_text(serde_json::to_string_pretty(&row["data"])?)?;if Database::recovery_has_assets(&row) {self.message("Recovery copied without images; export a .typerelay.zip bundle to preserve them",true);}else{Database::open(&self.store.directory)?.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.message("Recovery copied; d explicitly dismisses",false);}},
+                        KeyCode::Char('e')=>{let label=if Database::recovery_has_assets(&row) {"New .typerelay.zip path (preserves images)"}else{"New JSON export path"};self.workflow=Some(Workflow::form(Action::DraftExport,&[(label,String::new())],json!({"recovery":row})));},
                         KeyCode::Char('r')|KeyCode::Enter=>{
-                            self.ensure_idle()?;let entry=Self::recovered_entry(&row)?;let file=Database::open(&self.store.directory)?.editor(&self.current_name()?)?;let mut draft=Draft::new(&file,None,entry,None);draft.origin_library=row["library"].as_str().unwrap_or(&file.id).into();draft.origin_snippet=row["snippet"].as_str().map(str::to_owned);let db=Database::open(&self.store.directory)?;db.put_draft(&self.identity,&draft,None)?;db.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.draft_gate=true;self.resume_draft(draft)?;
+                            self.ensure_idle()?;let entry=Database::recovered_entry(&row)?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(&self.current_library()?.0)?;let mut draft=Draft::new(&file,None,entry,None);draft.origin_library=row["library"].as_str().unwrap_or(&file.id).into();draft.origin_snippet=row["snippet"].as_str().map(str::to_owned);draft.recovery_id=Some(row["id"].as_str().context("Missing ID")?.to_owned());db.put_draft(&self.identity,&draft,None)?;self.draft_gate=true;self.resume_draft(draft)?;
                         },
                         KeyCode::Char('d')=>{let mut view=Workflow::new(Mode::Confirm,"Dismiss preserved recovery? y confirms · esc cancels");view.context=json!({"recovery":row["id"]});self.workflow=Some(view);},_=>(),
                     }
                     },
                     Mode::Conflicts=>match code.unwrap() {
-                        KeyCode::Char('l'|'s')=>{let mut view=Workflow::new(Mode::Confirm,"Resolve conflict with selected version? y confirms · esc cancels");view.context=json!({"id":row["_id"],"choice":if code==Some(KeyCode::Char('l')){"local"}else{"server"}});self.workflow=Some(view);},
-                        KeyCode::Char('m')=>{self.ensure_idle()?;let value=["local","server","base"].iter().find_map(|key|row.get(*key).filter(|value|value["content"].is_object())).context("Conflict has no remaining version to merge")?;let entry=Self::recovered_entry(&json!({"data":value}))?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(row["library"].as_str().context("Conflict library unavailable")?)?;let index=file.ids.iter().position(|id|row["snippet"]==*id);let mut draft=Draft::new(&file,index,entry,None);draft.conflict=row["_id"].as_str().map(str::to_owned);db.put_draft(&self.identity,&draft,None)?;self.draft_gate=true;self.resume_draft(draft)?;},_=>(),
+                        KeyCode::Char('l'|'s')=>{let mut view=Workflow::new(Mode::Confirm,"Resolve conflict with selected version? y confirms · esc cancels");view.context=json!({"id":row["_id"],"library":row["library"],"base_revision":row["base_revision"],"choice":if code==Some(KeyCode::Char('l')){"local"}else{"server"}});self.workflow=Some(view);},
+                        KeyCode::Char('m') => {
+                            self.ensure_idle()?;
+                            let value = ["local","server","base"].iter().find_map(|key| row.get(*key).filter(|value| value["content"].is_object())).context("Conflict has no remaining version to merge")?;
+                            let entry = Database::recovered_entry(&json!({"data":value}))?;
+                            let db = Database::open(&self.store.directory)?;
+                            let file = db.editor_id(row["library"].as_str().context("Conflict library unavailable")?)?;
+                            let snippet = row["snippet"].as_str().context("Conflict snippet unavailable")?;
+                            let index = file.ids.iter().position(|id| id == snippet);
+                            let mut draft = Draft::new(&file,index,entry,None);
+                            draft.origin_snippet = Some(snippet.to_owned());
+                            draft.conflict = row["_id"].as_str().map(str::to_owned);
+                            draft.conflict_revision = row["base_revision"].as_i64();
+                            db.put_draft(&self.identity,&draft,None)?;
+                            self.draft_gate = true;
+                            self.resume_draft(draft)?;
+                        },_=>(),
                     },_=>(),
                 }
             }
@@ -323,7 +371,7 @@ impl App {
             let items=view.rows.iter().map(|row|ListItem::new(row["label"].as_str().unwrap_or("Item"))).collect::<Vec<_>>();frame.render_stateful_widget(List::new(items).block(Self::border("Select · ↑/↓",true)).highlight_style(Style::default().bg(Color::DarkGray)),parts[0],&mut view.state);
             let detail=view.selected().ok().map(|row|match view.mode {
                 Mode::Drafts=>serde_json::from_value::<Draft>(row["draft"].clone()).map(|draft|format!("{} · {}\n{}\n{}",draft.entry.kind,draft.entry.language,draft.entry.trigger,draft.entry.replace)).unwrap_or_default(),
-                Mode::Recovery=>Self::recovered_entry(&row).map(|entry|format!("{}\n{}\n{}",row["reason"].as_str().unwrap_or(""),entry.label(),entry.replace)).unwrap_or_else(|_|format!("{}\nOperation record: copy or export the complete record before dismissal",row["reason"].as_str().unwrap_or(""))),
+                Mode::Recovery=>Database::recovered_entry(&row).map(|entry|format!("{}\n{}\n{}",row["reason"].as_str().unwrap_or(""),entry.label(),entry.replace)).unwrap_or_else(|_|format!("{}\nOperation record: copy or export the complete record before dismissal",row["reason"].as_str().unwrap_or(""))),
                 Mode::Conflicts=>["base","local","server"].iter().map(|key|{let value=&row[*key];format!("{}: {}\n{}",key,value["title"].as_str().unwrap_or(""),value["content"]["text"].as_str().or(value["content"]["markdown"].as_str()).unwrap_or("(deleted or unavailable)"))}).collect::<Vec<_>>().join("\n"),
                 _=>"Enter chooses · Esc cancels · Ctrl+Q quits".into(),
             }).unwrap_or_else(||"No items".into());frame.render_widget(Paragraph::new(detail).scroll((view.scroll,0)).wrap(Wrap{trim:false}),parts[1]);
@@ -349,6 +397,37 @@ mod tests {
     fn app(root:&std::path::Path)->App {App::new(EditorStore::new(root.join("snippets")).unwrap(),SettingsStore::open(root.join("settings.yml")).unwrap()).unwrap()}
     fn key(app:&mut App,code:KeyCode,modifiers:KeyModifiers){app.handle(Event::Key(KeyEvent::new(code,modifiers)));}
     fn new_draft(app:&mut App,text:&str){app.file=Some(app.store.create("Local").unwrap());app.screen=Screen::Browse;app.edit(true).unwrap();app.editor_focus=1;app.handle(Event::Paste(text.into()));}
+    #[test]
+    fn rejected_move_recovers_edited_content_and_images_before_original() {
+        let entry = Match { kind:"rich_text".into(), replace:format!(r#"<img src="typerelay-asset:{}" alt="Edited">"#,"a".repeat(64)), ..Default::default() };
+        let mut row = json!({"data":{"item":{"value":entry.value()},"record":{"content":{"version":1,"type":"plain_text","text":"Original"}}}});
+        assert_eq!(Database::recovered_entry(&row).unwrap().replace,entry.replace);
+        assert!(Database::recovery_has_assets(&row));
+        row["data"]["item"]["value"] = Value::Null;
+        assert_eq!(Database::recovered_entry(&row).unwrap().replace,"Original");
+        assert!(!Database::recovery_has_assets(&row));
+    }
+    #[test]
+    fn persisting_one_edit_does_not_decode_unrelated_drafts_or_snippets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.import("Local","matches: [{replace: Original}, {replace: Other}]").unwrap();
+        app.file = Some(file.clone());
+        app.screen = Screen::Browse;
+        app.snippets_state.select(Some(0));
+        app.edit(false).unwrap();
+        app.expansion = App::text("First");
+        app.persist_draft(true).unwrap();
+        db.connection.execute("INSERT INTO tui_drafts VALUES('unrelated','null','{}')", []).unwrap();
+        db.connection.execute("UPDATE snippets SET data='broken' WHERE id=?1", [&file.ids[1]]).unwrap();
+        app.expansion = App::text("Second");
+        app.persist_draft(true).unwrap();
+        let draft = app.draft_record.as_ref().unwrap();
+        app.verify_draft(draft).unwrap();
+        assert_eq!(db.draft(&Value::Null,&draft.id).unwrap().unwrap().entry.replace, "Second");
+        assert!(db.draft(&json!({"user":"other"}),&draft.id).unwrap().is_none());
+    }
     #[test]
     fn restart_gates_navigation_and_quit_preserves_until_save() {
         let root=tempfile::tempdir().unwrap();let mut first=app(root.path());new_draft(&mut first,"Restart draft");let db=Database::open(&first.store.directory).unwrap();assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace,"Restart draft");
@@ -383,14 +462,159 @@ mod tests {
         let root=tempfile::tempdir().unwrap();std::fs::create_dir(root.path().join("sync")).unwrap();let path=root.path().join("sync/credentials.json");std::fs::write(&path,json!({"server":"https://one.invalid","account":"one"}).to_string()).unwrap();let mut first=app(root.path());new_draft(&mut first,"Private draft");std::fs::write(&path,json!({"server":"https://one.invalid","account":"two"}).to_string()).unwrap();first.expansion=App::text("Changed");assert!(first.persist_draft(false).is_err());drop(first);let second=app(root.path());assert!(!second.draft_gate);
     }
     #[test]
+    fn ordinary_drafts_keep_the_opened_audience_until_the_user_reviews_it_again() {
+        for shared in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = app(root.path());
+            let db = Database::open(&app.store.directory).unwrap();
+            let mut library = json!({"_id":"source","name":"Source","shared":shared,"audience":"team-a","state":"active","revision":1,"permissions":{"read":true,"edit":true},"records":[{"id":"one","revision":1,"state":"active","content":{"version":1,"type":"plain_text","text":"Original"}}]});
+            db.apply(&json!({"library":library}), None).unwrap();
+            app.file = Some(db.editor("Source").unwrap());
+            app.screen = Screen::Browse;
+            app.snippets_state.select(Some(0));
+            app.edit(false).unwrap();
+            library["shared"] = json!(true);
+            library["audience"] = json!("team-b");
+            library["revision"] = json!(2);
+            db.apply(&json!({"library":library}), None).unwrap();
+            app.expansion = App::text("Private draft");
+            app.persist_draft(true).unwrap();
+            drop(app);
+            let mut reopened = self::app(root.path());
+            key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(reopened.screen, Screen::Edit);
+            assert_eq!(reopened.move_audience.as_deref(), Some(if shared { "team-a" } else { "personal" }));
+            for as_new in [false, true] {
+                assert!(reopened.save_snippet(as_new).unwrap_err().to_string().contains("sharing changed"));
+                assert!(!db.has_pending().unwrap());
+                assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace, "Private draft");
+                assert_eq!(db.editor("Source").unwrap().entries[0].replace, "Original");
+            }
+            key(&mut reopened, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            reopened.handle(Event::Paste("Draft destination".into()));
+            key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+            reopened.handle(Event::Paste("Source".into()));
+            key(&mut reopened, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(reopened.move_audience.as_deref(), Some("team-b"));
+            key(&mut reopened, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            assert!(!reopened.error, "{}", reopened.status);
+            assert_eq!(db.pending().unwrap()[0].1["body"]["destination_audience"], "team-b");
+            assert_eq!(db.editor("Source").unwrap().entries[0].replace, "Private draft");
+        }
+    }
+
+    #[test]
+    fn purging_a_trashed_conflict_scrubs_its_open_merge_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.import("Local", "matches: [{replace: Original}]").unwrap();
+        db.edit(&file, Some(0), None).unwrap();
+        db.set_meta("conflicts", &json!([{"_id":"conflict","library":file.id,"snippet":file.ids[0],"local":file.entries[0].value()}])).unwrap();
+        app.command(Action::Conflicts).unwrap();
+        key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        let draft = app.draft_record.as_ref().unwrap().clone();
+        assert_eq!(draft.origin_snippet.as_ref(), Some(&file.ids[0]));
+        assert!(draft.file.ids.is_empty());
+        let legacy = Draft { id: uuid::Uuid::new_v4().to_string(), origin_snippet: None, ..draft.clone() };
+        db.put_draft(&Value::Null, &legacy, None).unwrap();
+        db.empty(&db.trash().unwrap()).unwrap();
+        app.refresh();
+        assert!(app.draft_record.is_none());
+        assert!(db.drafts(&Value::Null).unwrap().is_empty());
+        assert!(db.save_draft(&Value::Null, &draft, true).is_err());
+    }
+
+    #[test]
     fn purge_scrubs_open_editor_and_cannot_resurrect_draft() {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let file=db.import("Local","matches: [{replace: Original}]").unwrap();app.file=Some(file.clone());app.screen=Screen::Browse;app.snippets_state.select(Some(0));app.edit(false).unwrap();app.expansion=App::text("Unsaved private edit");app.persist_draft(true).unwrap();db.edit(&file,Some(0),None).unwrap();db.empty(&db.trash().unwrap()).unwrap();app.refresh();assert_eq!(app.screen,Screen::Files);assert!(App::value(&app.expansion).is_empty());assert!(app.draft_record.is_none());assert!(db.drafts(&Value::Null).unwrap().is_empty());
     }
     #[test]
+    fn accepted_merge_retires_draft_even_when_refresh_is_offline() {
+        use std::io::{BufRead, Read, Write};
+        let root = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        std::fs::create_dir(root.path().join("sync")).unwrap();
+        std::fs::write(root.path().join("sync/credentials.json"), json!({"server":server,"account":"one","access_token":"a","refresh_token":"r"}).to_string()).unwrap();
+        let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.import("Local", "matches: [{replace: Server}]").unwrap();
+        let local = Match { replace: "Local".into(), ..Default::default() }.value();
+        db.set_meta("conflicts", &json!([{"_id":"conflict","library":file.id,"snippet":file.ids[0],"local":local}])).unwrap();
+        app.command(Action::Conflicts).unwrap();
+        key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        app.expansion = App::text("Reviewed merge");
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut request = std::io::BufReader::new(&stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") { assert!(request.read_line(&mut headers).unwrap() > 0); }
+            assert!(headers.starts_with("POST /api/v2/conflicts/conflict "));
+            let size = headers.to_lowercase().lines().find_map(|line| line.strip_prefix("content-length: ").and_then(|n| n.parse().ok())).unwrap();
+            let mut body = vec![0; size];
+            request.read_exact(&mut body).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["value"]["content"]["text"], "Reviewed merge");
+            let response = json!({"resolved":"conflict"}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        for _ in 0..400 { if app.operation.is_none() { break; } std::thread::sleep(std::time::Duration::from_millis(5)); app.ai_tick(); }
+        assert!(app.operation.is_none() && !app.error, "{}", app.status);
+        worker.join().unwrap();
+        assert!(app.status.contains("Conflict resolved") && app.status.contains("Sync again"));
+        assert!(db.drafts(&app.identity).unwrap().is_empty());
+        assert!(db.review_conflicts().unwrap().is_empty());
+        assert!(root.path().join("sync/request").exists());
+    }
+    #[test]
+    fn retargeted_conflicts_require_save_as_new_from_either_destination_picker() {
+        for picker in ["move", "commands", "drafts"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = app(root.path());
+            let db = Database::open(&app.store.directory).unwrap();
+            let shared = db.import("Shared", "matches: [{replace: Original}]").unwrap();
+            db.connection.execute("UPDATE libraries SET data=json_set(data,'$.shared',json('true')) WHERE id=?1", [&shared.id]).unwrap();
+            let personal = db.create("Personal").unwrap();
+            db.set_meta("conflicts", &json!([{"_id":"conflict","library":shared.id,"snippet":shared.ids[0],"local":shared.entries[0].value()}])).unwrap();
+            app.command(Action::Conflicts).unwrap();
+            key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+            assert_eq!(app.move_audience.as_deref(), Some("shared"));
+            app.expansion = App::text("Private");
+            if picker == "move" {
+                key(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+                key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            } else {
+                if picker == "commands" {
+                    key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+                    app.handle(Event::Paste("Draft destination".into()));
+                    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                } else {
+                    app.command(Action::Drafts).unwrap();
+                    key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+                }
+                app.handle(Event::Paste("Personal".into()));
+            }
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.move_destination.as_ref(), Some(&personal.id), "{picker} {}", app.status);
+            assert_eq!(app.move_audience.as_deref(), Some("personal"));
+            assert!(app.conflict_copy());
+            key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            assert!(app.operation.is_none());
+            assert!(app.error && app.status.contains("Save as New"));
+            assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace, "Private");
+            app.command(Action::SaveAsNew).unwrap();
+            assert_eq!(db.editor("Personal").unwrap().entries[0].replace, "Private");
+            assert_eq!(db.editor("Shared").unwrap().entries[0].replace, "Original");
+            assert_eq!(db.review_conflicts().unwrap().len(), 1);
+        }
+    }
+    #[test]
     fn merged_conflict_edits_are_durable_when_resolution_fails() {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let file=db.import("Local","matches: [{replace: Server}]").unwrap();let local=Match{replace:"Local proposal".into(),..Default::default()}.value();db.set_meta("conflicts",&json!([{"_id":"conflict","library":file.id,"snippet":file.ids[0],"local":local,"server":file.entries[0].value(),"base":local}])).unwrap();
-        app.command(Action::Conflicts).unwrap();key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Edit);assert_eq!(app.draft_record.as_ref().unwrap().conflict.as_deref(),Some("conflict"));app.expansion=App::text("Reviewed merge");key(&mut app,KeyCode::Char('s'),KeyModifiers::CONTROL);assert!(app.operation.is_some());
-        for _ in 0..100 {if app.operation.is_none(){break;}std::thread::sleep(std::time::Duration::from_millis(5));app.ai_tick();}
+        app.command(Action::Conflicts).unwrap();key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);assert_eq!(app.screen,Screen::Edit);assert_eq!(app.draft_record.as_ref().unwrap().conflict.as_deref(),Some("conflict"));assert_eq!(app.draft_record.as_ref().unwrap().conflict_revision,db.library(&file.id).unwrap()["revision"].as_i64());app.expansion=App::text("Reviewed merge");key(&mut app,KeyCode::Char('s'),KeyModifiers::CONTROL);assert!(app.operation.is_some());
+        for _ in 0..400 { if app.operation.is_none() { break; } std::thread::sleep(std::time::Duration::from_millis(5)); app.ai_tick(); }
         assert!(app.operation.is_none());assert!(app.error);assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace,"Reviewed merge");assert_eq!(db.editor("Local").unwrap().entries[0].replace,"Server");assert!(app.workflow.is_some());
     }
     #[test]
@@ -423,7 +647,7 @@ mod tests {
     fn merge_resolution_rejects_changed_connection_before_sending() {
         let root=tempfile::tempdir().unwrap();std::fs::create_dir(root.path().join("sync")).unwrap();let path=root.path().join("sync/credentials.json");std::fs::write(&path,json!({"server":"https://one.invalid","account":"one","access_token":"a","refresh_token":"r"}).to_string()).unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let file=db.import("Local","matches: [{replace: Server}]").unwrap();let local=Match{replace:"Local".into(),..Default::default()}.value();db.set_meta("conflicts",&json!([{"_id":"conflict","library":file.id,"snippet":file.ids[0],"local":local,"server":file.entries[0].value(),"base":local}])).unwrap();
         app.command(Action::Conflicts).unwrap();key(&mut app,KeyCode::Char('m'),KeyModifiers::NONE);app.expansion=App::text("Private merge");app.persist_draft(true).unwrap();let expected=app.identity.clone();std::fs::write(&path,json!({"server":"https://two.invalid","account":"two","access_token":"b","refresh_token":"s"}).to_string()).unwrap();
-        let error=Sync::new(root.path().to_path_buf(),app.store.directory.clone()).unwrap().resolve_conflict_as(Some(&expected),"conflict","merged",Some(app.draft().value())).unwrap_err();assert_eq!(error.to_string(),"Connection changed; nothing was sent");assert_eq!(db.drafts(&expected).unwrap()[0].entry.replace,"Private merge");assert_eq!(db.editor("Local").unwrap().entries[0].replace,"Server");
+        let error=Sync::new(root.path().to_path_buf(),app.store.directory.clone()).unwrap().resolve_conflict_as(Some(&expected),"conflict",&file.id,1,"merged",Some(app.draft().value())).unwrap_err();assert_eq!(error.to_string(),"Connection changed; nothing was sent");assert_eq!(db.drafts(&expected).unwrap()[0].entry.replace,"Private merge");assert_eq!(db.editor("Local").unwrap().entries[0].replace,"Server");
     }
     #[test]
     fn closing_commands_over_quit_confirmation_keeps_resumed_draft_gated() {
@@ -444,18 +668,74 @@ mod tests {
     }
 
     #[test]
+    fn recovery_dismissal_requires_a_saved_draft_not_just_resume() {
+        let root = tempfile::tempdir().unwrap(); let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.create("Local").unwrap();
+        let entry = Match { trigger:"one".into(), replace:"Retained".into(), ..Default::default() };
+        db.recover(&file.id, Some("snippet"), &entry.value(), "Rejected").unwrap();
+        for save in [false, true] {
+            app.file = Some(db.editor_id(&file.id).unwrap()); app.screen = Screen::Browse;
+            app.show_recovery().unwrap(); key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.draft_record.is_some(), "{}", app.status);
+            if save { app.save_snippet(false).unwrap(); } else { app.discard_active().unwrap(); }
+            app.show_recovery().unwrap(); key(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+            key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert_eq!(db.recovery().unwrap().is_empty(), save, "{}", app.status);
+        }
+    }
+
+    #[test]
     fn recovery_with_images_requires_bundle_export_before_dismissal() {
         use base64::Engine as _;use sha2::Digest as _;
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let png=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();let id=format!("{:x}",sha2::Sha256::digest(&png));
         db.put_asset(&json!({"id":id.clone(),"mime_type":"image/png","size":png.len(),"width":1,"height":1,"animated":false,"source_urls":[]}),&png,false).unwrap();
-        db.recover("library",Some("snippet"),&json!({"value":{"trigger":"img","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{id})"),"assets":[id.clone()]}}}),"Access revoked").unwrap();
+        db.recover("library",Some("snippet"),&json!({"record":{"content":{"version":1,"type":"plain_text","text":"Original"}},"item":{"value":{"trigger":"img","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{id})"),"assets":[id.clone()]}}}}),"Access revoked").unwrap();
+        use typerelay_client::panel::Panel;
+        let recovery = Panel::recovery(&app.store.directory).unwrap();
+        let recovery_id = recovery[0]["id"].as_str().unwrap();
+        assert_eq!(recovery[0]["has_images"], true);
+        assert_eq!(recovery[0]["preserved"], false);
+        assert!(Panel::dismiss_recovery(&app.store.directory, recovery_id).is_err());
+        let existing = root.path().join("existing.typerelay.zip");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert!(db.export_recovery(recovery_id, &existing).is_err());
+        assert_eq!(std::fs::read(existing).unwrap(), b"keep");
+        assert!(Panel::dismiss_recovery(&app.store.directory, recovery_id).is_err());
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('c'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert!(app.error);assert_eq!(db.recovery().unwrap().len(),1);key(&mut app,KeyCode::Esc,KeyModifiers::NONE);
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('e'),KeyModifiers::NONE);let json_path=root.path().join("recovery.json");app.handle(Event::Paste(json_path.to_string_lossy().into()));key(&mut app,KeyCode::Enter,KeyModifiers::NONE);assert!(app.error);assert!(!json_path.exists());key(&mut app,KeyCode::Esc,KeyModifiers::NONE);
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert_eq!(db.recovery().unwrap().len(),1);key(&mut app,KeyCode::Esc,KeyModifiers::NONE);
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('e'),KeyModifiers::NONE);let bundle=root.path().join("recovery.typerelay.zip");app.handle(Event::Paste(bundle.to_string_lossy().into()));key(&mut app,KeyCode::Enter,KeyModifiers::NONE);assert!(bundle.exists());
+        assert_eq!(Panel::recovery(&app.store.directory).unwrap()[0]["preserved"], true);
         let target=tempfile::tempdir().unwrap();assert!(Database::open(target.path()).unwrap().import_bundle("Restored",&bundle).unwrap().entries.len()==1);assert!(Database::open(target.path()).unwrap().asset(&id).unwrap().is_some());
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert!(db.recovery().unwrap().is_empty());
     }
+    #[test]
+    fn enrollment_and_recovery_follow_the_selected_id_after_name_reuse() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sync")).unwrap();
+        std::fs::write(root.path().join("sync/credentials.json"), json!({"server":"https://one.invalid","account":"one","access_token":"a","refresh_token":"r"}).to_string()).unwrap();
+        let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let original = db.import("Alpha","matches: [{trigger: a, replace: Original}]").unwrap();
+        app.file = Some(original.clone());
+        app.screen = Screen::Browse;
+        db.connection.execute("UPDATE libraries SET name='Renamed' WHERE id=?1",[&original.id]).unwrap();
+        let other = db.import("Alpha","matches: [{trigger: b, replace: Other}]").unwrap();
+        app.command(Action::Enroll).unwrap();
+        app.operation.take().unwrap().1.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        let (_, operation) = db.next_pending().unwrap().unwrap();
+        assert_eq!(operation["library"], original.id);
+        assert_eq!(operation["body"]["name"], "Renamed");
+        assert!(!db.synced(&other.id).unwrap());
+
+        db.recover(&original.id, None, &original.entries[0].value(), "Rejected").unwrap();
+        app.show_recovery().unwrap();
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.error, "{}", app.status);
+        assert_eq!(app.draft_record.unwrap().file.id, original.id);
+    }
+
     #[test]
     fn export_form_keeps_original_library_after_rename_and_name_reuse() {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let original=db.import("Alpha","matches: [{trigger: a, replace: Original}]").unwrap();app.file=Some(original.clone());app.screen=Screen::Browse;

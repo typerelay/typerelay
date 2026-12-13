@@ -1,0 +1,6 @@
+#account-pager.d-flex.align-items-center.gap-3.mt-3
+	if page > 1
+		a.btn.btn-outline-secondary.btn-sm(href='/admin?' + new URLSearchParams(Object.assign({},query,{page:page-1})).toString()) Previous
+	span Page #{page} of #{Math.max(1,pages)}
+	if page < pages
+		a.btn.btn-outline-secondary.btn-sm(href='/admin?' + new URLSearchParams(Object.assign({},query,{page:page+1})).toString()) Next

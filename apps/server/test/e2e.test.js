@@ -41,7 +41,7 @@ class Fixture {
 before(async () => {
 	process.env.NODE_ENV = 'test';
 	process.env.PORT = '3140';
-	process.env.MONGO_URI = TestDatabase.uri(process.env.MONGO_URI, 'typerelay_e2e_test');
+	process.env.MONGO_URI = TestDatabase.uri(process.env.MONGO_URI, 'typerelay_e2e_test', { majority: true });
 	Fixture.root = await mkdtemp(join(tmpdir(), 'typerelay-e2e-'));
 	process.env.SESSION_SECRET = Support.token();
 	process.env.JWT_SECRET = Support.token();
@@ -446,21 +446,46 @@ test('web AJAX updates only affected snippets; preserves panel, filter and multi
 	const memberForm = dom.window.document.querySelector('#team-member-form');
 	assert.ok(memberForm.closest('.team-settings-card')); assert.equal(memberForm.elements.password.readOnly, true); assert.equal(memberForm.elements.password.value.length, 32);
 	const firstPassword = memberForm.elements.password.value; await client.onClick({ target: dom.window.document.querySelector('#team-member-rotate-password') }); assert.notEqual(memberForm.elements.password.value, firstPassword);
-	memberForm.elements.name.value = 'Browser teammate'; memberForm.elements.email.value = randomUUID() + '@example.test';
+	const teammateEmail = randomUUID() + '@example.test';
+	memberForm.elements.name.value = 'Browser teammate'; memberForm.elements.email.value = teammateEmail;
 	memberForm.elements.send_welcome_email.checked = false;
 	await client.onSubmit({ target: memberForm, preventDefault() {}, submitter: memberForm.querySelector('[type="submit"]') });
 	assert.equal(dom.window.document.querySelector('#settings'), settings);
 	assert.ok(dom.window.document.querySelector('#members').textContent.includes('Browser teammate'));
 	assert.equal(memberForm.elements.password.value.length, 32);
+	const groupRequest = { operation_id: randomUUID(), name: 'Staff', users: [String(Fixture.actor.user)] };
+	const createdGroup = (await Fixture.json('team/groups', 'POST', groupRequest)).group;
+	const groupPath = 'team/groups/' + createdGroup._id;
+	const reviewed = (await Fixture.json('team')).groups.find(group => group._id === createdGroup._id);
+	assert.equal(reviewed.revision, createdGroup.revision);
+	const removed = (await Fixture.json(groupPath, 'PATCH', { base_revision: reviewed.revision, name: 'Staff', users: [] })).group;
+	for (const stale of [{ name: 'Renamed', users: reviewed.users, base_revision: reviewed.revision }, { deleted: true, base_revision: reviewed.revision }, { deleted: true }]) {
+		assert.equal((await Fixture.request('/api/v2/' + groupPath, 'PATCH', stale)).status, 409);
+	}
+	assert.deepEqual((await Fixture.json('team')).groups.find(group => group._id === createdGroup._id).users, []);
+	const replay = await Fixture.json('team/groups', 'POST', groupRequest);
+	assert.equal(replay.group.revision, removed.revision);
+	assert.deepEqual(replay.group.users, []);
+	await Fixture.json(groupPath, 'PATCH', { base_revision: removed.revision, deleted: true });
+	assert.equal((await Fixture.json('team/groups', 'POST', groupRequest)).deleted, createdGroup._id);
 	const createGroup = dom.window.document.querySelector('#group-create-form');
 	await client.onClick({ target: dom.window.document.querySelector('#new-group') });
 	assert.ok(!createGroup.classList.contains('d-none'));
+	const teammateOption = [...createGroup.elements.users.options].find(option => option.textContent === teammateEmail);
+	assert.ok(teammateOption);
+	teammateOption.selected = true;
 	createGroup.elements.name.value = 'Browser group';
 	await client.onSubmit({ target: createGroup, preventDefault() {}, submitter: createGroup.querySelector('[type="submit"]') });
 	let groupRow = [...dom.window.document.querySelectorAll('[data-group]')].find(node => node.querySelector('.group-display span').textContent === 'Browser group');
 	assert.ok(groupRow); assert.equal(dom.window.document.querySelector('#settings'), settings);
 	await client.onClick({ target: groupRow.querySelector('[data-edit-group]') });
 	const editGroup = groupRow.querySelector('[data-group-form]'); editGroup.elements.name.value = 'Renamed group';
+	const previousRevision = Number(groupRow.dataset.revision);
+	await client.onClick({ target: dom.window.document.querySelector('[data-remove-member][aria-label="Remove Browser teammate"]') });
+	assert.equal(Number(groupRow.dataset.revision), previousRevision + 1);
+	assert.equal(editGroup.elements.name.value, 'Renamed group');
+	assert.ok(![...editGroup.elements.users.options].some(option => option.textContent === teammateEmail));
+	assert.equal(teammateOption.isConnected, false);
 	await client.onSubmit({ target: editGroup, preventDefault() {}, submitter: editGroup.querySelector('[type="submit"]') });
 	groupRow = dom.window.document.querySelector('[data-group="' + groupRow.dataset.group + '"]'); assert.match(groupRow.textContent, /Renamed group/);
 	await client.onClick({ target: groupRow.querySelector('[data-delete-group]') });
@@ -582,6 +607,9 @@ test('web AJAX updates only affected snippets; preserves panel, filter and multi
 	await client.onClick({ target: dom.window.document.querySelector('[data-import-page="next"]') });
 	assert.equal(dom.window.document.querySelectorAll('[data-import-entry]:not([hidden])').length, 3);
 	assert.equal(dom.window.document.querySelector('[data-import-page-label]').textContent, 'Page 2 of 2');
+	assert.equal(dom.window.document.querySelector('#record-form').reportValidity(), false);
+	assert.equal(dom.window.document.querySelector('[data-import-page-label]').textContent, 'Page 1 of 2');
+	assert.equal(dom.window.document.activeElement.dataset.importTrigger, '0:0');
 	importFile.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
 	assert.equal(dom.window.document.querySelectorAll('[data-import-entry]').length, 0);
 	assert.equal(dom.window.document.querySelector('#record-form button[type="submit"]').disabled, true);
@@ -757,6 +785,7 @@ test('public API edits reach two SQLite clients and token settings update indivi
 		const script = (await BrowserSource.script()).replace('export { client };', 'window.testClient = client;');
 		dom.window.eval(script); const client = dom.window.testClient;
 		client.request = async () => token; client.toast = () => {};
+		document.querySelector('#settings').classList.add('show');
 		const form = document.querySelector('#access-token-form'); form.elements.name.value = 'Test';
 		await client.onSubmit({ target: form, preventDefault() {}, submitter: form.querySelector('button[type=submit]') });
 		assert.equal(document.querySelector('#settings-pane-tokens'), pane);
@@ -816,18 +845,32 @@ test('two offline clients retain templates and conflicts; protocol 4 is rejected
 		assert.equal(response.status,200,JSON.stringify(result));
 		return result.library;
 	};
-	const oldDownload=()=>fetch(Fixture.origin+'/api/v2/sync?cursor='+oldCursor,{headers:oldHeaders});
+	// Check compatibility against the exact revision from the mutation, including the restore between the two trash actions.
+	const oldDownload = async expected => {
+		const url = Fixture.origin + '/api/v2/sync?cursor=' + oldCursor;
+		for (let attempt = 0; attempt < 10; attempt++) {
+			const response = await fetch(url, { headers: { ...oldHeaders, 'X-TypeRelay-Tab-Actions': '1' } });
+			assert.equal(response.status, 200);
+			const current = (await response.json()).libraries.find(row => row._id === library._id);
+			if (current?.revision === expected.revision) return fetch(url, { headers: oldHeaders });
+			await new Promise(resolve => setTimeout(resolve, 25));
+		}
+		assert.fail('Sync did not return library revision ' + expected.revision);
+	};
 	const snippetTarget={type:'snippet',id:body.snippets[0].id,library:library._id,revision:(await Libraries.get(ctx,library._id)).snippets[0].revision};
 	const trashed=await trashAction(snippetTarget,'trash');
-	const afterSnippetTrash=await oldDownload();
+	assert.equal(trashed.records[0].state, 'trashed');
+	const afterSnippetTrash=await oldDownload(trashed);
 	assert.equal(afterSnippetTrash.status,200);
 	const archived=(await afterSnippetTrash.json()).libraries.find(row=>row._id===library._id).records[0];
 	assert.equal(archived.state,'trashed');
 	assert.equal(archived.content.text,stored.text);
 	const restored=await trashAction({...snippetTarget,revision:trashed.records[0].revision},'restore',{...oldHeaders,'X-TypeRelay-Tab-Actions':'1'});
-	assert.equal((await oldDownload()).status,412);
-	await trashAction({type:'library',id:library._id,library:library._id,revision:restored.revision},'trash');
-	const afterLibraryTrash=await oldDownload();
+	assert.equal(restored.records[0].state, 'active');
+	assert.equal((await oldDownload(restored)).status,412);
+	const trashedLibrary=await trashAction({type:'library',id:library._id,library:library._id,revision:restored.revision},'trash');
+	assert.equal(trashedLibrary.state, 'trashed');
+	const afterLibraryTrash=await oldDownload(trashedLibrary);
 	assert.equal(afterLibraryTrash.status,200);
 	const archivedLibrary=(await afterLibraryTrash.json()).libraries.find(row=>row._id===library._id);
 	assert.equal(archivedLibrary.state,'trashed');
@@ -854,6 +897,26 @@ test('rich text, templates and binary assets sync without embedding bytes in lib
 	const rejected = await fetch(Fixture.origin + '/api/v2/sync', { headers: { Authorization: 'Bearer ' + credential.access_token, 'X-TypeRelay-Sync-Protocol': '5' } });
 	assert.equal(rejected.status, 426); assert.equal((await rejected.json()).protocol, 6);
 });
+test('web sync starts at the rendered snapshot and includes only subsequent changes', async () => {
+	const created = await Fixture.json('libraries', 'POST', { name: 'Cursor test', snippets: [] });
+	const dom = new JSDOM(await (await Fixture.request('/')).text());
+	const cursor = Number(dom.window.document.querySelector('#workspace').dataset.cursor);
+	dom.window.close();
+	assert.ok(cursor > 0);
+	const sync = async () => {
+		const response = await fetch(Fixture.origin + '/api/v2/sync?cursor=' + cursor, { headers: { Cookie: Fixture.cookie, 'X-Account-Id': Fixture.account, 'X-TypeRelay-Web': '1', 'X-TypeRelay-Personal-Abbreviations': '1' } });
+		assert.equal(response.status, 200);
+		return response.json();
+	};
+	assert.deepEqual((await sync()).updates, []);
+	const { library } = created;
+	await Fixture.json('libraries/' + library._id, 'PATCH', { base_revision: library.revision, deleted: true });
+	const changed = await sync();
+	assert.equal(changed.updates.length, 1);
+	assert.equal(changed.updates[0].library._id, library._id);
+	assert.equal(changed.updates[0].library.deleted, true);
+});
+
 test('CSRF rejects writes, logout invalidates session', async () => {
 	const response = await fetch(Fixture.origin + '/api/v2/libraries', { method: 'POST', headers: { Cookie: Fixture.cookie, 'Content-Type': 'application/json', 'X-Account-Id': Fixture.account }, body: JSON.stringify({ name: 'Blocked' }) });
 	assert.equal(response.status, 403);

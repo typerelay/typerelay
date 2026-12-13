@@ -15,6 +15,7 @@ import { Auth } from '../services/auth.js';
 import { Security } from '../services/security.js';
 import { AdminAccounts } from '../services/admin_accounts.js';
 import { SignupNotifications } from '../services/signup_notifications.js';
+import { AdminSettings } from '../services/admin_settings.js';
 import { Team } from '../services/team.js';
 import { Billing } from '../services/billing.js';
 import { RichText } from '../services/rich_text.js';
@@ -153,6 +154,33 @@ test('confirmed hosted signups notify Type Relay through a durable retrying outb
 	await assert.rejects(SignupNotifications.deliver(failedRecord._id, async () => { throw new Error('permanent SMTP failure'); }), /permanent SMTP failure/);
 	const exhausted = await SignupNotification.findById(failedRecord._id).lean(); assert.equal(exhausted.status, 'failed'); assert.equal(exhausted.attempts, SignupNotifications.maxAttempts);
 });
+test('an expired last notification claim records an unknown outcome until that send confirms', async () => {
+	const user = await User.create({ email: randomUUID() + '@example.test' });
+	const account = await Account.create({ name: 'Interrupted attempt' });
+	const record = await SignupNotification.create({ account: account._id, user: user._id, email: user.email, attempts: SignupNotifications.maxAttempts - 1, message_id: SignupNotifications.messageId(account._id) });
+	const now = new Date();
+	const noSend = () => assert.fail('An exhausted claim must not send again');
+	await SignupNotifications.deliver(record._id, async () => {
+		assert.equal((await SignupNotifications.reconcile(noSend, now)).failed, 0);
+		assert.equal((await SignupNotifications.reconcile(noSend, new Date(+now + SignupNotifications.retryDelay))).failed, 1);
+		const interrupted = await SignupNotification.findById(record._id).lean();
+		assert.equal(interrupted.status, 'failed');
+		assert.match(interrupted.last_error, /outcome unknown/);
+	}, now);
+	assert.equal((await SignupNotification.findById(record._id).lean()).status, 'sent');
+	assert.equal((await SignupNotifications.reconcile(noSend, new Date(+now + SignupNotifications.retryDelay))).failed, 0);
+});
+test('confirmed delivery from an earlier attempt wins over a newer failed attempt', async () => {
+	const user = await User.create({ email: randomUUID() + '@example.test' });
+	const account = await Account.create({ name: 'Overlapping attempts' });
+	const record = await SignupNotification.create({ account: account._id, user: user._id, email: user.email, attempts: SignupNotifications.maxAttempts - 2, message_id: SignupNotifications.messageId(account._id) });
+	const now = new Date();
+	await SignupNotifications.deliver(record._id, async () => {
+		await assert.rejects(SignupNotifications.deliver(record._id, async () => { throw new Error('last attempt failed'); }, new Date(+now + SignupNotifications.retryDelay)), /last attempt failed/);
+		assert.equal((await SignupNotification.findById(record._id).lean()).status, 'failed');
+	}, now);
+	assert.equal((await SignupNotification.findById(record._id).lean()).status, 'sent');
+});
 test('self-hosted signup confirmation creates no operational notification', async () => {
 	const email = randomUUID() + '@example.test'; await Auth.login(email, 'Self-hosted Owner');
 	const confirmation = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === email));
@@ -186,14 +214,15 @@ test('starter content rolls back with its account transaction', async () => {
 	assert.equal(await User.exists({ _id: user._id }), null); assert.equal(await Account.exists({ _id: account._id }), null); assert.equal(await Member.exists({ account: account._id }), null);
 	assert.equal(await Library.exists({ account: account._id }), null); assert.equal(await Snippet.exists({ account: account._id }), null); assert.equal(await SnippetAsset.exists({ account: account._id }), null); assert.equal(await Change.exists({ account: account._id }), null);
 });
-test('team admins directly add new or existing users without replacing existing passwords', async () => {
+test('team admins directly add new or existing users without replacing existing passwords', async t => {
 	const owner = await User.create({ email: randomUUID() + '@example.test', name: 'Team Owner' });
 	const account = await Account.create({ name: 'Direct team' });
 	await Member.create({ user: owner._id, account: account._id, role: 'owner' });
 	const ctx = await Support.context(String(owner._id), String(account._id));
 	const generatedEmail = randomUUID() + '@example.test';
-	await Ticket.create({ hash: Support.hash(Support.token()), kind: 'invite', email: generatedEmail, account: account._id, expires: new Date(Date.now() + 60000) });
+	const invite = await Ticket.create({ hash: Support.hash(Support.token()), kind: 'invite', email: generatedEmail, account: account._id, expires: new Date(Date.now() + 60000) });
 	const generated = await Team.add(ctx, { name: 'Generated User', email: generatedEmail, password: '', send_welcome_email: false });
+	assert.deepEqual(generated.revoked_invitations, [String(invite._id)]);
 	assert.ok(generated.temporary_password.length >= 20); assert.equal(generated.member.profile.name, 'Generated User');
 	const generatedUser = await User.findOne({ email: generatedEmail }).select('+password').lean();
 	assert.ok(!JSON.stringify(generated).includes('$2')); assert.ok(await bcrypt.compare(generated.temporary_password, generatedUser.password)); assert.equal((await User.findById(generatedUser._id).lean()).password, undefined); assert.equal(await Ticket.exists({ kind: 'invite', email: generatedEmail, account: account._id }), null);
@@ -207,8 +236,18 @@ test('team admins directly add new or existing users without replacing existing 
 	assert.equal(custom.temporary_password, 'custom-password'); assert.ok(Fixture.mails.some(mail => mail.to === customEmail && mail.subject.includes('access')));
 	const existingPassword = await Security.password('existing-password');
 	const existing = await User.create({ email: randomUUID() + '@example.test', name: 'Existing User', password: existingPassword.hash });
-	const linked = await Team.add(ctx, { name: '', email: existing.email, password: 'replacement-password', send_welcome_email: false });
+	t.mock.method(AdminSettings, 'send', async () => { throw new Error('Mail failed'); });
+	const linked = await Team.add(ctx, { name: '', email: existing.email, password: 'replacement-password', send_welcome_email: true });
+	assert.equal(linked.welcome_email_failed, true);
+	assert.deepEqual(linked.revoked_invitations, []);
 	assert.equal(linked.temporary_password, undefined); assert.equal(linked.member.profile.name, 'Existing User');
+	const publicFields = ['_id', 'name', 'email', 'avatar_style', 'last_login'].sort();
+	assert.deepEqual(Object.keys(linked.member.profile).sort(), publicFields);
+	await User.updateOne({ _id: existing._id }, { $set: { 'deletion.review_accounts': [new Account()._id], totp_enabled: true } });
+	const listed = (await Team.list(ctx)).members.find(member => String(member.user) === String(existing._id));
+	assert.deepEqual(Object.keys(listed.profile).sort(), publicFields);
+	await assert.rejects(Team.invite(ctx, existing.email), { status: 409, message: 'User is already a member of this account' });
+	assert.equal(await Ticket.exists({ account: account._id, email: existing.email, kind: 'invite' }), null);
 	assert.ok(await bcrypt.compare(existingPassword.password, (await User.findById(existing._id).select('+password').lean()).password));
 });
 test('unconfirmed signups get access, confirm once through the form, and existing addresses get no session', async () => {
@@ -222,6 +261,7 @@ test('unconfirmed signups get access, confirm once through the form, and existin
 	await browser.json('/api/v2/team/invitations', 'POST', { email: randomUUID() + '@example.test' }, 403);
 	await browser.json('/api/v2/team/members', 'POST', { email: randomUUID() + '@example.test', name: 'Silent', send_welcome_email: false }, 403);
 	await browser.json('/api/v2/access-tokens', 'POST', { name: 'Early token' }, 403);
+	await browser.json('/api/v2/billing/checkout', 'POST', { plan: 'pro' }, 403);
 	await browser.json('/api/v2/security/totp/setup', 'POST', {}, 403);
 	const link = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === email && /Confirm your Type Relay email/.test(mail.subject)));
 	assert.equal(link.pathname, '/auth/confirm-email');
@@ -239,6 +279,15 @@ test('unconfirmed signups get access, confirm once through the form, and existin
 	await squatter.json('/auth/signup', 'POST', { name: 'Squatter', email: pending }); await squatter.page();
 	await squatter.json('/api/v2/security/password', 'POST', {}, 403);
 	const before = (await User.findOne({ email: pending }).lean()).auth_version || 0;
+	await User.updateOne({ email: pending }, { $set: { email_confirm_by: new Date(Date.now() - 1000) } });
+	const expired = await squatter.json('/api/v2/email-confirmation', 'POST', {}, 410);
+	assert.equal(expired.code, 'confirmation_expired');
+	assert.match(expired.error, /deadline.*magic link/);
+	assert.equal((await squatter.json('/api/v2/email-confirmation', 'GET', null)).confirmed, false);
+	const page = new JSDOM(await (await squatter.call('/')).text());
+	assert.equal(page.window.document.querySelector('#email-confirmation-resend').hidden, true);
+	assert.equal(page.window.document.querySelector('[data-confirm-expired] a').getAttribute('href'), '/login');
+	page.window.close();
 	await Auth.login(pending); const magic = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === pending && /Sign in/.test(mail.subject)));
 	const owner = await Auth.consume(magic.searchParams.get('token'));
 	const claimed = await User.findById(owner).select('+password').lean();
@@ -295,11 +344,38 @@ test('unconfirmed signups are purged silently after the deadline; confirmed and 
 	assert.ok(summary.deleted >= 1 && summary.kept >= 1);
 	const marked = await User.findById(expired._id).lean(); assert.ok(marked.deletion.requested_at); assert.equal(marked.deletion.silent, true);
 	const owned = await Member.findOne({ user: expired._id, role: 'owner' }).lean(); assert.ok((await Account.findById(owned.account).lean()).deletion.requested_at);
-	assert.equal((await User.findById(joined._id).lean()).email_confirm_by, undefined, 'a user in another team keeps the account');
+	const retained = await User.findById(joined._id).lean();
+	assert.equal(retained.email_confirmation_retained, true);
+	await assert.rejects(Security.assertConfirmed(joined._id, 'inviting a member'), { status: 403 });
+	assert.equal((await AdminAccounts.expireUnconfirmed()).kept, 0);
+	await Ticket.deleteMany({ kind: 'email-confirm', email: joined.email });
+	await Auth.sendConfirmation(retained);
+	const link = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === joined.email));
+	await Auth.confirmSignup(link.searchParams.get('token'));
+	await Security.assertConfirmed(joined._id, 'inviting a member');
+	assert.equal((await User.findById(joined._id).lean()).email_confirmation_retained, undefined);
 	for (const user of [confirmed, fresh]) assert.equal((await User.findById(user._id).lean()).deletion?.requested_at, undefined);
 	for (let index = 0; index < 5 && await User.exists({ _id: expired._id }); index++) await AdminAccounts.recover();
 	assert.equal(await User.exists({ _id: expired._id }), null);
 	assert.equal(await Ticket.exists({ kind: 'deletion-complete', email: marked.email }), null, 'no deletion email for an unconfirmed address');
+});
+
+test('signup cleanup retains a solo owner with a paid subscription or an outstanding checkout', async () => {
+	for (const billing of [{ stripe_subscription_id: 'sub_retained', status: 'active' }, { checkout: { session_id: 'cs_retained' } }]) {
+		const user = await User.create({ email: randomUUID() + '@example.test', email_confirm_by: new Date(Date.now() - 60000) });
+		const account = await Account.create({ name: 'Existing checkout', plan: billing.stripe_subscription_id ? 'pro' : 'free', billing });
+		await Member.create({ account: account._id, user: user._id, role: 'owner' });
+		await AdminAccounts.expireUnconfirmed();
+		const retained = await User.findById(user._id).lean();
+		assert.equal(retained.email_confirmation_retained, billing.stripe_subscription_id ? true : undefined);
+		assert.equal(retained.deletion?.requested_at, undefined);
+		assert.equal((await Account.findById(account._id).lean()).deletion?.requested_at, undefined);
+		if (billing.checkout) {
+			await Account.updateOne({ _id: account._id }, { $unset: { 'billing.checkout': '' } });
+			await AdminAccounts.expireUnconfirmed(new Date(retained.email_confirm_by.getTime() + 1));
+			assert.ok((await User.findById(user._id).lean()).deletion?.requested_at);
+		}
+	}
 });
 
 test('signup, generated password, password login, OAuth continuation and recovery', async () => {
@@ -629,6 +705,7 @@ test('token settings use the normal session and update individual rows without r
 		client.toast = () => {}; client.confirm = async () => true;
 		client.poll = client.loadTrash = () => assert.fail('No page or section reload');
 		const pane = document.querySelector('#settings-pane-tokens');
+		document.querySelector('#settings').classList.add('show');
 		const form = document.querySelector('#access-token-form');
 		form.elements.name.value = 'CLI';
 		const sessions = await mongoose.connection.collection('web_sessions').find({}).toArray();
@@ -662,6 +739,7 @@ test('OAuth settings manage metadata, authorized apps and confidential clients i
 		dom.window.fetch = (path, options) => fetch(Fixture.origin + path, { ...options, headers: { ...options.headers, Cookie: browser.cookie }, redirect: 'manual' }); dom.window.eval((await BrowserSource.script()).replace('export { client };', 'window.testClient = client;'));
 		const client = dom.window.testClient; client.account = browser.account; client.toast = () => {}; client.confirm = async () => true; client.poll = client.loadTrash = () => assert.fail('No page or section reload');
 		await client.oauth(); assert.equal(document.querySelector('#oauth-issuer').textContent, Auth.origin); assert.match(document.querySelector('#oauth-mcp-endpoint').textContent, /\/mcp$/);
+		document.querySelector('#settings').classList.add('show');
 		const form = document.querySelector('#oauth-client-form'); form.elements.client_name.value = 'Dashboard client'; form.elements.client_uri.value = 'https://example.test/'; form.elements.redirect_uris.value = 'https://example.test/callback'; form.elements.token_endpoint_auth_method.value = 'client_secret_post';
 		await client.onSubmit({ target: form, preventDefault() {}, submitter: form.querySelector('button[type=submit]') });
 		const clientRow = document.querySelector('[data-oauth-client]'); const secret = document.querySelector('#oauth-client-secret [data-secret-value]').value; assert.ok(clientRow); assert.ok(secret); assert.ok(!JSON.stringify(await browser.json('/api/v2/oauth/clients', 'GET', null)).includes(secret));
@@ -719,4 +797,164 @@ test('security changes accept older browser sessions without an authentication t
 });
 test('security changes still require the matching browser identity', () => {
 	for (const req of [{ session: {} }, { session: { user: 'user' }, ctx: { user: 'other' } }, { session: { user: 'user' }, ctx: { user: 'user', device: 'device' } }]) assert.throws(() => Security.browserSession(req), /Sign in/);
+});
+
+test('team additions and invitations recheck permissions after the initial request context is loaded', async () => {
+	const actor = await User.create({ email: randomUUID() + '@example.test' });
+	const account = await Account.create({ name: 'Admin changes' });
+	const member = await Member.create({ account: account._id, user: actor._id, role: 'admin' });
+	const ctx = await Support.context(String(actor._id), String(account._id));
+	const email = randomUUID() + '@example.test';
+	await Member.updateOne({ _id: member._id }, { $set: { role: 'member' } });
+	await assert.rejects(Team.adminWrite(ctx, () => assert.fail('Revocation requires an active administrator')), { status: 403 });
+	await assert.rejects(Team.invite(ctx, email), { status: 403 });
+	await assert.rejects(Team.add(ctx, { email, name: 'Unexpected', send_welcome_email: false }), { status: 403 });
+	await Member.deleteOne({ _id: member._id });
+	await assert.rejects(Team.invite(ctx, email), { status: 403 });
+	await assert.rejects(Team.add(ctx, { email, name: 'Unexpected', send_welcome_email: false }), { status: 403 });
+	assert.equal(await Ticket.exists({ kind: 'invite', email }), null);
+	assert.equal(await User.exists({ email }), null);
+});
+
+for (const action of ['login', 'signup']) test(`a ${action} magic link opened in a fresh browser retains only an active invitation for that recipient`, async () => {
+	const email = randomUUID() + '@example.test';
+	const user = await User.create({ email, name: 'Former member' });
+	const target = await Account.create({ name: 'Return here' });
+	const token = Support.token();
+	const destination = '/?invite=' + token;
+	await Ticket.create({ hash: Support.hash(token), kind: 'invite', account: target._id, email, expires: new Date(Date.now() + 60000) });
+	const requester = Object.assign(new Browser(), { ip: `198.51.100.${Fixture.nextClient++}` });
+	await requester.page(destination);
+	await requester.json('/auth/' + action, 'POST', { email: email.toUpperCase(), name: 'Former member' });
+	const link = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === email));
+	const receiver = Object.assign(new Browser(), { ip: `198.51.100.${Fixture.nextClient++}` });
+	const callback = await receiver.call(link.pathname + link.search);
+	assert.equal(callback.status, 302);
+	assert.equal(callback.headers.get('location'), destination);
+	const response = await receiver.call(destination);
+	assert.equal(response.status, 200);
+	assert.match(await response.text(), /id="team-invite-form"/);
+	assert.equal(await Member.exists({ user: user._id }), null);
+	const other = randomUUID() + '@example.test';
+	await Auth.login(other, null, { return_to: destination });
+	assert.equal((await Ticket.findOne({ kind: 'login', email: other }).lean()).data.return_to, undefined);
+	await Ticket.updateOne({ hash: Support.hash(token) }, { $set: { expires: new Date(0) } });
+	await Auth.login(email, null, { return_to: destination });
+	assert.equal((await Ticket.findOne({ kind: 'login', email }).lean()).data.return_to, undefined);
+});
+
+test('an authenticated user without any remaining workspace can confirm an invitation exactly once', async () => {
+	const { browser, user, email } = await Fixture.account();
+	await Member.deleteMany({ user: user._id });
+	browser.account = '';
+	const target = await Account.create({ name: 'Rejoin here' });
+	const token = Support.token();
+	await Ticket.create({ hash: Support.hash(token), kind: 'invite', account: target._id, email, expires: new Date(Date.now() + 60000) });
+	const response = await browser.call('/?invite=' + token);
+	assert.equal(response.status, 200);
+	const dom = new JSDOM(await response.text());
+	const form = dom.window.document.querySelector('#team-invite-form');
+	const fields = Object.fromEntries(new dom.window.FormData(form));
+	const path = form.getAttribute('action');
+	dom.window.close();
+	assert.equal(fields.token, token);
+	assert.equal(await Member.exists({ user: user._id }), null);
+	const csrf = browser.csrf;
+	browser.csrf = '';
+	await browser.json(path, 'POST', { ...fields, _csrf: '' }, 403);
+	browser.csrf = csrf;
+	await browser.json(path, 'POST', { ...fields, token: Support.token() }, 400);
+	const result = await browser.json(path, 'POST', fields);
+	assert.equal(result.account, String(target._id));
+	assert.equal(result.redirect, '/?account=' + target._id);
+	assert.deepEqual(await browser.json(path, 'POST', fields), result);
+	await browser.json(path, 'POST', { ...fields, token: Support.token() }, 409);
+	assert.equal(await Member.countDocuments({ user: user._id, account: target._id }), 1);
+	assert.equal(await Change.countDocuments({ account: target._id, kind: 'membership' }), 1);
+	await Member.deleteMany({ user: user._id });
+	await browser.json(path, 'POST', fields, 403);
+	assert.equal(await Member.exists({ user: user._id }), null);
+});
+
+for (const outcome of ['lost database acknowledgement', 'SMTP timeout after DATA']) test(`confirmation never auto-repeats after ${outcome}`, async t => {
+	const email = randomUUID() + '@example.test';
+	const filter = { kind: 'email-confirm', email };
+	const messages = [];
+	const servers = ['first', 'second'].map(name => ({ name, host: name + '.test', port: 587, user: '' }));
+	t.mock.method(Auth, 'smtpServers', () => servers);
+	const transports = Auth.smtpTransports;
+	const index = Auth.smtpIndex;
+	t.after(() => { Auth.smtpTransports = transports; Auth.smtpIndex = index; });
+	Auth.smtpTransports = new Map(servers.map(server => [server.name + ':' + server.host + ':587:', { sendMail: async message => {
+		messages.push(message);
+		if (messages.length === 1 && outcome.startsWith('SMTP')) throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT', command: 'DATA' });
+		return { accepted: [email] };
+	} }]));
+	t.mock.method(Auth.mail, 'sendMail', Auth.sendMail);
+	const update = Ticket.updateOne;
+	const ack = t.mock.method(Ticket, 'updateOne', function (query, changes, ...args) {
+		if (outcome.startsWith('lost') && changes.$set?.['data.sent_at']) throw new Error('ack lost');
+		return update.call(this, query, changes, ...args);
+	});
+	const user = await Auth.signup(email, 'Uncertain');
+	ack.mock.restore();
+	assert.equal(messages.length, 1);
+	await assert.rejects(Auth.sendConfirmation(user), { status: 429 });
+	await Ticket.updateOne(filter, { $set: { 'data.next_attempt_at': new Date(0) } });
+	await Promise.all([Auth.retryConfirmations(), Auth.retryConfirmations()]);
+	assert.equal(messages.length, 1);
+	assert.equal(await Ticket.countDocuments(filter), 1);
+	await Auth.sendConfirmation(user);
+	assert.equal(messages.length, 2);
+	await Auth.confirmSignup(Fixture.mailUrl(messages[0]).searchParams.get('token'));
+	assert.equal(await Ticket.exists(filter), null);
+});
+
+test('failed signup mail is retried once across workers with a fresh token and the original deadline', async t => {
+	const email = randomUUID() + '@example.test';
+	const messages = [];
+	t.mock.method(Auth.mail, 'sendMail', async message => { messages.push(message); if (messages.length === 1) throw Object.assign(new Error('SMTP unavailable'), { responseCode: 451 }); });
+	const user = await Auth.signup(email, 'Retry');
+	const filter = { kind: 'email-confirm', email };
+	const token = Fixture.mailUrl(messages[0]).searchParams.get('token');
+	const queued = await Ticket.findOne(filter).lean();
+	assert.equal(queued.hash, Support.hash(token));
+	assert.ok(!JSON.stringify(queued).includes(token));
+	assert.ok(queued.data.next_attempt_at > new Date());
+	assert.equal(queued.data.sending, false);
+	assert.equal(queued.data.sent_at, undefined);
+	await Auth.retryConfirmations();
+	assert.equal(messages.length, 1);
+	await Ticket.updateOne(filter, { $set: { 'data.next_attempt_at': new Date(0) } });
+	await Promise.all([Auth.retryConfirmations(), Auth.retryConfirmations()]);
+	assert.equal(messages.length, 2);
+	const next = Fixture.mailUrl(messages[1]).searchParams.get('token');
+	assert.notEqual(next, token);
+	const sent = await Ticket.findOne({ ...filter, hash: Support.hash(next) }).lean();
+	assert.equal(+sent.expires, +user.email_confirm_by);
+	assert.equal(sent.data.attempts, 2);
+	assert.ok(sent.data.sent_at);
+	assert.equal(await Ticket.exists({ ...filter, 'data.next_attempt_at': { $exists: true } }), null);
+	await assert.rejects(Auth.sendConfirmation(user), { status: 429 });
+	await Auth.confirmSignup(next);
+	assert.equal(await Ticket.exists(filter), null);
+});
+
+test('manual resend supersedes a failed confirmation immediately and expired or confirmed users stop retries', async t => {
+	const messages = [];
+	let offline = true;
+	t.mock.method(Auth.mail, 'sendMail', async message => { messages.push(message); if (offline) throw Object.assign(new Error('SMTP unavailable'), { responseCode: 451 }); });
+	const manual = await Auth.signup(randomUUID() + '@example.test', 'Manual');
+	const expired = await Auth.signup(randomUUID() + '@example.test', 'Expired');
+	const confirmed = await Auth.signup(randomUUID() + '@example.test', 'Confirmed');
+	offline = false;
+	await Auth.sendConfirmation(manual);
+	assert.equal(messages.length, 4);
+	assert.equal(await Ticket.exists({ email: manual.email, 'data.next_attempt_at': { $exists: true } }), null);
+	await User.updateOne({ _id: expired._id }, { $set: { email_confirm_by: new Date(0) } });
+	await Auth.confirmSignup(Fixture.mailUrl(messages[2]).searchParams.get('token'));
+	assert.equal(await Ticket.exists({ email: confirmed.email, kind: 'email-confirm' }), null);
+	await Ticket.updateMany({ email: { $in: [expired.email, confirmed.email] }, kind: 'email-confirm' }, { $set: { 'data.next_attempt_at': new Date(0) } });
+	await Auth.retryConfirmations();
+	assert.equal(messages.length, 4);
 });

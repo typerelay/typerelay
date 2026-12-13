@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import pug from 'pug';
+import { TemplateRuntime } from '../public/template-runtime.js';
 import { AiProvider } from '../ai/index.js';
 
 class BrowserFixture {
@@ -25,6 +26,7 @@ class BrowserFixture {
 		const library = { _id: 'library', name: 'Library', shared: false, permissions: { edit: true } };
 		const form = fixture.document.createElement('form'); form.id = 'record-form'; form.innerHTML = pug.renderFile('views/ajax/form.pug', { kind: 'snippet', library, snippet, destinations: [] }); fixture.document.body.append(form);
 		const style = fixture.document.createElement('style'); style.textContent = readFileSync('public/ai.css', 'utf8'); fixture.document.head.append(style);
+		fixture.window.TemplateRuntime = TemplateRuntime;
 		fixture.window.eval(readFileSync('public/app.js', 'utf8').replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;'));
 		const web = Object.create(fixture.window.TypeRelay.prototype); web.ai = fixture.client; web.templateEditor = { variables: {} }; web.form = async () => {}; web.codeEditor = async () => {};
 		await web.editSnippet(library, snippet?.id);
@@ -235,6 +237,46 @@ test('managed selection status survives a conflicting concurrent account policy 
 });
 
 
+for (const stage of ['read', 'saved reply', 'failed reply']) test('personal AI policy ignores an old connection ' + stage, async () => {
+	let complete, patches = 0;
+	const oldResponse = { settings: BrowserFixture.settings, status: BrowserFixture.status };
+	const fixture = BrowserFixture.create(async (path, method, body) => {
+		if (method !== 'PATCH') return stage === 'read' ? new Promise(resolve => { complete = () => resolve(oldResponse); }) : oldResponse;
+		patches++;
+		assert.equal(body.enabled, false);
+		return new Promise((resolve, reject) => { complete = () => stage === 'failed reply' ? reject(Error('Old connection failed')) : resolve(oldResponse); });
+	});
+	try {
+		const { client, document } = fixture;
+		const control = document.querySelector('[data-ai-personal]');
+		control.checked = false;
+		const pending = client.change({ target: control });
+		await BrowserFixture.tick();
+		client.reset();
+		const next = { ...BrowserFixture.status, identity: { account: 'second', user: 'second' }, enabled: false, personal_enabled: false };
+		client.acceptStatus(next);
+		complete();
+		await pending;
+		assert.equal(patches, stage === 'read' ? 0 : 1);
+		assert.equal(client.status, next);
+		assert.equal(control.checked, false);
+		assert.equal(control.disabled, false);
+	} finally { fixture.dom.window.close(); }
+});
+
+test('an AI refresh starting before reset cannot restore the old status', async () => {
+	let complete;
+	const fixture = BrowserFixture.create(() => new Promise(resolve => { complete = resolve; }));
+	try {
+		const pending = fixture.client.refresh();
+		fixture.client.reset();
+		complete({ status: BrowserFixture.status });
+		await pending;
+		assert.equal(fixture.client.status, null);
+		assert.equal(fixture.document.querySelector('[data-ai-personal]').disabled, true);
+	} finally { fixture.dom.window.close(); }
+});
+
 test('web AI header has one account switch and ignores legacy browser opt-out while apps retain it', async () => {
 	const fixture = BrowserFixture.create(async () => ({ status: BrowserFixture.status }));
 	try {
@@ -250,4 +292,197 @@ test('included Typerelay AI controls appear only on hosted settings', () => {
 		const render = hosted => pug.renderFile('views/ajax/ai-configuration.pug', { settings: BrowserFixture.settings, scope, hosted, providers: AiProvider.catalog, protocols: AiProvider.protocols });
 		assert.match(render(true), /data-ai-managed/); assert.doesNotMatch(render(false), /data-ai-managed|Use private Typerelay AI/); assert.match(render(false), /data-ai-connections/);
 	}
+});
+
+test('removing a library clears its AI previews and invalidates an in-flight result', async t => {
+	const results = ['one', 'two'].map(library => ({ library, id: library, preview: library, source: 'server' }));
+	const response = { status: BrowserFixture.status, results, html: pug.renderFile('views/ajax/ai-search-results.pug', { results }) };
+	const pending = Promise.withResolvers();
+	let calls = 0;
+	const fixture = BrowserFixture.create(async () => ++calls === 1 ? response : pending.promise);
+	t.after(() => fixture.dom.window.close());
+	const { document, client } = fixture;
+	document.body.insertAdjacentHTML('beforeend', pug.renderFile('views/ajax/ai-search.pug'));
+	const root = document.querySelector('[data-ai-search]');
+	root.querySelector('details').open = true;
+	client.bindSearch(root, async () => ({}), () => {});
+	client.ready = async () => {};
+	const search = () => client.click({ target: root.querySelector('[data-ai-search-run]') });
+	await search();
+	assert.equal(root.querySelectorAll('[data-ai-result]').length, 2);
+	const slow = search();
+	await BrowserFixture.tick();
+	client.removeLibrary('one');
+	pending.resolve(response);
+	await slow;
+	assert.equal(calls, 2);
+	assert.deepEqual([...root.querySelectorAll('[data-ai-result]')].map(row => row.dataset.library), ['two']);
+	assert.deepEqual(client.results.get(root).map(row => row.library), ['two']);
+});
+
+test('settings requests shared by overlapping opens render one configuration per slot', async () => {
+	const pending = Promise.withResolvers();
+	const requests = [];
+	const fixture = BrowserFixture.create(path => { requests.push(path); return pending.promise; });
+	try {
+		const root = fixture.document.querySelector('[data-ai-settings]');
+		const first = fixture.client.loadSettings(root);
+		const second = fixture.client.loadSettings(root);
+		pending.resolve({ html: BrowserFixture.html(BrowserFixture.settings), status: BrowserFixture.status });
+		await Promise.all([first, second]);
+		assert.deepEqual(requests, ['/settings?scope=personal']);
+		assert.equal(root.querySelectorAll('[data-ai-configuration="personal"]').length, 1);
+		assert.equal(root.querySelectorAll('[data-ai-routes-form]').length, 1);
+	} finally { fixture.dom.window.close(); }
+});
+
+test('editing an ordinary field invalidates only the current AI binding on the persistent form', async () => {
+	const fixture = BrowserFixture.create(async () => ({ status: BrowserFixture.status }));
+	try {
+		const { form, root } = await BrowserFixture.editor(fixture);
+		const original = fixture.client.bindings.get(root);
+		const aborts = [];
+		original.job = { abort: () => aborts.push('old') };
+		const next = root.cloneNode(true);
+		root.replaceWith(next);
+		fixture.client.bindAuthor(next, () => {}, () => {});
+		const binding = fixture.client.bindings.get(next);
+		binding.job = { abort: () => aborts.push('current') };
+		binding.proposal = {};
+		next.querySelector('[data-ai-proposal]').hidden = false;
+		form.querySelector('#replace').dispatchEvent(new fixture.window.Event('input', { bubbles: true }));
+		assert.deepEqual(aborts, ['current']);
+		assert.equal(binding.proposal, null);
+		assert.equal(next.querySelector('[data-ai-proposal]').hidden, true);
+	} finally { fixture.dom.window.close(); }
+});
+
+for (const change of ['close', 'replace form', 'rebind author', 'change identity', 'edit snippet']) test(`authoring never reads a stale form after settings when users ${change}`, async () => {
+	const settings = Promise.withResolvers();
+	const calls = [];
+	const fixture = BrowserFixture.create((path, method, body, signal) => { calls.push({ path, signal }); return settings.promise; });
+	try {
+		const { form, root } = await BrowserFixture.editor(fixture);
+		let reads = 0;
+		const read = () => { reads++; return { library: 'library', entry: {} }; };
+		fixture.client.bindAuthor(root, read, () => {});
+		const generation = fixture.client.click({ target: root.querySelector('[data-ai-generate]') });
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].path, '/settings');
+		assert.ok(calls[0].signal);
+		if (change === 'close') fixture.client.cancel();
+		if (change === 'replace form') root.replaceWith(root.cloneNode(true));
+		if (change === 'rebind author') fixture.client.bindAuthor(root, read, () => {});
+		if (change === 'change identity') fixture.client.identity = () => 'another account';
+		if (change === 'edit snippet') form.querySelector('#replace').dispatchEvent(new fixture.window.Event('input', { bubbles: true }));
+		settings.resolve({ status: BrowserFixture.status });
+		await generation;
+		assert.equal(reads, 0);
+		assert.equal(calls.length, 1);
+		assert.deepEqual(fixture.errors, []);
+	} finally { fixture.dom.window.close(); }
+});
+
+test('authoring rechecks cancellation after an asynchronous snippet read', async () => {
+	let authors = 0;
+	const fixture = BrowserFixture.create(async path => { if (path === '/author') authors++; return { status: BrowserFixture.status }; });
+	try {
+		const { root } = await BrowserFixture.editor(fixture);
+		const reading = Promise.withResolvers(); const entry = Promise.withResolvers();
+		fixture.client.bindAuthor(root, () => { reading.resolve(); return entry.promise; }, () => {});
+		const generation = fixture.client.click({ target: root.querySelector('[data-ai-generate]') });
+		await reading.promise;
+		fixture.client.cancel();
+		entry.resolve({ library: 'library', entry: {} });
+		await generation;
+		assert.equal(authors, 0);
+		assert.deepEqual(fixture.errors, []);
+	} finally { fixture.dom.window.close(); }
+});
+
+test('regenerating a draft preserves edits and discard remains unavailable during apply', async () => {
+	const regeneration = Promise.withResolvers(); const applying = Promise.withResolvers();
+	const proposal = text => ({ status: BrowserFixture.status, proposal: { title: text, content: { type: 'plain_text', text } } });
+	let authors = 0; let pauseSettings = false;
+	const fixture = BrowserFixture.create(async path => {
+		if (path === '/author') return ++authors === 1 ? proposal('First proposal') : regeneration.promise;
+		return pauseSettings ? applying.promise : { status: BrowserFixture.status };
+	});
+	try {
+		const { form, root } = await BrowserFixture.editor(fixture);
+		const generate = root.querySelector('[data-ai-generate]'); const draft = root.querySelector('[data-ai-draft]');
+		const discard = root.querySelector('[data-ai-discard]'); const apply = root.querySelector('[data-ai-apply]');
+		await fixture.client.click({ target: generate });
+		const generation = fixture.client.click({ target: generate });
+		await BrowserFixture.tick();
+		assert.equal(authors, 2);
+		draft.value = 'Reviewed original draft';
+		regeneration.resolve(proposal('Delayed regeneration'));
+		await generation;
+		assert.equal(draft.value, 'Reviewed original draft');
+		pauseSettings = true;
+		const pending = fixture.client.click({ target: apply });
+		assert.equal(discard.disabled, true); assert.equal(draft.readOnly, true);
+		await fixture.client.click({ target: discard });
+		assert.equal(root.querySelector('[data-ai-proposal]').hidden, false);
+		applying.resolve({ status: BrowserFixture.status });
+		await pending;
+		assert.equal(form.querySelector('#replace').value, 'Reviewed original draft');
+		assert.equal(form.querySelector('#snippet-title').value, 'First proposal');
+		assert.equal(discard.disabled, false); assert.equal(draft.readOnly, false);
+		assert.deepEqual(fixture.errors, []);
+	} finally { fixture.dom.window.close(); }
+});
+
+for (const change of ['edit', 'collapse', 'close modal', 'rebind', 'cancel', 'detach', 'identity', 'unchanged']) test('AI search checks the original submission after settings: ' + change, async t => {
+	const settings = Promise.withResolvers(), queries = [];
+	const fixture = BrowserFixture.create(async (path, method, body) => {
+		if (path === '/settings') return settings.promise;
+		queries.push(body.query);
+		return { status: BrowserFixture.status, results: [], html: '<div></div>' };
+	});
+	t.after(() => fixture.dom.window.close());
+	const { document, client, window } = fixture;
+	const modal = document.createElement('div'); modal.className = 'modal';
+	modal.innerHTML = pug.renderFile('views/ajax/ai-search.pug'); document.body.append(modal);
+	const root = modal.firstElementChild, field = root.querySelector('[data-ai-query]'), details = root.querySelector('details');
+	details.open = true; field.value = 'Submitted';
+	let reads = 0;
+	client.bindSearch(root, async () => { reads++; return {}; }, () => {});
+	const pending = client.click({ target: root.querySelector('[data-ai-search-run]') });
+	if (change === 'edit') { field.value = 'Unsubmitted'; field.dispatchEvent(new window.Event('input')); }
+	if (change === 'collapse') details.open = false;
+	if (change === 'close modal') modal.dispatchEvent(new window.Event('hide.bs.modal'));
+	if (change === 'rebind') client.bindSearch(root, async () => ({}), () => {});
+	if (change === 'cancel') client.cancel();
+	if (change === 'detach') root.remove();
+	if (change === 'identity') client.identity = () => 'other';
+	settings.resolve({ status: BrowserFixture.status });
+	await pending;
+	assert.equal(reads, change === 'unchanged' ? 1 : 0);
+	assert.deepEqual(queries, change === 'unchanged' ? ['Submitted'] : []);
+	assert.deepEqual(fixture.errors, []);
+	assert.equal(client.jobs.size, 0);
+});
+
+for (const change of ['prompt', 'language', 'action']) test('AI proposals cannot replace newer instructions: ' + change, async t => {
+	const author = Promise.withResolvers();
+	const fixture = BrowserFixture.create(async path => path === '/author' ? author.promise : { status: BrowserFixture.status });
+	t.after(() => fixture.dom.window.close());
+	const { root } = await BrowserFixture.editor(fixture, { id: 'saved', trigger: 'hi', title: 'Greeting', replace: 'Hello', content: { type: 'plain_text', text: 'Hello' } });
+	root.open = true;
+	await fixture.client.click({ target: root.querySelector('[data-ai-edit-action="translate"]') });
+	root.querySelector('[data-ai-language]').value = 'French';
+	const pending = fixture.client.click({ target: root.querySelector('[data-ai-generate]') });
+	await BrowserFixture.tick();
+	if (change === 'action') await fixture.client.click({ target: root.querySelector('[data-ai-edit-action="improve"]') });
+	else {
+		const field = root.querySelector('[data-ai-' + change + ']');
+		field.value = 'Spanish'; field.dispatchEvent(new fixture.window.Event('input', { bubbles: true }));
+	}
+	author.resolve({ status: BrowserFixture.status, proposal: { content: { type: 'plain_text', text: 'Bonjour' } } });
+	await pending;
+	assert.equal(root.querySelector('[data-ai-proposal]').hidden, true);
+	assert.equal(root.querySelector('[data-ai-draft]').value, '');
+	assert.deepEqual(fixture.errors, []);
 });

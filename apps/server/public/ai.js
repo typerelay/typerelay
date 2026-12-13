@@ -1,6 +1,6 @@
 export class AiClient {
 	constructor({ request, identity, notify, manage, admin = false, local = true }) {
-		this.request = request; this.identity = identity; this.notify = notify; this.manage = manage; this.admin = admin; this.local = local; this.jobs = new Set(); this.modelJobs = new Set(); this.models = new WeakMap(); this.bindings = new WeakMap(); this.results = new WeakMap(); this.status = null;
+		this.request = request; this.identity = identity; this.notify = notify; this.manage = manage; this.admin = admin; this.local = local; this.jobs = new Set(); this.modelJobs = new Set(); this.models = new WeakMap(); this.settingsLoads = new WeakMap(); this.authorForms = new WeakSet(); this.bindings = new WeakMap(); this.results = new WeakMap(); this.status = null; this.generation = 0;
 		document.addEventListener('change', event => this.change(event).catch(error => this.notify(error.message, 'error')));
 		document.addEventListener('click', event => this.click(event).catch(error => this.notify(error.message, 'error')));
 		document.addEventListener('submit', event => { const form = event.target; if (form.matches('[data-ai-routes-form],[data-ai-connection-form],[data-ai-endpoints-form]')) { event.preventDefault(); event.stopImmediatePropagation(); void this.busy(event.submitter, () => this.submit(form)); } });
@@ -10,13 +10,13 @@ export class AiClient {
 	localKey() { return 'typerelay.ai.enabled'; }
 	localEnabled() { return !this.local || localStorage.getItem(this.localKey()) !== 'false'; }
 	cancel() { for (const job of this.jobs) job.abort(); this.jobs.clear(); }
-	reset() { this.cancel(); for (const job of this.modelJobs) job.abort(); this.modelJobs.clear(); this.status = null; for (const node of document.querySelectorAll('[data-ai-results]')) node.replaceChildren(); for (const node of document.querySelectorAll('[data-ai-proposal]')) node.hidden = true; this.update(); }
+	reset() { this.generation++; this.pendingPolicy = this.pendingStatus = null; this.cancel(); for (const job of this.modelJobs) job.abort(); this.modelJobs.clear(); this.status = null; this.context = null; for (const node of document.querySelectorAll('[data-ai-results]')) node.replaceChildren(); for (const node of document.querySelectorAll('[data-ai-proposal]')) node.hidden = true; this.update(); }
 	update() {
 		const enabled = this.localEnabled() && this.status?.enabled;
 		if (!enabled) this.cancel();
 		for (const root of document.querySelectorAll('[data-ai-configuration]')) { const control = root.querySelector('[data-ai-managed]'); if (!control) continue; control.disabled = control.dataset.aiBusy === 'true' || (!this.status?.managed?.available && !control.checked); root.querySelector('[data-ai-managed-status]').textContent = this.status?.managed?.available ? (control.checked ? 'Using private Typerelay AI. Your own provider settings are saved for later.' : 'Use AI included with your paid plan, or choose your own provider below.') : this.status?.managed?.reason || 'Checking availability…'; }
 		for (const control of document.querySelectorAll('[data-ai-local]')) control.checked = this.localEnabled();
-		for (const control of document.querySelectorAll('[data-ai-personal]')) control.checked = this.status?.personal_enabled !== false;
+		for (const control of document.querySelectorAll('[data-ai-personal]')) { control.checked = this.status?.personal_enabled !== false; control.disabled = !this.status || !!this.pendingPolicy; }
 		for (const node of document.querySelectorAll('[data-ai-status]')) {
 			const usage = Object.values(this.status?.effective || {}).some(route => route.managed) ? this.status?.allowance : null;
 			node.textContent = !this.status ? 'Connect to your server to use AI.' : !enabled ? 'AI is disabled.' : Object.values(this.status.effective).map(value => value.error || value.name + ' · ' + value.model).filter((value, index, all) => all.indexOf(value) === index).join(' / ') + (usage ? ' · Managed allowance: ' + usage.used + '/' + usage.limit + ' today (UTC)' : '');
@@ -24,13 +24,13 @@ export class AiClient {
 		for (const workflow of ['authoring', 'search']) {
 			const route = this.status?.effective[workflow];
 			for (const node of document.querySelectorAll('[data-ai-effective="' + workflow + '"]')) node.textContent = !enabled ? 'AI is disabled.' : route?.error || (route ? route.name + ' · ' + route.model + ' · ' + route.scope : 'Connect to use AI.');
-			for (const button of document.querySelectorAll(workflow === 'authoring' ? '[data-ai-generate],[data-ai-apply]' : '[data-ai-search-run]')) if (button.dataset.aiBusy !== 'true') button.disabled = !enabled || !!route?.error;
+			for (const button of document.querySelectorAll(workflow === 'authoring' ? '[data-ai-generate],[data-ai-apply]' : '[data-ai-search-run]')) if (button.dataset.aiBusy !== 'true') button.disabled = !enabled || !!route?.error || !!this.bindings.get(button.closest('[data-ai-author]'))?.applying;
 		}
 		for (const control of document.querySelectorAll('[data-ai-launch]')) { control.disabled = !enabled; control.setAttribute('aria-disabled', String(!enabled)); }
 	}
 	acceptStatus(status) { if (!status) return; if (this.pendingPolicy) { if (!this.pendingStatus || Object.entries(this.pendingStatus.revisions || {}).every(([scope, revision]) => revision <= (status.revisions?.[scope] || 0))) this.pendingStatus = status; return; } const same = JSON.stringify(this.status?.identity) === JSON.stringify(status.identity) && this.context === this.identity(); if (same && Object.entries(this.status?.revisions || {}).some(([scope, revision]) => revision > (status.revisions?.[scope] || 0))) return; if (!same) this.cancel(); this.status = status; this.context = this.identity(); this.update(); }
-	async refresh() { const result = await this.request('/settings'); this.acceptStatus(result.status); return result; }
-	async ready(workflow) { if (!this.localEnabled()) throw Error('AI is disabled in this app'); await this.refresh(); if (!this.localEnabled()) throw Error('AI is disabled in this app'); if (!this.status.enabled) throw Error('AI is disabled for this account or user'); if (this.status.effective[workflow].error) throw Error(this.status.effective[workflow].error); }
+	async refresh(signal, current = () => true) { const generation = this.generation; const identity = this.identity(); const result = await this.request('/settings', undefined, undefined, signal); if (generation === this.generation && identity === this.identity() && current()) this.acceptStatus(result.status); return result; }
+	async ready(workflow, signal, current = () => true) { if (!this.localEnabled()) throw Error('AI is disabled in this app'); await this.refresh(signal, current); if (!current()) return; if (!this.localEnabled()) throw Error('AI is disabled in this app'); if (!this.status.enabled) throw Error('AI is disabled for this account or user'); if (this.status.effective[workflow].error) throw Error(this.status.effective[workflow].error); }
 	fragment(html) { return new DOMParser().parseFromString(html, 'text/html').body.firstElementChild; }
 	async busy(control, action) {
 		if (!control || control.dataset.aiBusy === 'true') return;
@@ -43,11 +43,28 @@ export class AiClient {
 		const control = event.target;
 		if (control.matches('[data-ai-managed]')) { const root = this.config(control); const previous = this.configValue(root).use_managed === true; await this.busy(control, async () => { try { const result = await this.request('/settings', 'PATCH', { scope: root.dataset.aiConfiguration, use_managed: control.checked, revision: this.configValue(root).revision }); this.updateConfig(root, result); control.checked = result.settings.use_managed; } catch (error) { control.checked = previous; throw error; } }); return; }
 		if (control.matches('[data-ai-local]')) { localStorage.setItem(this.localKey(), String(control.checked)); this.update(); }
-		if (control.matches('[data-ai-personal]')) {
-			this.cancel(); control.disabled = true; const previous = this.status; this.pendingPolicy = true; this.pendingStatus = null;
-			if (this.status) { this.status = { ...this.status, personal_enabled: control.checked, enabled: control.checked && this.status.team_enabled && this.status.installation_enabled }; this.update(); }
-			try { const current = await this.request('/settings?scope=personal'); const result = await this.request('/settings', 'PATCH', { scope: 'personal', enabled: control.checked, routes: current.settings.routes, revision: current.settings.revision }); this.pendingPolicy = false; this.acceptStatus(result.status); for (const root of document.querySelectorAll('[data-ai-configuration="personal"]')) { this.updateConfig(root, result); const enabled = root.querySelector('[name="enabled"]'); if (enabled) enabled.checked = result.settings.enabled; } }
-			catch (error) { this.status = previous; this.update(); throw error; } finally { this.pendingPolicy = false; control.disabled = false; const status = this.pendingStatus; this.pendingStatus = null; this.acceptStatus(status); }
+		if (control.matches('[data-ai-personal]') && this.status && !this.pendingPolicy) {
+			const generation = this.generation; const identity = this.identity(); const enabled = control.checked; const previous = this.status;
+			const active = () => this.generation === generation && this.identity() === identity;
+			this.cancel(); this.pendingPolicy = true; this.pendingStatus = null;
+			this.status = { ...previous, personal_enabled: enabled, enabled: enabled && previous.team_enabled && previous.installation_enabled }; this.update();
+			try {
+				const current = await this.request('/settings?scope=personal');
+				if (!active()) return;
+				const result = await this.request('/settings', 'PATCH', { scope: 'personal', enabled, routes: current.settings.routes, revision: current.settings.revision });
+				if (!active()) return;
+				this.pendingPolicy = null; this.acceptStatus(result.status);
+				for (const root of document.querySelectorAll('[data-ai-configuration="personal"]')) { this.updateConfig(root, result); const field = root.querySelector('[name="enabled"]'); if (field) field.checked = result.settings.enabled; }
+			} catch (error) {
+				if (!active()) return;
+				this.status = previous; throw error;
+			} finally {
+				if (this.generation === generation) {
+					this.pendingPolicy = null; const status = this.pendingStatus; this.pendingStatus = null;
+					if (active()) this.acceptStatus(status);
+					this.update();
+				}
+			}
 		}
 		if (control.matches('[data-ai-configuration] select[name$="_connection"]')) this.routeControls(this.config(control));
 		if (control.matches('[data-ai-model],select[name$="_protocol"]')) { const row = control.closest('[data-ai-route]'); if (row) { if (row.querySelector('[name$="_connection"]').value) row.querySelector('[data-ai-model-status]').textContent = 'Verify this model before saving.'; this.routeControls(this.config(control)); } }
@@ -88,9 +105,16 @@ export class AiClient {
 	async loadSettings(root) {
 		for (const slot of root.querySelectorAll('[data-ai-configuration-slot]')) {
 			if (slot.firstElementChild) continue;
-			const scope = slot.dataset.aiConfigurationSlot; const result = await this.request(this.admin ? '/settings' : '/settings?scope=' + scope);
-			slot.append(this.fragment(result.html));
-			this.acceptStatus(result.status);
+			if (!this.settingsLoads.has(slot)) {
+				const scope = slot.dataset.aiConfigurationSlot;
+				const load = this.request(this.admin ? '/settings' : '/settings?scope=' + scope).then(result => {
+					if (!slot.isConnected || slot.firstElementChild) return;
+					slot.append(this.fragment(result.html));
+					this.acceptStatus(result.status);
+				}).finally(() => this.settingsLoads.delete(slot));
+				this.settingsLoads.set(slot, load);
+			}
+			await this.settingsLoads.get(slot);
 		}
 		this.routeControls(root);
 		this.update();
@@ -138,6 +162,7 @@ export class AiClient {
 		const button = event.target.closest('button'); if (!button) return;
 		if (button.matches('[data-ai-edit-action]')) {
 			const root = button.closest('[data-ai-author]');
+			if (button.getAttribute('aria-pressed') !== 'true') this.bindings.get(root)?.job?.abort();
 			for (const choice of root.querySelectorAll('[data-ai-edit-action]')) choice.setAttribute('aria-pressed', String(choice === button));
 			root.querySelector('[data-ai-language-field]').hidden = button.dataset.aiEditAction !== 'translate'; root.querySelector('[data-ai-author-hint]').textContent = button.dataset.aiHint;
 			return;
@@ -157,45 +182,24 @@ export class AiClient {
 				if (row.isConnected && identity === this.identity() && form.elements[workflow + '_connection'].value === connection && form.elements[workflow + '_model'].value === model && form.elements[workflow + '_protocol'].value === protocol) row.querySelector('[data-ai-model-status]').textContent = 'Selected model verified.';
 			});
 		}
-		if (button.matches('[data-ai-generate],[data-ai-apply],[data-ai-discard]')) {
-			const root = button.closest('[data-ai-author]'); const binding = this.bindings.get(root); if (!binding) return;
-			if (button.hasAttribute('data-ai-discard')) { binding.job?.abort(); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; return; }
-			return this.busy(button, async () => {
-				if (button.hasAttribute('data-ai-apply')) {
-					if (!this.localEnabled() || !binding.proposal || !root.isConnected) return;
-					await this.ready('authoring');
-					if (JSON.stringify(await binding.read()) !== binding.snapshot) throw Error('The snippet changed. Generate a new proposal to preserve your edits.');
-					const proposal = structuredClone(binding.proposal); const text = root.querySelector('[data-ai-draft]').value;
-					if (proposal.content.type === 'rich_text') proposal.content.markdown = text; else proposal.content.text = text;
-					await binding.apply(proposal); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; root.querySelector('[data-ai-author-status]').textContent = 'Draft applied. Review it, then Save.';
-					if (root.classList.contains('ai-author-compact')) root.hidden = true;
-					return;
-				}
-				const selected = root.querySelector('[data-ai-edit-action][aria-pressed="true"]'); const action = selected?.dataset.aiEditAction || root.querySelector('[data-ai-action]')?.value || 'generate'; let prompt = root.querySelector('[data-ai-prompt]').value;
-				if (selected) {
-					const language = root.querySelector('[data-ai-language]');
-					if (action === 'translate' && !language.value.trim()) { language.focus(); throw Error('Enter the language to translate into.'); }
-					const instruction = action === 'translate' ? 'Translate the snippet into ' + language.value.trim() + '.' : action === 'template' ? 'Replace reusable values with named fields such as {{name}}.' : 'Improve the snippet’s wording, tone, grammar, or length.';
-					prompt = instruction + (prompt.trim() ? '\nCustom instructions: ' + prompt.trim() : '');
-				}
-				binding.job?.abort(); await this.ready('authoring'); const entry = await binding.read(); if (!this.localEnabled() || !this.status.enabled) return; const snapshot = JSON.stringify(entry); const job = new AbortController(); binding.job = job; this.jobs.add(job); binding.snapshot = snapshot;
-				try {
-					const result = await this.request('/author', 'POST', { request_id: crypto.randomUUID(), action, prompt, entry: entry.entry || entry, library: entry.library }, job.signal);
-					if (job.signal.aborted || !root.isConnected || JSON.stringify(await binding.read()) !== snapshot || !this.localEnabled()) return;
-					this.acceptStatus(result.status); if (!this.status.enabled || job.signal.aborted) return; binding.proposal = result.proposal; root.querySelector('[data-ai-draft]').value = result.proposal.content.markdown ?? result.proposal.content.text; root.querySelector('[data-ai-proposal]').hidden = false; root.querySelector('[data-ai-author-status]').textContent = 'Review the proposal before applying it.';
-				} finally { this.jobs.delete(job); }
-			});
-		}
+		if (button.matches('[data-ai-generate],[data-ai-apply],[data-ai-discard]')) return this.author(button);
 		if (button.matches('[data-ai-search-run]')) {
 			const root = button.closest('[data-ai-search]'); const binding = this.bindings.get(root); if (!binding) return;
 			return this.busy(button, async () => {
-				binding.job?.abort(); await this.ready('search'); const query = root.querySelector('[data-ai-query]').value; const job = new AbortController(); binding.job = job; this.jobs.add(job);
+				binding.job?.abort();
+				const field = root.querySelector('[data-ai-query]'), query = field.value, identity = this.identity();
+				const job = new AbortController(); binding.job = job; this.jobs.add(job);
+				const current = () => !job.signal.aborted && root.isConnected && root.querySelector('details').open && this.bindings.get(root) === binding && binding.job === job && identity === this.identity() && query === field.value && this.localEnabled();
 				try {
+					await this.ready('search', job.signal, current);
+					if (!current()) return;
 					const payload = await binding.payload();
-					if (job.signal.aborted || !this.localEnabled() || !this.status.enabled) return;
+					if (!current() || !this.status.enabled) return;
 					const result = await this.request('/search', 'POST', { request_id: crypto.randomUUID(), query, ...payload }, job.signal);
-					if (job.signal.aborted || !root.isConnected || query !== root.querySelector('[data-ai-query]').value || !this.localEnabled()) return;
+					if (!current()) return;
 					this.acceptStatus(result.status); if (!this.status.enabled || job.signal.aborted) return; this.results.set(root, result.results); root.querySelector('[data-ai-results]').replaceChildren(this.fragment(result.html)); root.querySelector('[data-ai-search-status]').textContent = result.results.length + ' matching snippets';
+				} catch (error) {
+					if (current()) throw error;
 				} finally { this.jobs.delete(job); }
 			});
 		}
@@ -204,20 +208,109 @@ export class AiClient {
 			if (result && binding) return this.busy(button, () => binding.select(result));
 		}
 	}
+	async author(button) {
+		const root = button.closest('[data-ai-author]'); const binding = this.bindings.get(root);
+		if (!binding || binding.applying || !root.isConnected) return;
+		const panel = root.querySelector('[data-ai-proposal]'); const draft = root.querySelector('[data-ai-draft]'); const status = root.querySelector('[data-ai-author-status]');
+		if (button.hasAttribute('data-ai-discard')) { binding.job?.abort(); binding.proposal = null; panel.hidden = true; return; }
+		return this.busy(button, async () => {
+			const apply = button.hasAttribute('data-ai-apply');
+			if (apply && !binding.proposal) return;
+			const selected = root.querySelector('[data-ai-edit-action][aria-pressed="true"]'); const action = selected?.dataset.aiEditAction || root.querySelector('[data-ai-action]')?.value || 'generate'; let prompt = root.querySelector('[data-ai-prompt]').value;
+			if (selected && !apply) {
+				const language = root.querySelector('[data-ai-language]');
+				if (action === 'translate' && !language.value.trim()) { language.focus(); throw Error('Enter the language to translate into.'); }
+				const instruction = action === 'translate' ? 'Translate the snippet into ' + language.value.trim() + '.' : action === 'template' ? 'Replace reusable values with named fields such as {{name}}.' : 'Improve the snippet’s wording, tone, grammar, or length.';
+				prompt = instruction + (prompt.trim() ? '\nCustom instructions: ' + prompt.trim() : '');
+			}
+			const previousDraft = draft.value;
+			binding.job?.abort();
+			const job = new AbortController(); binding.job = job; this.jobs.add(job);
+			const identity = this.identity();
+			const attached = () => root.isConnected && this.identity() === identity && this.bindings.get(root) === binding && binding.job === job;
+			const current = () => attached() && !job.signal.aborted;
+			const discard = root.querySelector('[data-ai-discard]');
+			if (apply) { binding.applying = true; draft.readOnly = discard.disabled = true; this.update(); }
+			try {
+				await this.ready('authoring', job.signal, current);
+				if (!current()) return;
+				const entry = await binding.read();
+				if (!current() || !this.localEnabled() || !this.status.enabled) return;
+				const snapshot = JSON.stringify(entry);
+				if (apply) {
+					if (snapshot !== binding.snapshot) throw Error('The snippet changed. Generate a new proposal to preserve your edits.');
+					const proposal = structuredClone(binding.proposal);
+					if (proposal.content.type === 'rich_text') proposal.content.markdown = draft.value; else proposal.content.text = draft.value;
+					await binding.apply(proposal);
+					if (!attached()) return;
+					binding.proposal = null; panel.hidden = true; status.textContent = 'Draft applied. Review it, then Save.';
+					if (root.classList.contains('ai-author-compact')) root.hidden = true;
+					return;
+				}
+				const result = await this.request('/author', 'POST', { request_id: crypto.randomUUID(), action, prompt, entry: entry.entry || entry, library: entry.library }, job.signal);
+				if (!current()) return;
+				const latest = await binding.read();
+				if (!current() || JSON.stringify(latest) !== snapshot || !this.localEnabled()) return;
+				this.acceptStatus(result.status);
+				if (!current() || !this.status.enabled) return;
+				if (draft.value !== previousDraft) { status.textContent = 'Your draft edits were kept.'; return; }
+				binding.proposal = result.proposal; binding.snapshot = snapshot;
+				draft.value = result.proposal.content.markdown ?? result.proposal.content.text;
+				panel.hidden = false; status.textContent = 'Review the proposal before applying it.';
+			} catch (error) {
+				if (current()) throw error;
+			} finally {
+				this.jobs.delete(job);
+				if (apply) { binding.applying = false; draft.readOnly = discard.disabled = false; }
+			}
+		});
+	}
 	async confirm(message, label = 'Remove') { if (globalThis.Swal) return (await globalThis.Swal.fire({ title: message, showCancelButton: true, reverseButtons: true, confirmButtonText: label })).isConfirmed; return globalThis.confirm(message); }
 	bindAuthor(root, read, apply) {
 		if (!root) return;
-		const binding = { read, apply }; this.bindings.set(root, binding);
-		const parent = root.closest('form');
-		parent?.addEventListener('input', event => { if (!root.contains(event.target)) { binding.job?.abort(); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; } });
-		parent?.addEventListener('change', event => { if (!root.contains(event.target)) { binding.job?.abort(); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; } });
+		this.bindings.get(root)?.job?.abort();
+		this.bindings.set(root, { read, apply });
+		const form = root.closest('form');
+		if (form && !this.authorForms.has(form)) {
+			this.authorForms.add(form);
+			const invalidate = event => {
+				const author = event.currentTarget.querySelector('[data-ai-author]');
+				const binding = this.bindings.get(author);
+				if (!binding) return;
+				if (author.contains(event.target)) {
+					if (event.target.matches('[data-ai-prompt],[data-ai-language],[data-ai-action]')) binding.job?.abort();
+					return;
+				}
+				binding.job?.abort(); binding.proposal = null; author.querySelector('[data-ai-proposal]').hidden = true;
+			};
+			form.addEventListener('input', invalidate);
+			form.addEventListener('change', invalidate);
+		}
 		this.update();
+	}
+	removeLibrary(id) {
+		for (const root of document.querySelectorAll('[data-ai-search]')) {
+			this.bindings.get(root)?.job?.abort();
+			const results = this.results.get(root);
+			if (!results) continue;
+			const remaining = results.filter(result => result.library !== id);
+			if (remaining.length === results.length) continue;
+			this.results.set(root, remaining);
+			for (const button of root.querySelectorAll('[data-ai-result]')) if (button.dataset.library === id) button.remove();
+			root.querySelector('[data-ai-search-status]').textContent = remaining.length + ' matching snippets';
+		}
 	}
 	bindSearch(root, payload, select) {
 		if (!root) return;
-		const binding = { payload, select }; this.bindings.set(root, binding);
-		root.querySelector('[data-ai-query]').addEventListener('input', () => binding.job?.abort());
-		root.querySelector('details').addEventListener('toggle', () => { if (!root.querySelector('details').open) binding.job?.abort(); });
+		const previous = this.bindings.get(root);
+		previous?.job?.abort();
+		this.bindings.set(root, { payload, select });
+		if (!previous) {
+			const cancel = () => this.bindings.get(root)?.job?.abort();
+			root.querySelector('[data-ai-query]').addEventListener('input', cancel);
+			root.querySelector('details').addEventListener('toggle', event => { if (!event.target.open) cancel(); });
+			root.closest('.modal')?.addEventListener('hide.bs.modal', cancel);
+		}
 		this.update();
 	}
 }

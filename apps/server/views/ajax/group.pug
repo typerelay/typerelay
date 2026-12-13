@@ -1,4 +1,4 @@
-li.list-group-item(data-group=group._id)
+li.list-group-item(data-group=group._id data-revision=group.revision || 0)
 	.group-display.d-flex.align-items-center.justify-content-between
 		span= group.name
 		if ['owner', 'admin'].includes(ctx.role)

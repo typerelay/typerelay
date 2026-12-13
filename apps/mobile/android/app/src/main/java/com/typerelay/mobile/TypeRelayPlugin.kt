@@ -11,7 +11,6 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import org.json.JSONObject
-import java.io.File
 import java.util.concurrent.Executors
 
 @CapacitorPlugin(name = "TypeRelay")
@@ -23,7 +22,6 @@ class TypeRelayPlugin: Plugin() {
             try {
                 val parsed = JSONObject(request)
                 val response = NativeCore.execute(context, parsed)
-                if (parsed.optString("action") == "reset") File(context.cacheDir, "keyboard").deleteRecursively()
                 call.resolve(JSObject(response.toString()))
             } catch (error: Exception) { call.reject(error.message ?: "Native operation failed", ((error as? NativeCore.CoreException)?.status ?: 0).toString(), error) }
         }
