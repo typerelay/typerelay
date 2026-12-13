@@ -25,10 +25,10 @@ for (const active of [undefined, false, true]) test(`optional session reads: tra
 	globals.Account = model({ _id: 'account' });
 	globals.AccountAccess = { assert() {}, storage: { getStore: () => ({ read: true }) } };
 	globals.Support = { assert: assert.ok, access: () => ({ read: true, edit: true }), transactionRead: Support.transactionRead };
-	globals.Libraries = { personalState: method('libraries', 'personalState', globals) };
+	globals.Libraries = { personalMap: method('libraries', 'personalMap', globals), personalState: method('libraries', 'personalState', globals) };
 	const ctx = { account: 'account', user: 'user' };
 	await globals.Libraries.personalState(ctx, session);
-	await method('libraries', 'personalize', globals)(ctx, [], session);
+	await method('libraries', 'personalize', globals)(ctx, [{ snippets: [{ id: 'example', trigger: null }] }], session);
 	await method('libraries', 'receipt', globals)(ctx, { library_ids: [] }, session);
 	await method('assets', 'visible', globals)(ctx, ['a'.repeat(64)], session);
 	await method('billing', 'account', globals)('account', session);
