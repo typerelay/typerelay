@@ -13,6 +13,7 @@ export class TestDatabase {
 		// Sync tests open independent download snapshots immediately after writing fixtures.
 		if (majority) {
 			const params = new URLSearchParams(match[2]);
+			params.delete('W');
 			params.set('w', 'majority');
 			return match[1] + '/' + name + '?' + params;
 		}
