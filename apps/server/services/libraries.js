@@ -166,6 +166,34 @@ export class Libraries {
 		const grouped = Map.groupBy(records, record => String(record.library));
 		return Libraries.personalize(ctx, await Promise.all(visible.map(async library => Libraries.view(ctx, await Libraries.hydrate(library, session, grouped.get(String(library._id)) || [])))), session);
 	}
+	static async search(ctx, query, limit) {
+		const libraries = await Library.find({ account: ctx.account, state: 'active' }).select('account creator name shared editable members groups state').lean();
+		const visible = libraries.filter(library => Support.access(ctx, library).read);
+		const results = [];
+		let personal;
+		const matches = value => (value || '').toLowerCase().includes(query);
+		const batchSize = 32;
+		for (let offset = 0; offset < visible.length; offset += batchSize) {
+			const batch = visible.slice(offset, offset + batchSize);
+			// Match the library view's newest-first order with position and ID as tie breakers.
+			const records = await Snippet.find({ account: ctx.account, library: { $in: batch.map(library => library._id) }, state: 'active' }).select('library id title trigger content.type content.markdown content.text -_id').sort({ updatedAt: -1, position: 1, id: 1 }).lean();
+			const grouped = Map.groupBy(records, snippet => String(snippet.library));
+			for (const library of batch) {
+				const id = String(library._id);
+				if (matches(library.name)) results.push({ library: id, title: library.name, name: 'Library' });
+				if (results.length === limit) return results;
+				if (library.shared) personal ??= await Libraries.personalMap(ctx);
+				for (const snippet of grouped.get(id) || []) {
+					const trigger = (library.shared ? personal.get(snippet.id)?.trigger : null) ?? snippet.trigger;
+					const content = snippet.content;
+					const replace = (content?.type === 'rich_text' ? content.markdown : content?.text) || '';
+					if (matches(trigger) || matches(snippet.title) || matches(replace)) results.push({ library: id, snippet: snippet.id, title: snippet.title || trigger || 'Untitled snippet', name: library.name, preview: replace.slice(0, 240) });
+					if (results.length === limit) return results;
+				}
+			}
+		}
+		return results;
+	}
 	static async validate(entries, ctx = null, session = null) {
 		const values = entries.map(Libraries.value);
 		const { matches } = await Yaml.validate(values.map(Libraries.yaml));
@@ -718,10 +746,10 @@ export class Libraries {
 		const changed = body.action === 'move' ? [source, destination] : [source];
 		return { libraries: await Promise.all(changed.map(async library => Libraries.view(ctx, await Libraries.get(ctx, String(library._id), session)))), moved: body.action === 'move' ? ids : [], trashed: body.action === 'trash' ? ids : [] };
 	}
-	static async trash(ctx, session) {
+	static async trash(ctx, session, libraries = null) {
 		const rows = [];
 		const now = new Date();
-		const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: { $ne: 'purged' } }).session(session || null).lean(), session);
+		libraries ??= await Support.transactionRead(Library.find({ account: ctx.account, state: { $ne: 'purged' } }).session(session || null).lean(), session);
 		const editable = libraries.filter(library => library.state === 'active' && Support.access(ctx, library).edit);
 		const entries = new Map();
 		for (const entry of await Support.transactionRead(Snippet.find({ account: ctx.account, library: { $in: editable.map(library => library._id) }, state: 'trashed', expires_at: { $gt: now } }).select('library id title trigger revision expires_at -_id').session(session || null).lean(), session)) { const key = String(entry.library); if (!entries.has(key)) entries.set(key, []); entries.get(key).push(entry); }
@@ -897,8 +925,8 @@ export class Libraries {
 		collect(values); return [...referenced];
 	}
 	static async cleanupAssets(account, session, filter) {
-		const snippets = await Snippet.find({ account, state: { $ne: 'purged' } }).select('content').session(session).read('primary').lean();
-		const conflicts = await Conflict.find({ account, resolved: false }).select('local base server').session(session).read('primary').lean();
+		const snippets = await Snippet.find({ account, state: { $ne: 'purged' } }).select('content.type content.assets -_id').session(session).read('primary').lean();
+		const conflicts = await Conflict.find({ account, resolved: false }).select('local.type local.assets local.content.type local.content.assets base.type base.assets base.content.type base.content.assets server.type server.assets server.content.type server.content.assets -_id').session(session).read('primary').lean();
 		await SnippetAsset.deleteMany({ account, $and: [filter, { id: { $nin: Libraries.assetReferences([snippets, conflicts]) } }] }, { session });
 	}
 	// Chunks keep each transaction short; every chunk commits its own tombstones, so a retry resumes where it stopped.
@@ -945,10 +973,14 @@ export class Libraries {
 		const summary = { libraries: 0, snippets: 0, failed: 0 };
 		const now = new Date();
 		const expired = { state: 'trashed', expires_at: { $lte: now } };
-		const accounts = [...new Set((await Library.distinct('account', expired)).concat(await Snippet.distinct('account', expired), await SnippetAsset.distinct('account', { updatedAt: { $lte: new Date(+now - Libraries.retention) } })).map(String))];
-		for (const account of await Account.find({ ...AccountAccess.available, _id: { $in: accounts } }).select('_id').lean()) {
+		const [libraries, snippets, assets] = await Promise.all([Library.distinct('account', expired), Snippet.distinct('account', expired), SnippetAsset.distinct('account', { updatedAt: { $lte: new Date(+now - Libraries.retention) } })]);
+		const trashAccounts = new Set([...libraries, ...snippets].map(String));
+		const imageAccounts = new Set(assets.map(String));
+		const accounts = new Set([...trashAccounts, ...imageAccounts]);
+		for (const account of await Account.find({ ...AccountAccess.available, _id: { $in: [...accounts] } }).select('_id').lean()) {
 			let failed = false;
-			for (const [name, task] of [['Trash', () => Libraries.purgeExpired(account._id, summary)], ['Image', () => Libraries.sweepAssets(account._id, now)]]) {
+			for (const [name, candidates, task] of [['Trash', trashAccounts, () => Libraries.purgeExpired(account._id, summary)], ['Image', imageAccounts, () => Libraries.sweepAssets(account._id, now)]]) {
+				if (!candidates.has(String(account._id))) continue;
 				try { await task(); } catch (error) { console.error(name + ' cleanup failed for account ' + account._id + ': ' + error.message); failed = true; }
 			}
 			if (failed) summary.failed++;
@@ -994,7 +1026,7 @@ export class Libraries {
 				if (bindings.length) metadata.library_source_urls = Object.fromEntries(bindings);
 				return metadata;
 			}) : [];
-			result = { ...(personal ? { personal_abbreviations: await Libraries.personalState(ctx, session, visible), capabilities: { personal_abbreviations: 1 } } : {}), protocol: 6, resync, departures, purged, cursor: account.sequence, accessible: visible.map(library => String(library._id)), libraries, assets, tombstones, conflicts, trash: await Libraries.trash(ctx, session) };
+			result = { ...(personal ? { personal_abbreviations: await Libraries.personalState(ctx, session, visible), capabilities: { personal_abbreviations: 1 } } : {}), protocol: 6, resync, departures, purged, cursor: account.sequence, accessible: visible.map(library => String(library._id)), libraries, assets, tombstones, conflicts, trash: await Libraries.trash(ctx, session, all) };
 		}, { readConcern: { level: 'snapshot' } });
 		return result;
 	}
