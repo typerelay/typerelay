@@ -330,7 +330,7 @@ class SnippetKeyboard: InputMethodService() {
 		allButton.visibility = View.VISIBLE; allButton.text = "Done"; allButton.setOnClickListener { showPreview() }
 	}
 	private fun recordUsage(characters: Int) {
-		try { NativeCore.recordUsage(this, JSONObject().put("action", "keyboard_usage").put("generation", renderedGeneration).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("kind", "insert").put("characters", characters.coerceAtLeast(0))) } catch (_: Exception) { }
+		try { NativeCore.recordUsage(this, JSONObject().put("action", "keyboard_usage").put("generation", renderedGeneration).put("selection_key", selectionKey).put("library", selectedLibrary).put("id", selected!!.getString("id")).put("kind", "insert").put("characters", characters.coerceAtLeast(0))) } catch (_: Exception) { }
 	}
 	private fun insert(rich: Boolean) {
 		try {

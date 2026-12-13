@@ -11,7 +11,11 @@ impl Fixture {
         Self { private, shared, library: "0123456789abcdef01234567".into() }
     }
     fn call(&self, request: Value) -> Result<Value> { Mobile::dispatch(self.private.path(), self.shared.path(), &request) }
-    fn edit(&self, revision: i64, text: &str) -> Result<Value> { self.call(json!({"action":"save","destination_audience":"personal","operation_id":format!("save-operation-{revision}"),"library":self.library,"id":"snippet-one","record_revision":revision,"entry":Match{trigger:"hello".into(),replace:text.into(),..Default::default()}})) }
+    fn key(&self, library: &str) -> Value {
+        let state = self.call(json!({"action":"state"})).unwrap();
+        state["libraries"].as_array().unwrap().iter().find(|row| row["_id"] == library).unwrap()["records"][0]["record_key"].clone()
+    }
+    fn edit(&self, revision: i64, text: &str) -> Result<Value> { self.call(json!({"action":"save","destination_audience":"personal","operation_id":format!("save-operation-{revision}"),"library":self.library,"id":"snippet-one","record_key":self.key(&self.library),"record_revision":revision,"entry":Match{trigger:"hello".into(),replace:text.into(),..Default::default()}})) }
 }
 
 #[test]
@@ -25,6 +29,41 @@ fn offline_edits_survive_restart_and_use_the_existing_outbox() {
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["libraries"][0]["records"][0]["content"]["text"], "Offline change");
     assert!(fixture.edit(1, "Stale overwrite").is_err());
     assert_eq!(db.pending().unwrap()[0].1["body"]["operation_id"], operation["body"]["operation_id"]);
+}
+
+#[test]
+fn equal_revision_conflict_invalidates_draft_delete_and_clipboard_without_touching_the_server_copy() {
+    let fixture = Fixture::new();
+    fixture.edit(1, "Offline A").unwrap();
+    let db = Database::open(fixture.private.path()).unwrap();
+    let first = fixture.call(json!({"action":"state"})).unwrap();
+    let reviewed = &first["libraries"][0]["records"][0];
+    let mut request = json!({"action":"save","destination_audience":"personal","operation_id":"offline-edit-operation","library":fixture.library,"id":"snippet-one","record_revision":reviewed["revision"],"record_key":reviewed["record_key"],"entry":Match{trigger:"hello".into(),replace:"Draft A".into(),..Default::default()}});
+    fixture.call(json!({"action":"draft","draft":{"editing":request}})).unwrap();
+    let (sequence, pending) = db.pending().unwrap().remove(0);
+    let mut remote = db.library(&fixture.library).unwrap();
+    remote["records"] = json!(db.records(&fixture.library).unwrap());
+    remote["records"][0]["content"]["text"] = json!("Server B");
+    db.apply(&json!({"libraries":[remote],"accessible":[fixture.library],"protocol":6,"cursor":2,"conflicts":["conflict"]}), Some((sequence, &pending))).unwrap();
+    let updated = fixture.call(json!({"action":"state"})).unwrap();
+    let current = &updated["libraries"][0]["records"][0];
+    assert_eq!(current["revision"], reviewed["revision"]);
+    assert_eq!(current["content"]["text"], "Server B");
+    assert_eq!(updated["draft"]["editing"], request);
+    assert_ne!(reviewed["record_key"], current["record_key"]);
+    for action in ["save", "delete"] {
+        request["action"] = json!(action);
+        assert!(fixture.call(request.clone()).unwrap_err().to_string().contains("changed"));
+        let mut legacy = request.clone();
+        legacy.as_object_mut().unwrap().remove("record_key");
+        assert!(fixture.call(legacy).unwrap_err().to_string().contains("changed"));
+    }
+    assert_eq!(db.record(&fixture.library,"snippet-one").unwrap().unwrap()["content"]["text"], "Server B");
+    assert!(db.pending().unwrap().is_empty());
+    let mut copy = json!({"action":"keyboard_render","clipboard":true,"library":fixture.library,"id":"snippet-one","generation":updated["generation"],"record_key":reviewed["record_key"]});
+    assert!(fixture.call(copy.clone()).unwrap_err().is::<StaleKeyboardSnapshot>());
+    copy["record_key"] = current["record_key"].clone();
+    assert_eq!(fixture.call(copy).unwrap()["text"], "Server B");
 }
 
 #[cfg(unix)]
@@ -55,7 +94,7 @@ fn keyboard_cache_reuses_unchanged_snapshots_and_honors_replacement_and_sign_out
 fn keyboard_generation_is_stable_across_connections_and_rejects_stale_selection() {
     let fixture = Fixture::new();
     let first = fixture.call(json!({"action":"state"})).unwrap();
-    assert_eq!(first["mobile_bridge_version"], 2);
+    assert_eq!(first["mobile_bridge_version"], 3);
     assert_eq!(first["generation"], fixture.call(json!({"action":"state"})).unwrap()["generation"]);
     let request = json!({"action":"keyboard_render","generation":first["generation"],"library":fixture.library,"id":"snippet-one"});
     assert_eq!(fixture.call(request.clone()).unwrap()["text"], "Hello");
@@ -220,7 +259,7 @@ fn rich_assets_are_shared_without_credentials_and_removed_after_revocation() {
     let fixture = Fixture::new();
     let metadata = fixture.call(json!({"action":"asset_import","base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="})).unwrap();
     let id = metadata["id"].as_str().unwrap();
-    fixture.call(json!({"action":"save","destination_audience":"personal","operation_id":"rich-save-operation","library":fixture.library,"id":"snippet-one","record_revision":1,"entry":Match{trigger:"hello".into(),replace:format!("**Hello**\n\n![dot](typerelay-asset:{id})"),kind:"rich_text".into(),..Default::default()}})).unwrap();
+    fixture.call(json!({"action":"save","destination_audience":"personal","operation_id":"rich-save-operation","library":fixture.library,"id":"snippet-one","record_key":fixture.key(&fixture.library),"record_revision":1,"entry":Match{trigger:"hello".into(),replace:format!("**Hello**\n\n![dot](typerelay-asset:{id})"),kind:"rich_text".into(),..Default::default()}})).unwrap();
     let snapshot = fixture.call(json!({"action":"keyboard"})).unwrap();
     let output = fixture.call(json!({"action":"keyboard_render","generation":snapshot["generation"],"library":fixture.library,"id":"snippet-one"})).unwrap();
     assert!(!output["html"].as_str().unwrap().contains("data:image/"));
@@ -261,7 +300,7 @@ fn rejected_save_rolls_back_record_outbox_and_acknowledgement() {
 #[test]
 fn mobile_delete_is_offline_durable_and_idempotent() {
     let fixture = Fixture::new();
-    let request = json!({"action":"delete","operation_id":"delete-operation-one","library":fixture.library,"id":"snippet-one","record_revision":1});
+    let request = json!({"action":"delete","operation_id":"delete-operation-one","library":fixture.library,"id":"snippet-one","record_key":fixture.key(&fixture.library),"record_revision":1});
     let result = fixture.call(request.clone()).unwrap();
     assert_eq!(result["deleted"], true);
     assert_eq!(fixture.call(request).unwrap(), result);
@@ -312,7 +351,7 @@ fn failed_snapshot_reset_keeps_storage_signed_out_and_clears_other_paths() {
 #[test]
 fn trash_receipt_failure_rolls_back_and_replay_republishes() {
     let fixture = Fixture::new();
-    fixture.call(json!({"action":"delete","operation_id":"delete-operation-one","library":fixture.library,"id":"snippet-one","record_revision":1})).unwrap();
+    fixture.call(json!({"action":"delete","operation_id":"delete-operation-one","library":fixture.library,"id":"snippet-one","record_key":fixture.key(&fixture.library),"record_revision":1})).unwrap();
     let trash = fixture.call(json!({"action":"trash"})).unwrap();
     let request = json!({"action":"trash_action","trash_action":"restore","operation_id":"restore-operation-one","target":trash[0]});
     let db = Database::open(fixture.private.path()).unwrap();
@@ -334,7 +373,7 @@ fn trash_receipt_failure_rolls_back_and_replay_republishes() {
     let receipt = db.meta("mobile-trash-restore-operation-one").unwrap().unwrap();
     assert!(receipt.get("result").is_none());
     let revision = db.record(&fixture.library, "snippet-one").unwrap().unwrap()["revision"].clone();
-    fixture.call(json!({"action":"delete","operation_id":"delete-operation-two","library":fixture.library,"id":"snippet-one","record_revision":revision})).unwrap();
+    fixture.call(json!({"action":"delete","operation_id":"delete-operation-two","library":fixture.library,"id":"snippet-one","record_key":fixture.key(&fixture.library),"record_revision":revision})).unwrap();
     let current = fixture.call(json!({"action":"trash"})).unwrap();
     assert_eq!(current.as_array().unwrap().len(), 1);
     assert_eq!(fixture.call(request.clone()).unwrap()["items"], current);
@@ -537,10 +576,11 @@ fn same_named_libraries_keep_distinct_editors_for_create_update_and_delete() {
     assert_eq!(saved["library"], second);
     save["id"] = saved["id"].clone();
     save["record_revision"] = json!(1);
+    save["record_key"] = fixture.key(second);
     save["operation_id"] = json!("edit-team-snippet");
     save["entry"]["replace"] = json!("Edited");
     assert_eq!(fixture.call(save).unwrap()["library"], second);
-    let deleted = fixture.call(json!({"action":"delete","operation_id":"delete-team-snippet","library":second,"id":saved["id"],"record_revision":2})).unwrap();
+    let deleted = fixture.call(json!({"action":"delete","operation_id":"delete-team-snippet","library":second,"id":saved["id"],"record_key":fixture.key(second),"record_revision":2})).unwrap();
     assert_eq!(deleted["library"], second);
     assert_eq!(db.records(&fixture.library).unwrap().len(), 1);
     assert_eq!(db.records(second).unwrap()[0]["state"], "trashed");

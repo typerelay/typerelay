@@ -404,3 +404,88 @@ test('expired legacy sign-in keeps drafts locked until an explicit local reset',
  assert.equal(page.querySelector('#locked-device').hidden, true);
  assert.equal(page.querySelector('#login-form [type=submit]').disabled, false);
 });
+
+test('reconnect sends proof only to the original token endpoint and serializes refresh rotation', async () => {
+ const f = fixture();
+ Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
+ f.Auth.tokens = tokens; f.Auth.server = 'https://old.test';
+ const bodies = [];
+ f.CapacitorHttp.post = request => { bodies.push(request); return new Promise(resolve => f.requests.push(resolve)); };
+ await assert.rejects(f.Auth.begin('https://other.test'), /Sign out/);
+ await f.Auth.begin(f.Auth.server);
+ const url = new URL(f.opened[0].url);
+ assert.equal(url.searchParams.get('reconnect'), '1');
+ assert.equal(url.searchParams.has('reconnect_device'), false);
+ assert.equal(url.searchParams.has('reconnect_token'), false);
+ assert.ok(!url.href.includes(tokens.refresh_token));
+ const refresh = f.Auth.access(true);
+ const login = f.Auth.complete(callback.replace('expected', url.searchParams.get('state')));
+ await tick(); assert.equal(f.requests.length, 1);
+ f.requests[0]({ status: 200, data: { ...tokens, refresh_token: 'rotated' } });
+ await refresh; await tick();
+ const concurrent = f.Auth.access(true);
+ assert.equal(f.requests.length, 2);
+ assert.equal(bodies[1].url, 'https://old.test/oauth/token');
+ assert.equal(bodies[1].data.reconnect_device, tokens.device);
+ assert.equal(bodies[1].data.reconnect_token, 'rotated');
+ f.requests[1]({ status: 200, data: { ...tokens, refresh_token: 'rotated', access_token: 'reconnected' } });
+ await login;
+ assert.equal(await concurrent, 'reconnected');
+ assert.equal(f.Auth.refresh, null);
+ assert.equal(f.Auth.tokens.device, tokens.device);
+ assert.equal(f.revocations.length, 0);
+});
+
+for (const failure of ['bind', 'storage', 'authorization', 'unexpected device']) test('reconnect ' + failure + ' failure retains the existing mobile grant', async () => {
+ const f = fixture();
+ f.Auth.tokens = tokens; f.Auth.server = 'https://old.test';
+ f.storage.set('tokens', tokens);
+ f.storage.get('pending').device = tokens.device;
+ if (failure === 'bind') f.Native.call = async () => { throw new Error('Bind failed'); };
+ if (failure === 'storage') {
+  const set = f.SecureStorage.set;
+  f.SecureStorage.set = async (key, value) => { if (key === 'tokens' && value.access_token === 'reconnected') throw new Error('Storage failed'); return set(key, value); };
+ }
+ const login = assert.rejects(f.Auth.complete(callback), /failed|Update the server/);
+ await tick();
+ f.requests[0](failure === 'authorization' ? { status: 401, data: { error: 'Authorization failed' } } : { status: 200, data: { ...tokens, device: failure === 'unexpected device' ? 'unexpected' : tokens.device, access_token: 'reconnected' } });
+ await login;
+ assert.equal(f.Auth.tokens, tokens);
+ assert.equal(f.storage.get('tokens'), tokens);
+ assert.equal(f.Auth.refresh, null);
+ assert.equal(f.revocations.length, failure === 'unexpected device' ? 1 : 0);
+ const retry = f.Auth.access(true);
+ await tick(); f.requests[1]({ status: 200, data: { ...tokens, access_token: 'recovered' } });
+ assert.equal(await retry, 'recovered');
+});
+
+test('the mobile app accepts a new enrollment when the server verified the replaced device', async () => {
+ const f = fixture();
+ f.Auth.tokens = tokens; f.Auth.server = 'https://old.test';
+ f.storage.get('pending').device = tokens.device;
+ const login = f.Auth.complete(callback);
+ await tick(); f.requests[0]({ status: 200, data: { ...tokens, device: 'new-device', replaced_device: tokens.device } });
+ await login;
+ assert.equal(f.storage.get('tokens').device, 'new-device');
+ assert.equal(f.revocations.length, 0);
+});
+
+test('a preview callback replaces expired credentials before startup can clear the pending login', async () => {
+ const f = fixture();
+ const origin = 'https://preview.test';
+ f.Preview.enabled = true;
+ f.Auth.callback = origin + '/oauth/callback';
+ f.location = { href: f.Auth.callback + '?state=expected&code=code', origin };
+ f.history = { replaceState() {} };
+ f.SecureStorage.setKeyPrefix = async () => {};
+ f.storage.set('tokens', tokens); f.storage.set('server', 'https://old.test');
+ f.storage.get('pending').device = tokens.device;
+ const grants = [];
+ f.Preview.request = async (_url, _method, body) => {
+  grants.push(body.grant_type);
+  return { status: 200, data: { ...tokens, device: 'new-device', replaced_device: tokens.device } };
+ };
+ await f.Auth.initialize(async () => {});
+ assert.deepEqual(grants, ['authorization_code']);
+ assert.equal(f.Auth.tokens.device, 'new-device');
+});

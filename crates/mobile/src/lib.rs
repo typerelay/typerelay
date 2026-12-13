@@ -81,6 +81,17 @@ impl Mobile {
         ensure!(errors.is_empty(), "Could not clear mobile storage: {}", errors.join(", "));
         Ok(())
     }
+    // Offline and server revisions can coincide after a conflict. Bind actions to the reviewed fields too.
+    fn record_key(identity: &Value, library: &Value, record: &Value) -> Result<String> {
+        let reviewed = (identity, &library["_id"], &library["permissions"], Database::audience(library), &record["id"], &record["revision"], &record["title"], &record["trigger"], &record["content"]);
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&reviewed)?)))
+    }
+    fn reviewed(db: &Database, request: &Value) -> Result<bool> {
+        let library = Self::text(request, "library")?;
+        let record = db.record(library, Self::text(request, "id")?)?.context("Snippet no longer exists")?;
+        let identity = db.meta("mobile_identity")?.or(db.meta("statistics_identity")?).unwrap_or_default();
+        Ok(record["state"] == "active" && record["revision"] == request["record_revision"] && request["record_key"] == Self::record_key(&identity, &db.library(library)?, &record)?)
+    }
     pub fn dispatch(directory: &Path, shared: &Path, request: &Value) -> Result<Value> {
         let action = Self::text(request, "action")?;
         // Extensions use only these read-only operations, without opening the SQLite database.
@@ -94,6 +105,7 @@ impl Mobile {
             let snapshot = Self::keyboard_snapshot(shared)?;
             let library = snapshot["libraries"].as_array().context("Invalid snapshot")?.iter().find(|library| library["_id"] == request["library"] && library["state"] == "active" && library["permissions"]["read"] == true).ok_or(StaleKeyboardSnapshot)?;
             let record = library["records"].as_array().context("Invalid library")?.iter().find(|record| record["id"] == request["id"] && record["state"] == "active").ok_or(StaleKeyboardSnapshot)?;
+            if let Some(key) = request.get("record_key") { ensure!(key.is_string() && *key == record["record_key"], StaleKeyboardSnapshot); }
             // A verified render binds answers and delayed usage to one selection across unrelated syncs.
             let identity = &snapshot["statistics_identity"];
             let key = if request["selection_key"].is_string() && ["server", "account", "user"].iter().all(|field| identity[field].as_str().is_some_and(|value| !value.is_empty())) {
@@ -139,7 +151,7 @@ impl Mobile {
         let signed_out = marker.try_exists()?;
         if signed_out {
             if action == "state" {
-                return Ok(json!({"mobile_bridge_version":2,"generation":"signed-out","libraries":[],"pending":0,"conflicts":[],"draft":null,"last_failure":null}));
+                return Ok(json!({"mobile_bridge_version":3,"generation":"signed-out","libraries":[],"pending":0,"conflicts":[],"draft":null,"last_failure":null}));
             }
             ensure!(action == "bind", "Sign in again to connect this device.");
             // Finish any incomplete sign-out before accepting a new account.
@@ -222,7 +234,7 @@ impl Mobile {
                 let file = db.editor_id(Self::text(request, "library")?)?;
                 ensure!(request["destination_audience"] == Database::audience(&db.library(&file.id)?), "Library sharing changed. Your draft is kept. Reopen it to review the destination.");
                 let index = if let Some(id) = request["id"].as_str() { Some(file.ids.iter().position(|existing| existing == id).context("Snippet is no longer available")?) } else { None };
-                if let Some(index) = index { let record = db.records(&file.id)?.into_iter().find(|record| record["id"] == file.ids[index]).context("Snippet no longer exists")?; ensure!(record["revision"] == request["record_revision"], "This snippet changed. Your draft is kept; save as a new snippet to keep both versions."); }
+                if index.is_some() { ensure!(Self::reviewed(&db, request)?, "This snippet changed. Your draft is kept. Save as a new snippet to keep both versions."); }
                 let entry: Match = serde_json::from_value(request["entry"].clone())?;
                 let saved = db.edit(&file, index, Some(entry))?;
                 let result = json!({"library": saved.id, "id": index.map(|index| saved.ids[index].clone()).unwrap_or_else(|| saved.ids.last().unwrap().clone())});
@@ -240,8 +252,7 @@ impl Mobile {
                 let file = db.editor_id(Self::text(request, "library")?)?;
                 let id = Self::text(request, "id")?;
                 let index = file.ids.iter().position(|existing| existing == id).context("Snippet is no longer available")?;
-                let record = db.records(&file.id)?.into_iter().find(|record| record["id"] == id).context("Snippet no longer exists")?;
-                ensure!(record["revision"] == request["record_revision"], "This snippet changed. Reopen it before deleting.");
+                ensure!(Self::reviewed(&db, request)?, "This snippet changed. Reopen it before deleting.");
                 db.edit(&file, Some(index), None)?;
                 let result = json!({"library":file.id,"id":id,"deleted":true});
                 db.set_meta(&key, &json!({"signature":signature,"result":result,"at":Self::receipt_time()}))?;
@@ -347,12 +358,19 @@ impl Mobile {
         let transaction = db.connection.unchecked_transaction()?;
         let mut libraries = Vec::new();
         let collisions = db.abbreviation_collisions()?;
+        let identity = db.meta("mobile_identity")?.or(db.meta("statistics_identity")?).unwrap_or_default();
         for mut library in db.libraries()? {
             if library["state"] != "active" || library["permissions"]["read"] != true { continue; }
             let id = library["_id"].as_str().context("Missing library ID")?;
             let file = db.editor_id(id)?;
             let synced=db.synced(id)?;
-            library["records"] = json!(db.effective_records(id)?.into_iter().filter(|record| record["state"] == "active").map(|mut record| { record["abbreviation_collision"]=json!(collisions.contains(record["effective_trigger"].as_str().unwrap_or(""))); record }).collect::<Vec<_>>());
+            let mut records = db.effective_records(id)?;
+            records.retain(|record| record["state"] == "active");
+            for record in &mut records {
+                record["record_key"] = json!(Self::record_key(&identity, &library, record)?);
+                record["abbreviation_collision"] = json!(collisions.contains(record["effective_trigger"].as_str().unwrap_or("")));
+            }
+            library["records"] = Value::Array(records);
             library["name"] = json!(file.name);
             library["editor_revision"] = json!(file.revision);
             library["audience"] = json!(Database::audience(&library));
@@ -369,7 +387,7 @@ impl Mobile {
             }
         }
         let (recovery, failure, _) = db.latest_recovery_failure()?;
-        let result = json!({"mobile_bridge_version":2,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&(db.meta("statistics_identity")?, snapshot_libraries))?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts":conflicts, "draft": db.meta("mobile_draft")?, "last_failure": failure.or(recovery)});
+        let result = json!({"mobile_bridge_version":3,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&(db.meta("statistics_identity")?, snapshot_libraries))?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts":conflicts, "draft": db.meta("mobile_draft")?, "last_failure": failure.or(recovery)});
         transaction.commit()?;
         Ok(result)
     }
