@@ -926,6 +926,18 @@ impl Database {
         }
         Ok(result)
     }
+    // A create may have committed while its draft still has only the original operation ID.
+    fn mobile_draft_snippets(&self, editing: &Value) -> Result<[Option<String>; 3]> {
+        let saved = editing["operation_id"].as_str().map(|id| self.meta(&format!("mobile-save-{id}"))).transpose()?.flatten();
+        Ok([editing["id"].as_str().map(str::to_owned), editing["source_id"].as_str().map(str::to_owned), saved.and_then(|receipt| receipt["result"]["id"].as_str().map(str::to_owned))])
+    }
+    pub fn mobile_draft_purged(&self, editing: &Value) -> Result<bool> {
+        if !editing.is_object() { return Ok(false); }
+        let [id, source, saved] = self.mobile_draft_snippets(editing)?;
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM libraries WHERE id IN (?1,?2) AND json_extract(data,'$.state')='purged')
+            OR EXISTS(SELECT 1 FROM snippets WHERE id IN (?3,?4,?5) AND json_extract(data,'$.state')='purged')",
+            params![editing["library"].as_str(), editing["source_library"].as_str(), id, source, saved], |row| row.get(0))?)
+    }
     fn scrub(&self, library: &str, snippet: Option<&str>) -> Result<()> {
         self.link_legacy_merge_drafts()?;
         self.connection.execute("DELETE FROM tui_drafts WHERE (?2 IS NOT NULL AND (json_extract(data,'$.file.ids[0]')=?2 OR json_extract(data,'$.origin_snippet')=?2)) OR (?2 IS NULL AND (json_extract(data,'$.file.id')=?1 OR json_extract(data,'$.origin_library')=?1 OR json_extract(data,'$.file.ids[0]') IN (SELECT id FROM snippets WHERE library=?1) OR json_extract(data,'$.origin_snippet') IN (SELECT id FROM snippets WHERE library=?1)))", params![library,snippet])?;
@@ -934,6 +946,13 @@ impl Database {
             None => self.records(library)?,
         };
         let purged_ids:std::collections::BTreeSet<String>=records.iter().filter_map(|record|record["id"].as_str().map(str::to_owned)).collect();
+        if let Some(draft) = self.meta("mobile_draft")? {
+            let editing = &draft["editing"];
+            let whole = snippet.is_none() && (editing["library"] == library || editing["source_library"] == library);
+            if whole || self.mobile_draft_snippets(editing)?.iter().flatten().any(|id| snippet.map_or_else(|| purged_ids.contains(id), |target| id == target)) {
+                self.connection.execute("DELETE FROM meta WHERE key='mobile_draft'", [])?;
+            }
+        }
         for mut record in records {
             let id=record["id"].as_str().unwrap_or("");
             let mut personal=self.meta("personal_abbreviations")?.unwrap_or(json!([]));

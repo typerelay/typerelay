@@ -8,7 +8,7 @@ div
 		span
 	.modal-body(data-review-conflicts=mode === 'conflicts' ? '' : undefined)
 		if mode === 'draft'
-			article.settings-section.review-card(data-draft-preview=library._id data-draft-source=draft.editing.source_library || library._id)
+			article.settings-section.review-card(data-draft-preview=library._id data-draft-operation=draft.editing.operation_id data-draft-source=draft.editing.source_library || library._id)
 				span.eyebrow= library.name
 				h3= draft.fields.title || draft.fields.trigger || 'Untitled snippet'
 				p This draft’s library is read-only.
