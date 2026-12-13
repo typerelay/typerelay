@@ -440,6 +440,39 @@ test('library sync enrolls only selected local libraries and updates their exist
  }finally{f.dom.window.close();}
 });
 
+test('retry after partial enrollment submits only libraries still local',async()=>{
+ const f=await Fixture.create();try{
+  f.panel.connection('connected');
+  const rows=['one','two'].map(id=>({id,name:id,synced:false,snippets:1}));
+  const attempts=[];
+  const original=f.panel.invoke;
+  f.panel.invoke=async(name,args)=>{
+   if(name==='libraries')return structuredClone(rows);
+   if(name==='enroll'){
+    attempts.push([...args.ids]);
+    if(attempts.length===1){rows[0].synced=true;throw Error('Second library unavailable');}
+    rows[1].synced=true;
+    return;
+   }
+   return original(name,args);
+  };
+  await f.panel.refreshLibraries();
+  const document=f.dom.window.document;
+  const [first,second]=document.querySelectorAll('#local-libraries input');
+  first.checked=second.checked=true;
+  const button=document.querySelector('#sync');
+  await button.onclick();
+  assert.equal(first.disabled,true);assert.equal(first.checked,false);
+  assert.equal(second.disabled,false);assert.equal(second.checked,true);
+  assert.equal(f.calls.findLast(call=>call.name==='notify').args.message,'Second library unavailable');
+  assert.equal(button.disabled,false);
+  await button.onclick();
+  assert.deepEqual(attempts,[['one','two'],['two']]);
+  assert.equal(second.disabled,true);
+  assert.equal(f.calls.filter(call=>call.name==='sync_now').length,1);
+ }finally{f.dom.window.close();}
+});
+
 test('failed library enrollment preserves the selection and restores the sync control',async()=>{
  const f=await Fixture.create();try{
   f.panel.connection('connected');const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='libraries')return[{id:'local',name:'Local',synced:false,snippets:1}];if(name==='enroll')throw Error('Upload failed');return original(name,args);};await f.panel.refreshLibraries();

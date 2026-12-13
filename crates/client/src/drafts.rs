@@ -72,6 +72,10 @@ impl Database {
         let mut statement = self.connection.prepare("SELECT data FROM tui_drafts WHERE identity=?1 ORDER BY json_extract(data,'$.updated_at'),id")?;
         statement.query_map([identity.to_string()], |row|row.get::<_,String>(0))?.map(|text|Ok(serde_json::from_str(&text?)?)).collect()
     }
+    pub fn draft(&self, identity: &Value, id: &str) -> Result<Option<Draft>> {
+        let data: Option<String> = self.connection.query_row("SELECT data FROM tui_drafts WHERE id=?1 AND identity=?2", params![id,identity.to_string()], |row|row.get(0)).optional()?;
+        data.map(|text| serde_json::from_str(&text).map_err(Into::into)).transpose()
+    }
     pub fn put_draft(&self, identity: &Value, draft: &Draft, previous: Option<&Draft>) -> Result<()> {
         let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
         let purged:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM libraries WHERE id=?1 AND json_extract(data,'$.state') IN ('purged','purge_pending')) OR EXISTS(SELECT 1 FROM snippets WHERE id=?2 AND json_extract(data,'$.state') IN ('purged','purge_pending'))",params![draft.origin_library,draft.origin_snippet],|row|row.get(0))?;
@@ -79,7 +83,7 @@ impl Database {
         let library = self.library(&draft.file.id)?;
         ensure!(library["state"]!="purged" && library["state"]!="purge_pending", "Library permanently removed; draft cannot be retained");
         if let Some(id) = draft.file.ids.first() {
-            ensure!(!self.records(&draft.file.id)?.iter().any(|row|row["id"]==*id && matches!(row["state"].as_str(),Some("purged"|"purge_pending"))), "Snippet permanently removed; draft cannot be retained");
+            ensure!(!self.record(&draft.file.id,id)?.is_some_and(|row|matches!(row["state"].as_str(),Some("purged"|"purge_pending"))), "Snippet permanently removed; draft cannot be retained");
         }
         let data = serde_json::to_string(draft)?;
         if let Some(previous) = previous {

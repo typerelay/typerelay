@@ -426,7 +426,6 @@ impl Sync {
         Ok(())
     }
     pub fn editable(_root: &Path, directory: &Path, name: &str) -> Result<()> { let db = Database::open(directory)?; db.editable(&db.editor(name)?.id) }
-    pub fn label(_root: &Path, directory: &Path, name: &str) -> String { Database::open(directory).ok().and_then(|db|db.editor(name).ok().and_then(|file|db.pending_merge(&file.id).ok()).map(|pending|if pending{format!("{name} · Merge pending")}else{name.into()})).unwrap_or_else(||name.into()) }
     pub fn trigger(root: &Path) -> Result<()> {
         ensure!(root.join("sync/credentials.json").exists(), "Connect first: typerelay connect --server URL");
         Paths::atomic_write(&root.join("sync/request"), Uuid::new_v4().to_string().as_bytes(), false)

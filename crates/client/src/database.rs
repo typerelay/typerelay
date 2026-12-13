@@ -52,6 +52,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS recovery(id TEXT PRIMARY KEY,library TEXT,snippet TEXT,data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tui_drafts(id TEXT PRIMARY KEY,identity TEXT NOT NULL,data TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS legacy_merge_drafts ON tui_drafts(id) WHERE json_extract(data,'$.origin_snippet') IS NULL AND json_type(data,'$.conflict')='text';
 			CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY,mime_type TEXT NOT NULL,size INTEGER NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,animated INTEGER NOT NULL DEFAULT 0,source_urls TEXT NOT NULL DEFAULT '[]',data BLOB NOT NULL,uploaded INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS library_asset_sources(library TEXT NOT NULL REFERENCES libraries(id) ON UPDATE CASCADE ON DELETE CASCADE,asset TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,urls TEXT NOT NULL,PRIMARY KEY(library,asset));
             CREATE TABLE IF NOT EXISTS snippet_assets(snippet TEXT NOT NULL,asset TEXT NOT NULL,PRIMARY KEY(snippet,asset));
@@ -579,7 +580,7 @@ impl Database {
         }
         Ok(())
     }
-    fn personal_state(&self) -> Result<std::collections::BTreeMap<String,Value>> {
+    pub(crate) fn personal_state(&self) -> Result<std::collections::BTreeMap<String,Value>> {
         let mut values=std::collections::BTreeMap::new();
         for row in self.meta("personal_abbreviations")?.and_then(|value|value.as_array().cloned()).unwrap_or_default() { if let Some(id)=row["snippet"].as_str() { values.insert(id.to_owned(),row); } }
         let mut pending = self.connection.prepare("SELECT operation FROM outbox WHERE json_valid(operation) AND json_extract(operation,'$.kind')='personal' ORDER BY seq")?;
@@ -624,13 +625,14 @@ impl Database {
     fn records_with_personal(&self, library: &str, info: &Value, overrides: &std::collections::BTreeMap<String, Value>) -> Result<Vec<Value>> {
         let mut records = self.records(library)?;
         let shared = info["shared"] == true && self.synced(library)?;
-        for record in &mut records {
-            let personal = if shared { overrides.get(record["id"].as_str().unwrap_or("")).cloned() } else { None };
-            let personal = personal.unwrap_or_else(||json!({"trigger":null,"revision":0,"conflicts":[]}));
-            record["effective_trigger"] = personal.get("trigger").filter(|value| !value.is_null()).unwrap_or(&record["trigger"]).clone();
-            record["personal"] = personal;
-        }
+        for record in &mut records { Self::apply_personal(record, shared, overrides); }
         Ok(records)
+    }
+    pub(crate) fn apply_personal(record: &mut Value, shared: bool, overrides: &std::collections::BTreeMap<String,Value>) {
+        let personal = if shared { overrides.get(record["id"].as_str().unwrap_or("")).cloned() } else { None };
+        let personal = personal.unwrap_or_else(||json!({"trigger":null,"revision":0,"conflicts":[]}));
+        record["effective_trigger"] = personal.get("trigger").filter(|value| !value.is_null()).unwrap_or(&record["trigger"]).clone();
+        record["personal"] = personal;
     }
     fn collisions<'a>(records: impl IntoIterator<Item=&'a Value>) -> std::collections::BTreeSet<String> {
         let mut counts = std::collections::BTreeMap::new();
@@ -719,7 +721,6 @@ impl Database {
     }
 	pub fn put_asset(&self,metadata:&Value,data:&[u8],uploaded:bool)->Result<()> {let id=metadata["id"].as_str().context("Missing asset ID")?;ensure!(id.len()==64&&id.bytes().all(|byte|byte.is_ascii_hexdigit()),"Invalid asset ID");ensure!(data.len()<=2*1048576,"Asset exceeds 2 MiB");self.connection.execute("INSERT INTO assets(id,mime_type,size,width,height,animated,source_urls,data,uploaded,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET mime_type=excluded.mime_type,size=excluded.size,width=excluded.width,height=excluded.height,animated=excluded.animated,source_urls=(SELECT json_group_array(value) FROM (SELECT value FROM json_each(assets.source_urls) WHERE type='text' UNION ALL SELECT DISTINCT value FROM json_each(excluded.source_urls) WHERE type='text' AND value NOT IN (SELECT value FROM json_each(assets.source_urls) WHERE type='text'))),data=excluded.data,uploaded=MAX(assets.uploaded,excluded.uploaded)",params![id,metadata["mime_type"].as_str().context("Missing asset MIME")?,data.len() as i64,metadata["width"].as_i64().unwrap_or(0),metadata["height"].as_i64().unwrap_or(0),metadata["animated"].as_bool().unwrap_or(false),metadata["source_urls"].to_string(),data,uploaded,Utc::now().timestamp()])?;Ok(())}
 	pub fn asset(&self,id:&str)->Result<Option<(Value,Vec<u8>)>> {self.connection.query_row("SELECT mime_type,size,width,height,animated,source_urls,data,uploaded FROM assets WHERE id=?1",[id],|row|{let sources:String=row.get(5)?;Ok((json!({"id":id,"mime_type":row.get::<_,String>(0)?,"size":row.get::<_,i64>(1)?,"width":row.get::<_,i64>(2)?,"height":row.get::<_,i64>(3)?,"animated":row.get::<_,bool>(4)?,"source_urls":serde_json::from_str::<Value>(&sources).unwrap_or(json!([])),"uploaded":row.get::<_,bool>(7)?}),row.get(6)?))}).optional().map_err(Into::into)}
-	pub fn delete_asset(&self,id:&str)->Result<()> {self.connection.execute("DELETE FROM assets WHERE id=?1",[id])?;Ok(())}
 	pub fn pending_asset_ids(&self, seq: i64)->Result<Vec<String>> {let mut statement=self.connection.prepare("SELECT DISTINCT asset.value FROM outbox, json_tree(outbox.operation, '$.body') content, json_each(content.value, '$.assets') asset WHERE outbox.seq=?1 AND content.key='content' AND content.type='object' ORDER BY asset.value")?;Ok(statement.query_map([seq],|row|row.get(0))?.collect::<std::result::Result<Vec<_>,_>>()?)}
     pub fn edit(&self, file: &OpenFile, index: Option<usize>, entry: Option<Match>) -> Result<OpenFile> {
         let transaction = if self.connection.is_autocommit() { Some(rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?) } else { None };
@@ -1912,26 +1913,32 @@ impl Database {
         Ok(())
     }
     pub fn reconcile_legacy(&self, name: &str, remote: &Value, source: &str, versions: &Value) -> Result<()> {
-        let current = self.editor(name)?;
         let submitted: Document = serde_saphyr::from_str(source)?;
         let id = remote["_id"].as_str().context("Missing remote library")?;
         let transaction = rusqlite::Transaction::new_unchecked(&self.connection,rusqlite::TransactionBehavior::Immediate)?;
+        let current = self.editor(name)?;
         self.remap(&current.id, id)?;
         for (seq, operation) in self.pending()? { if operation["library"] == id { self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; } }
         let baseline = remote["records"].as_array().context("Missing remote records")?;
+        // A receipt may return the latest library, where another snippet now owns the trigger.
+        let in_receipt = |record: &Value| versions.as_object().is_none_or(|rows| rows.is_empty() || rows.contains_key(record["id"].as_str().unwrap_or("")));
         let mut changes = Vec::new();
-        for entry in &current.entries {
+        for (entry, local_id) in current.entries.iter().zip(&current.ids) {
             let submitted_entry = submitted.matches.iter().find(|old| old.trigger == entry.trigger);
             if submitted_entry == Some(entry) { continue; }
             let old = baseline.iter().find(|record| record["trigger"] == entry.trigger);
-            if old.is_none() && submitted_entry.is_some() { continue; }
+            let replaced = old.is_some_and(|record| !in_receipt(record) || (versions.get(local_id).is_some() && record["id"] != *local_id));
+            if replaced || (old.is_none() && submitted_entry.is_some()) {
+                self.recover(id, Some(local_id), &entry.value(), "The original snippet no longer matches this abbreviation. Review your offline edit.")?;
+                continue;
+            }
             let snippet_id = old.map(|record|record["id"].clone()).unwrap_or(json!(Uuid::new_v4().to_string()));
             let revision = old.map(|record| versions[record["id"].as_str().unwrap_or("")].as_i64().map(|revision|json!(revision)).unwrap_or(record["revision"].clone()));
-            changes.push(json!({"id":snippet_id,"base_revision":revision,"base":submitted_entry,"value":{"trigger":entry.trigger,"content":{"version":1,"type":"plain_text","text":entry.replace}}}));
+            changes.push(json!({"id":snippet_id,"base_revision":revision,"base":submitted_entry,"value":entry.value()}));
         }
         for submitted_entry in &submitted.matches {
             if !current.entries.iter().any(|entry| entry.trigger == submitted_entry.trigger)
-                && let Some(old) = baseline.iter().find(|record| record["trigger"] == submitted_entry.trigger && record["state"] == "active") {
+                && let Some(old) = baseline.iter().find(|record| record["trigger"] == submitted_entry.trigger && record["state"] == "active" && in_receipt(record)) {
                     let revision = versions[old["id"].as_str().unwrap_or("")].as_i64().map(|revision|json!(revision)).unwrap_or(old["revision"].clone());
                     changes.push(json!({"id":old["id"],"base_revision":revision,"base":submitted_entry,"value":null}));
                 }
@@ -3995,6 +4002,80 @@ mod tests {
         assert_eq!(db.latest_recovery_failure().unwrap(), (Some("A selected snippet was permanently removed".into()), Some("A selected snippet was permanently removed; the bulk action was cancelled".into()), true));
         db.dismiss_recovery(rows[0]["id"].as_str().unwrap()).unwrap();
         assert_eq!(db.meta("last_failure").unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_receipt_recovers_an_unmatched_offline_edit_without_recreating_it() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let source = "matches: [{trigger: tw, replace: Original}]";
+        let file = db.import("Legacy", source).unwrap();
+        let mut remote = json!({"_id":"remote","name":"Legacy","revision":2,"state":"active","permissions":{"read":true,"edit":true},"records":db.records(&file.id).unwrap()});
+        remote["records"][0]["trigger"] = json!("renamed");
+        db.enroll_id(&file.id).unwrap();
+        db.set_meta("legacy_pending", &json!({"source":source})).unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let asset = format!("{:x}", sha2::Sha256::digest(&png));
+        db.put_asset(&json!({"id":asset,"mime_type":"image/png","width":1,"height":1,"source_urls":[]}), &png, false).unwrap();
+        let edit = Match { trigger:"tw".into(), title:"Offline".into(), replace:format!("**Edited**\n\n![](typerelay-asset:{asset})"), kind:"rich_text".into(), ..Default::default() };
+        db.edit(&file, Some(0), Some(edit.clone())).unwrap();
+        db.reconcile_legacy("Legacy", &remote, source, &json!({})).unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.meta("legacy_pending").unwrap(), Some(Value::Null));
+        assert_eq!(db.records("remote").unwrap(), remote["records"].as_array().unwrap().clone());
+        let rows = db.recovery().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["library"], "remote");
+        assert_eq!(rows[0]["snippet"], file.ids[0]);
+        assert_eq!(rows[0]["data"], edit.value());
+        assert!(Database::recovery_has_assets(&rows[0]));
+        db.connection.execute("UPDATE assets SET created_at=0", []).unwrap();
+        db.cleanup().unwrap();
+        db.export_recovery(rows[0]["id"].as_str().unwrap(), &fixture.directory.join("Recovery.typerelay.zip")).unwrap();
+    }
+
+    #[test]
+    fn legacy_receipt_never_edits_or_deletes_reused_abbreviations() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let source = "matches: [{trigger: tw, replace: Original}, {trigger: old, replace: Deleted}]";
+        let file = db.import("Legacy", source).unwrap();
+        let mut remote = json!({"_id":"remote","name":"Legacy","revision":2,"state":"active","permissions":{"read":true,"edit":true},"records":db.records(&file.id).unwrap()});
+        remote["records"][0]["id"] = json!("replacement");
+        remote["records"][1]["id"] = json!("other");
+        let versions = json!({(file.ids[0].clone()):1,(file.ids[1].clone()):1});
+        let edit = Match { trigger:"tw".into(), replace:"Changed".into(), ..Default::default() };
+        let file = db.edit(&file, Some(0), Some(edit.clone())).unwrap();
+        db.edit(&file, Some(1), None).unwrap();
+        db.reconcile_legacy("Legacy", &remote, source, &versions).unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.records("remote").unwrap(), remote["records"].as_array().unwrap().clone());
+        let rows = db.recovery().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["snippet"], file.ids[0]);
+        assert_eq!(rows[0]["data"], edit.value());
+    }
+
+    #[test]
+    fn legacy_receipt_keeps_structured_offline_edits_and_additions() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let source = "matches: [{trigger: tw, replace: Original}]";
+        let file = db.import("Legacy", source).unwrap();
+        let remote = json!({"_id":"remote","name":"Legacy","revision":1,"state":"active","permissions":{"read":true,"edit":true},"records":db.records(&file.id).unwrap()});
+        let code = Match { trigger:"tw".into(), title:"Edited".into(), replace:"let answer = 42;".into(), kind:"code".into(), language:"rust".into(), ..Default::default() };
+        let rich = Match { title:"Added".into(), replace:"**New**".into(), kind:"rich_text".into(), ..Default::default() };
+        let file = db.edit(&file, Some(0), Some(code.clone())).unwrap();
+        db.edit(&file, None, Some(rich.clone())).unwrap();
+        db.reconcile_legacy("Legacy", &remote, source, &json!({})).unwrap();
+        let pending = db.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        let changes = &pending[0].1["body"]["changes"];
+        assert_eq!(changes[0]["value"], code.value());
+        assert_eq!(changes[1]["value"], rich.value());
+        assert_eq!(db.editor_id("remote").unwrap().entries, vec![code, rich]);
     }
 
     #[test]

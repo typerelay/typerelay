@@ -93,7 +93,9 @@ typerelay recovery
 typerelay recovery --dismiss RECOVERY_ID
 ```
 
-Copy or export the content before dismissing it. Recovery does not retry a rejected operation or restore server permissions.
+If a record shows `"has_images": true` and `"preserved": false`, the CLI blocks dismissal. In the TUI, press **F12**, select the edit and press `e` to export a `.typerelay.zip` bundle. You can also resume the edit and save it as a snippet. Then run the dismissal command again.
+
+Recovery does not retry a rejected operation or restore server permissions.
 
 ## Conflicts
 

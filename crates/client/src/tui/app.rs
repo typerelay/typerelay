@@ -66,6 +66,7 @@ pub struct App {
     settings: SettingsStore,
     pub screen: Screen,
     files: Vec<OpenFile>,
+    pending_merges: std::collections::BTreeSet<String>,
     file_state: ListState,
     global_search: TextArea<'static>,
     global_search_focused: bool,
@@ -138,16 +139,16 @@ pub struct App {
 impl App {
     const EDITOR_ACTIONS: [&'static str;4] = ["Cancel (esc)","Refine with AI (ctrl+g)","Undo (ctrl+z)","Save (ctrl+s)"];
     pub fn new(store: EditorStore, settings: SettingsStore) -> Result<Self> {
-        let files = Self::load_files(&store)?;
+        let db = Database::open(&store.directory)?;
+        let (files, pending_merges) = Self::load_files(&db)?;
         let mut file_state = ListState::default();
         file_state.select(Some(0));
         let identity = Draft::identity(settings.config_dir())?;
-        let db = Database::open(&store.directory)?;
         db.restore_draft_identity(settings.config_dir(), &identity)?;
         let drafts = Draft::available(&store.directory, db.drafts(&identity)?)?;
         let sync_details = SyncDetails::load(&db)?;
         let draft_gate = !drafts.is_empty();
-        Ok(Self { workflow: draft_gate.then(||Workflow::drafts(drafts)), draft_record: None, sync_details, draft_lock: None, identity, draft_gate, operation: None, indent: "\t".into(), ai_dialog:None, writing:None, writing_undo:Vec::new(), writing_buttons:Vec::new(), editor_buttons:Vec::new(), model_button:Rect::default(), selection_buttons:Vec::new(), move_buttons:Vec::new(), search_query:String::new(), search_scope:None,  search_hits:Vec::new(), search_selection:None,  search_done:true, store, settings, screen: Screen::Files, files, file_state, global_search: TextArea::default(), global_search_focused: false, global_hits: Vec::new(), global_state: ListState::default(), global_edit: false, snippets_state: ListState::default(), file: None, search: TextArea::default(), search_focused: false, trigger: TextArea::default(), title: TextArea::default(), language: "plain_text".into(), code: false, template:false, rich:false, rich_preview:false,rich_image:None,image_source:TextArea::default(),image_alt:TextArea::default(),image_title:TextArea::default(),image_width:Self::text("640"),image_focus:0, variables:Default::default(), template_dialog:None, fill_base:None, copy_identity:None, rich_fill:None, preview_x: 0, expansion: TextArea::default(), name: TextArea::default(), url: TextArea::default(), editor_focus: 0, editing: None, original_entry: None, original_url: String::new(), prefix: TextArea::default(), original_prefix: String::new(), pending: None, pending_delete: None, selected_ids: std::collections::BTreeSet::new(), selection_anchor: None, move_destination: None, move_audience: None, move_choices: Vec::new(), move_state: ListState::default(), move_from: Screen::Browse, move_items: Vec::new(), pending_batch: None,pending_merge:None, bulk_buttons: Vec::new(), pending_trash: None, recovery_text: TextArea::default(), trash_rows: Vec::new(), trash_state: ListState::default(), trash_buttons: Vec::new(), confirm_from: Screen::Files, status: "Choose a file, or create a new one".into(), error: false, quit: false, toolbar: Vec::new(), list_area: Rect::default(), field_areas: Vec::new(), save_area: Rect::default(), cancel_area: Rect::default(), confirm_buttons: Vec::new(),merge_button:Rect::default() })
+        Ok(Self { workflow: draft_gate.then(||Workflow::drafts(drafts)), draft_record: None, sync_details, draft_lock: None, identity, draft_gate, operation: None, indent: "\t".into(), ai_dialog:None, writing:None, writing_undo:Vec::new(), writing_buttons:Vec::new(), editor_buttons:Vec::new(), model_button:Rect::default(), selection_buttons:Vec::new(), move_buttons:Vec::new(), search_query:String::new(), search_scope:None,  search_hits:Vec::new(), search_selection:None,  search_done:true, store, settings, screen: Screen::Files, files, pending_merges, file_state, global_search: TextArea::default(), global_search_focused: false, global_hits: Vec::new(), global_state: ListState::default(), global_edit: false, snippets_state: ListState::default(), file: None, search: TextArea::default(), search_focused: false, trigger: TextArea::default(), title: TextArea::default(), language: "plain_text".into(), code: false, template:false, rich:false, rich_preview:false,rich_image:None,image_source:TextArea::default(),image_alt:TextArea::default(),image_title:TextArea::default(),image_width:Self::text("640"),image_focus:0, variables:Default::default(), template_dialog:None, fill_base:None, copy_identity:None, rich_fill:None, preview_x: 0, expansion: TextArea::default(), name: TextArea::default(), url: TextArea::default(), editor_focus: 0, editing: None, original_entry: None, original_url: String::new(), prefix: TextArea::default(), original_prefix: String::new(), pending: None, pending_delete: None, selected_ids: std::collections::BTreeSet::new(), selection_anchor: None, move_destination: None, move_audience: None, move_choices: Vec::new(), move_state: ListState::default(), move_from: Screen::Browse, move_items: Vec::new(), pending_batch: None,pending_merge:None, bulk_buttons: Vec::new(), pending_trash: None, recovery_text: TextArea::default(), trash_rows: Vec::new(), trash_state: ListState::default(), trash_buttons: Vec::new(), confirm_from: Screen::Files, status: "Choose a file, or create a new one".into(), error: false, quit: false, toolbar: Vec::new(), list_area: Rect::default(), field_areas: Vec::new(), save_area: Rect::default(), cancel_area: Rect::default(), confirm_buttons: Vec::new(),merge_button:Rect::default() })
     }
     fn cancel_writing(&mut self) {
         if let Some((id,_,_,_))=self.writing.take(){let root=self.settings.config_dir().to_path_buf();std::thread::spawn(move||{let _=typerelay_client::native_ai::NativeAi::request(&root,serde_json::json!({"op":"cancel","id":id}));});self.message("Refinement cancelled",false);}
@@ -174,7 +175,13 @@ impl App {
         if query!=self.search_query||scope!=self.search_scope {self.rebuild_global_hits();changed=true;}
         changed
     }
-    fn load_files(store: &EditorStore) -> Result<Vec<OpenFile>> { store.files()?.iter().map(|name| store.open(name)).collect() }
+    fn load_files(db: &Database) -> Result<(Vec<OpenFile>, std::collections::BTreeSet<String>)> {
+        let transaction = db.connection.unchecked_transaction()?;
+        let files = db.names()?.iter().map(|name| db.editor(name)).collect::<Result<_>>()?;
+        let pending_merges = db.pending_merges()?;
+        transaction.commit()?;
+        Ok((files, pending_merges))
+    }
     fn text(value: &str) -> TextArea<'static> { TextArea::new(value.split('\n').map(str::to_owned).collect()) }
     fn value(field: &TextArea<'_>) -> String { field.lines().join("\n") }
     fn global_active(&self) -> bool { !Self::value(&self.global_search).is_empty() }
@@ -203,14 +210,14 @@ impl App {
         match rows {Ok(rows)=>self.publish_search(rows, preserve_selection),Err(error)=>{self.publish_search(Vec::new(), preserve_selection);self.message(error.to_string(),true);}}
     }
     fn reload_files(&mut self, preserve_selection: bool) -> Result<()> {
-        self.files = Self::load_files(&self.store)?;
+        (self.files, self.pending_merges) = Self::load_files(&Database::open(&self.store.directory)?)?;
         if self.file_state.selected().is_some_and(|index| index > self.files.len()) { self.file_state.select(Some(self.files.len())); }
         self.rebuild_search(preserve_selection);
         Ok(())
     }
     fn library_label(&self, file: &OpenFile) -> String {
-        let label = typerelay_client::sync::Sync::label(self.settings.config_dir(), &self.store.directory, &file.name);
-        format!("{} ({}){}", file.name, file.entries.len(), label.strip_prefix(&file.name).unwrap_or(""))
+        let suffix = if self.pending_merges.contains(&file.id) { " · Merge pending" } else { "" };
+        format!("{} ({}){suffix}", file.name, file.entries.len())
     }
     fn draft(&self) -> Match {
         let replacement = Self::value(&self.expansion);
@@ -1529,6 +1536,8 @@ mod tests {
         assert_eq!(app.library_label(&app.files[1]), "Second (0)");
         let db = typerelay_client::database::Database::open(&app.store.directory).unwrap();
         db.queue(&serde_json::json!({"kind":"merge_local","source":first.id})).unwrap();
+        assert_eq!(app.library_label(&app.files[0]), "First (0)");
+        app.refresh();
         assert_eq!(app.library_label(&app.files[0]), "First (0) · Merge pending");
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
