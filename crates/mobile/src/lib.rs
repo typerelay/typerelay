@@ -316,6 +316,15 @@ impl Mobile {
             let preceding = input[..start].chars().last();
             if preceding.is_some_and(|character| character.is_alphanumeric() || character == '_') || input.len() - start > 63 { "" } else { &input[start..] }
         } else { input.trim() };
+        struct Hit<'a> {
+            rank: u8,
+            lower_trigger: String,
+            library: &'a Value,
+            id: &'a Value,
+            title: &'a str,
+            trigger: &'a str,
+            replacement: &'a str,
+        }
         let needle = fragment.to_lowercase();
         let mut ranked = Vec::new();
         if mode == "search" || !needle.is_empty() {
@@ -336,16 +345,22 @@ impl Mobile {
                     else if lower_trigger.contains(&needle) || title.to_lowercase().contains(&needle) { 2 }
                     else if replacement.to_lowercase().contains(&needle) { 3 }
                     else { continue; };
-                    let preview = replacement.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect::<String>();
-                    ranked.push((rank, lower_trigger, json!({"id":record["id"],"library":library["_id"],"title":title,"trigger":trigger,"preview":preview})));
+                    ranked.push(Hit { rank, lower_trigger, library: &library["_id"], id: &record["id"], title, trigger, replacement });
                 }
             }
         }
-        ranked.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)).then(left.2["library"].as_str().cmp(&right.2["library"].as_str())).then(left.2["id"].as_str().cmp(&right.2["id"].as_str())));
-        let exact = if mode == "typing" && ranked.len() == 1 && ranked[0].0 == 0 { ranked.first().map(|hit| hit.2.clone()) } else { None };
+        ranked.sort_by(|left, right| left.rank.cmp(&right.rank).then(left.lower_trigger.cmp(&right.lower_trigger)).then(left.library.as_str().cmp(&right.library.as_str())).then(left.id.as_str().cmp(&right.id.as_str())));
+        let unique_exact = mode == "typing" && ranked.len() == 1 && ranked[0].rank == 0;
         let limit = if mode == "typing" { 3 } else { 60 };
         let truncated = ranked.len() > limit;
-        Ok(json!({"fragment":fragment,"matches":ranked.into_iter().take(limit).map(|hit| hit.2).collect::<Vec<_>>(),"exact":exact,"truncated":truncated}))
+        let matches: Vec<_> = ranked.into_iter().take(limit).map(|hit| {
+            let preview: String = hit.replacement.split_whitespace().enumerate()
+                .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()))
+                .take(240).collect();
+            json!({"id":hit.id,"library":hit.library,"title":hit.title,"trigger":hit.trigger,"preview":preview})
+        }).collect();
+        let exact = unique_exact.then(|| &matches[0]);
+        Ok(json!({"fragment":fragment,"matches":matches,"exact":exact,"truncated":truncated}))
     }
     fn render(content: &Value, request: &Value, assets: BTreeMap<String, String>) -> Result<Value> {
         let values = serde_json::from_value(request.get("values").cloned().unwrap_or(json!({})))?;

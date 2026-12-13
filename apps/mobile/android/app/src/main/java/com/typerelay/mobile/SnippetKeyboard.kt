@@ -29,6 +29,13 @@ import org.json.JSONObject
 import java.io.File
 
 class SnippetKeyboard: InputMethodService() {
+	companion object {
+		internal fun returnAction(imeOptions: Int): Int? {
+			if (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) return null
+			val action = imeOptions and EditorInfo.IME_MASK_ACTION
+			return action.takeUnless { it == EditorInfo.IME_ACTION_NONE || it == EditorInfo.IME_ACTION_UNSPECIFIED }
+		}
+	}
 	private enum class KeyboardMode { TYPING, SEARCH, PREVIEW, FIELD_EDITING }
 	private data class SnippetMatch(val id: String, val library: String, val title: String, val trigger: String, val preview: String)
 	private data class KeyboardPalette(val surface: Int, val key: Int, val special: Int, val text: Int, val muted: Int, val specialText: Int)
@@ -181,8 +188,8 @@ class SnippetKeyboard: InputMethodService() {
 		if (mode == KeyboardMode.FIELD_EDITING && text == "\n" && editingField?.third == false) return showPreview()
 		if (mode == KeyboardMode.SEARCH || mode == KeyboardMode.FIELD_EDITING) { if (mode == KeyboardMode.SEARCH && text == "\n") return; val field = activeField ?: search; val (start, end) = KeyboardSelection.range(field.text, field.selectionStart, field.selectionEnd); field.text.replace(start, end, text); return }
 		val connection = currentInputConnection ?: return
-		if (text == "\n") { val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE; if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) connection.performEditorAction(action) else connection.commitText("\n", 1) }
-		else connection.commitText(text, 1)
+		val action = if (text == "\n") currentInputEditorInfo?.imeOptions?.let(::returnAction) else null
+		if (action != null) connection.performEditorAction(action) else connection.commitText(text, 1)
 		updateMatches(text.length == 1 && (text[0].isLetterOrDigit() || text == "-"))
 	}
 	private fun refresh() {

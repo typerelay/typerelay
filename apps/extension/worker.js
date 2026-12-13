@@ -10,6 +10,7 @@ const callbackPath = '/oauth/browser-callback';
 const assetPath = id => `/api/v2/assets/${id}`;
 let refreshJob;
 let completionJob;
+let connectJob;
 let syncJob;
 // Serialize cache/storage writes with sign-out; network work must still belong to this connection.
 const connection = {
@@ -105,6 +106,7 @@ async function disconnect() {
 	const version = invalidateConnection(true);
 	const server = origin;
 	completionJob = null;
+	connectJob = null;
 	const { tokens } = await connection.write(version, async () => {
 		const stored = await chrome.storage.local.get('tokens');
 		await chrome.storage.session.remove(['browserAuth', 'browserAuthError']);
@@ -116,10 +118,24 @@ async function disconnect() {
 	return { disconnected: true };
 }
 
-async function connect(selectedOrigin) {
+function connect(selectedOrigin) {
+	selectedOrigin ||= origin;
+	if (connectJob) {
+		if (selectedOrigin !== connectJob.origin) throw new Error('A sign-in is already starting. Try again once it opens.');
+		return connectJob.promise;
+	}
+	const job = { origin: selectedOrigin, promise: null };
+	connectJob = job;
+	job.promise = startConnect(job).finally(() => { if (connectJob === job) connectJob = null; });
+	return job.promise;
+}
+
+async function startConnect(job) {
 	await connection.writes;
+	if (connectJob !== job) throw new Error('Sign-in was cancelled.');
+	const selectedOrigin = job.origin;
 	let version = connection.version;
-	if (selectedOrigin && selectedOrigin !== origin) {
+	if (selectedOrigin !== origin) {
 		const server = new URL(selectedOrigin);
 		if (server.protocol !== 'https:' || server.origin !== selectedOrigin) throw new Error('Enter a valid HTTPS server.');
 		if ((await chrome.storage.local.get('tokens')).tokens || completionJob) throw new Error('Sign out before changing servers.');
@@ -146,8 +162,13 @@ async function connect(selectedOrigin) {
 		await chrome.storage.session.remove('browserAuthError');
 	});
 	connection.assert(version);
-	try { await chrome.tabs.create({ url: `${origin}/oauth/authorize?${params}` }); }
-	catch (error) { if (version === connection.version) await connection.write(version, () => chrome.storage.session.remove('browserAuth')); throw error; }
+	try {
+		const tab = await chrome.tabs.create({ url: `${origin}/oauth/authorize?${params}` });
+		if (connectJob !== job) {
+			if (tab?.id !== undefined) await chrome.tabs.remove(tab.id).catch(() => undefined);
+			throw new Error('Sign-in was cancelled.');
+		}
+	} catch (error) { if (version === connection.version) await connection.write(version, () => chrome.storage.session.remove('browserAuth')); throw error; }
 	return { pending: true };
 }
 
@@ -307,7 +328,17 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 				const platform = await chrome.runtime.getPlatformInfo();
 				return { connected: !!data.tokens, account: data.tokens?.account, count: data.items?.length || 0, lastSync: data.lastSync, bridgeVerified: platform.os === 'cros' || await claim(false), prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
 			}
-			case 'cancel-connect': { if (completionJob) { completionJob = null; await clear(); } else { connection.version++; refreshJob = null; syncJob = null; } await chrome.storage.session.remove(['browserAuth', 'browserAuthError']); return { cancelled: true }; }
+			case 'cancel-connect': {
+				connectJob = null;
+				const completing = !!completionJob;
+				completionJob = null;
+				const version = invalidateConnection(completing);
+				await connection.write(version, async () => {
+					if (completing) await clearStorage();
+					await chrome.storage.session.remove(['browserAuth', 'browserAuthError']);
+				});
+				return { cancelled: true };
+			}
 			case 'snapshot': { const data = await chrome.storage.local.get(['items', 'prefix']); return { items: data.items || [], prefix: data.prefix || ';' }; }
 			case 'prefix': { if (!",;./'[]\\`=".includes(message.value) || message.value.length !== 1) throw new Error('Invalid prefix'); await chrome.storage.local.set({ prefix: message.value }); return { prefix: message.value }; }
 			case 'match': return Runtime.match(message.before, message.prefix, message.triggers);

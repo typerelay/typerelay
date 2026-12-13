@@ -184,7 +184,9 @@ fn keyboard_matches_bare_abbreviations_without_expanding_ambiguous_text() {
     assert!(typing("héxe")["matches"].as_array().unwrap().is_empty());
     assert!(typing("hello ")["matches"].as_array().unwrap().is_empty());
     let unique = json!({"libraries":[{"_id":"one","records":[{"id":"only","trigger":"xeod","title":"End-of-day update","content":{"text":"Update"}}]}]});
-    assert_eq!(Mobile::keyboard_matches(&unique, &json!({"mode":"typing","context":"Hello XEOD"})).unwrap()["exact"]["id"], "only");
+    let result = Mobile::keyboard_matches(&unique, &json!({"mode":"typing","context":"Hello XEOD"})).unwrap();
+    assert_eq!(result["exact"]["id"], "only");
+    assert_eq!(result["exact"], result["matches"][0]);
     assert_eq!(Mobile::keyboard_matches(&unique, &json!({"mode":"typing","context":format!("{} xeod", "नमस्ते👩‍💻".repeat(32))})).unwrap()["exact"]["id"], "only");
     assert!(Mobile::keyboard_matches(&unique, &json!({"mode":"search","query":"👍🏽".repeat(65)})).is_err());
 }
@@ -209,6 +211,26 @@ fn keyboard_search_ranks_abbreviations_before_content_and_rejects_stale_generati
     let result = fixture.call(json!({"action":"keyboard_matches","generation":generation,"mode":"search","query":"hello"})).unwrap();
     assert_eq!(result["matches"][0]["id"], "snippet-one");
     assert!(fixture.call(json!({"action":"keyboard_matches","generation":"old","mode":"typing","context":"hello"})).is_err());
+}
+
+#[test]
+fn keyboard_matches_preserve_order_counts_and_unicode_previews_past_each_limit() {
+    let make_records = |count| (0..count).rev().map(|index| json!({
+        "id":format!("{index:02}"),"trigger":"HELLO","content":{"text":format!(" \nalpha\t {}  trailing", "é".repeat(238))}
+    })).collect::<Vec<_>>();
+    let snapshot = json!({"libraries":[{"_id":"z","records":make_records(32)},{"_id":"a","records":make_records(32)}]});
+    let typing = Mobile::keyboard_matches(&snapshot, &json!({"mode":"typing","context":"hello"})).unwrap();
+    assert_eq!(typing["truncated"], true);
+    assert!(typing["exact"].is_null());
+    assert_eq!(typing["matches"].as_array().unwrap().iter().map(|hit| (&hit["library"], &hit["id"])).collect::<Vec<_>>(), [(&json!("a"), &json!("00")), (&json!("a"), &json!("01")), (&json!("a"), &json!("02"))]);
+    let search = Mobile::keyboard_matches(&snapshot, &json!({"mode":"search","query":""})).unwrap();
+    assert_eq!(search["truncated"], true);
+    let matches = search["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 60);
+    assert_eq!(matches[31]["library"], "a");
+    assert_eq!(matches[32]["library"], "z");
+    assert_eq!(matches[59]["id"], "27");
+    assert_eq!(matches[0]["preview"], format!("alpha {}", "é".repeat(234)));
 }
 
 #[test]

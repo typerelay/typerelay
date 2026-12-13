@@ -867,3 +867,61 @@ test('the mobile Image dialog preserves the editor on insert and cancellation', 
   assert.equal(document.getElementById('replace').value, 'Unsaved text'); assert.equal(app.richView, view);
  } finally { dom.window.close(); }
 });
+
+test('independent Trash actions update rows in place as results arrive out of order', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const methods = source.slice(source.indexOf(' static async refreshTrashCount('), source.indexOf(' static async discardDraft('));
+ const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div><span id="trash-count"></span>', { runScripts: 'outside-only' });
+ const parent = { type: 'library', id: 'library', library: 'library', name: 'Trashed library' };
+ const child = { type: 'snippet', id: 'child', library: 'library', name: 'Trashed child', can_purge: true };
+ const first = { type: 'snippet', id: 'shared', library: 'first', name: 'First' };
+ const second = { ...first, library: 'second', name: 'Second' };
+ let items = [parent, first, second];
+ const jobs = []; const actions = new Map();
+ const templates = Object.fromEntries([['trash', 'trash'], ['trashRow', 'trash-row']].map(([name, file]) => [name, pug.compileFile(fileURLToPath(new URL('../views/ajax/' + file + '.pug', import.meta.url)))]));
+ Object.assign(dom.window, templates, {
+  Auth: { version: 1, assert: version => assert.equal(version, 1) },
+  Modal: { getOrCreateInstance: element => ({ show: () => element.classList.add('show') }) },
+  Swal: { fire: async () => ({ isConfirmed: true }) },
+  Native: { call: async (action, request) => {
+   if (action === 'trash') return items;
+   assert.equal(action, 'trash_action');
+   const deferred = Promise.withResolvers(); actions.set(request.target.library, { ...deferred, request });
+   return deferred.promise;
+  } },
+  busy: (button, operation) => { button.disabled = true; jobs.push(operation().finally(() => { button.disabled = false; })); },
+ });
+ try {
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static trashCountRequest = 0; static $(id) { return document.getElementById(id); } static fragment(html) { return new DOMParser().parseFromString(html, "text/html").body.firstElementChild; } static busy = window.busy; static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
+  const app = dom.window.MobileApp;
+  await app.showTrash();
+  const drawer = app.$('detail-modal'); const body = drawer.querySelector('.modal-body');
+  const [parentRow, firstRow, secondRow] = body.querySelectorAll('article');
+  const [restoreLibrary, restoreFirst, restoreSecond] = [parentRow, firstRow, secondRow].map(row => row.querySelector('button'));
+  body.scrollTop = 75;
+  restoreSecond.click(); restoreFirst.click(); restoreLibrary.click();
+  assert.equal(restoreSecond.disabled, true);
+  items = [child]; actions.get('library').resolve({ items: [child, first, second] }); await jobs[2];
+  const childRow = body.querySelector('article');
+  const purgeChild = childRow.querySelector('[data-trash-action="purge"]');
+  purgeChild.focus();
+  actions.get('first').resolve({ items: [second] }); await jobs[1];
+  assert.equal(firstRow.isConnected, false);
+  assert.equal(secondRow.isConnected, true);
+  assert.equal(restoreSecond.disabled, true);
+  actions.get('second').resolve({ items: [] }); await jobs[0];
+  assert.deepEqual([...body.querySelectorAll('article')], [childRow]);
+  assert.equal(dom.window.document.activeElement, purgeChild);
+  assert.equal(body.scrollTop, 75);
+  assert.equal(drawer.querySelector('.modal-body'), body);
+  assert.equal(drawer.classList.contains('show'), true);
+  assert.equal(body.querySelector('.empty-state').hidden, true);
+  purgeChild.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(actions.get('library').request.trash_action, 'purge');
+  items = []; actions.get('library').resolve({ items }); await jobs[3];
+  assert.equal(body.querySelector('article'), null);
+  assert.equal(body.querySelector('.empty-state').hidden, false);
+  assert.equal(app.$('trash-count').textContent, '');
+ } finally { dom.window.close(); }
+});

@@ -290,6 +290,54 @@ for (const change of ['removed', 'moved', 'edited', 'unchanged']) test(`popup ch
  else assert.match(result.error, /snippet changed/);
 });
 
+test('concurrent sign-in requests share one authorization tab and state', async () => {
+	const fixture = await Fixture.start();
+	delete fixture.data.tokens;
+	const reached = Fixture.deferred(); const release = Fixture.deferred();
+	const opened = [];
+	chrome.tabs.create = async ({ url }) => { opened.push(new URL(url)); reached.resolve(); await release.promise; };
+	const first = fixture.send('connect');
+	const second = fixture.send('connect', { origin: 'https://app.typerelay.com' });
+	await reached.promise;
+	const competing = await fixture.send('connect', { origin: 'https://app-eu.typerelay.com' });
+	assert.match(competing.error, /sign-in is already starting/);
+	release.resolve();
+	for (const response of await Promise.all([first, second])) assert.deepEqual(response, { ok: true, value: { pending: true } });
+	assert.equal(opened.length, 1);
+	assert.equal(fixture.session.browserAuth.state, opened[0].searchParams.get('state'));
+});
+
+test('both callers see a shared tab failure and can retry sign-in', async () => {
+	const fixture = await Fixture.start();
+	delete fixture.data.tokens;
+	let attempts = 0;
+	chrome.tabs.create = async () => { if (++attempts === 1) throw new Error('Tab failed to open'); };
+	const responses = await Promise.all([fixture.send('connect'), fixture.send('connect')]);
+	assert.deepEqual(responses.map(response => response.error), ['Tab failed to open', 'Tab failed to open']);
+	assert.equal(fixture.session.browserAuth, undefined);
+	assert.equal((await fixture.send('connect')).ok, true);
+	assert.equal(attempts, 2);
+});
+
+test('cancelling a stalled tab creation leaves only the new sign-in pending', async () => {
+	const fixture = await Fixture.start();
+	delete fixture.data.tokens;
+	const opened = Fixture.deferred(); const release = Fixture.deferred();
+	const removed = [];
+	chrome.tabs.create = async () => { opened.resolve(); await release.promise; return { id: 7 }; };
+	chrome.tabs.remove = async id => { removed.push(id); };
+	const old = fixture.send('connect');
+	await opened.promise;
+	assert.equal((await fixture.send('cancel-connect')).ok, true);
+	chrome.tabs.create = async () => ({ id: 8 });
+	assert.equal((await fixture.send('connect')).ok, true);
+	const pending = fixture.session.browserAuth;
+	release.resolve();
+	assert.match((await old).error, /cancelled/);
+	assert.deepEqual(removed, [7]);
+	assert.equal(fixture.session.browserAuth, pending);
+});
+
 test('unrelated tab updates and duplicate callbacks do not swallow or repeat a sign-in', async () => {
 	const fixture = await Fixture.start();
 	delete fixture.data.tokens;

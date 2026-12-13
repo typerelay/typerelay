@@ -24,6 +24,7 @@ import review from '../views/ajax/review.pug';
 import reviewDestination from '../views/ajax/review-destination.pug';
 import libraryFilter from '../views/ajax/library-filter.pug';
 import trash from '../views/ajax/trash.pug';
+import trashRow from '../views/ajax/trash-row.pug';
 import mobileSelect from '../views/ajax/mobile-select.pug';
 import 'bootstrap/dist/css/bootstrap.min.css';
 import './style.css';
@@ -53,6 +54,7 @@ export class MobileApp {
  static editorDirty = false;
  static editorCloseJob: Promise<void> = Promise.resolve();
  static detailRequest = 0;
+ static trashCountRequest = 0;
  static detailSelection: SnippetSelection | null = null;
  static detailClosing: Promise<void> | null = null;
  static $(id: string) { return document.getElementById(id)!; }
@@ -545,23 +547,42 @@ export class MobileApp {
   await MobileApp.load(); MobileApp.toast('Snippet moved to Trash'); void MobileApp.sync().catch(MobileApp.error);
   return true;
  }
- static async refreshTrashCount() { try { const items = await Native.call('trash'); MobileApp.$('trash-count').textContent = items.length ? String(items.length) : ''; } catch { MobileApp.$('trash-count').textContent = ''; } }
+ static async refreshTrashCount() {
+  const request = ++MobileApp.trashCountRequest; const session = Auth.version;
+  const count = await Native.call('trash').then(items => items.length, () => 0);
+  if (request === MobileApp.trashCountRequest && session === Auth.version) MobileApp.$('trash-count').textContent = count ? String(count) : '';
+ }
  static async showTrash() {
   const version = ++MobileApp.detailRequest; const session = Auth.version;
   const items = await Native.call('trash');
   if (version !== MobileApp.detailRequest || session !== Auth.version) return;
-  MobileApp.renderTrash(items);
+  const panel = MobileApp.fragment(trash({ items })) as HTMLElement;
+  const body = panel.querySelector('.modal-body')!;
+  panel.onclick = event => {
+   const button = (event.target as Element).closest<HTMLButtonElement>('[data-trash-action]');
+   if (!button || button.disabled) return;
+   const id = button.closest<HTMLElement>('[data-trash-id]')!.dataset.trashId;
+   void MobileApp.busy(button, async () => {
+    const action = button.dataset.trashAction!; const target = JSON.parse(button.dataset.target!);
+    if (action === 'purge') { const confirmation = await Swal.fire({ title: 'Delete permanently?', text: target.name, icon: 'warning', showCancelButton: true, confirmButtonText: 'Delete permanently' }); if (!confirmation.isConfirmed) return; }
+    Auth.assert(session);
+    const result = await Native.call('trash_action', { trash_action: action, target, operation_id: button.dataset.operation ||= crypto.randomUUID() });
+    if (session !== Auth.version) return;
+    if (version === MobileApp.detailRequest) {
+     const affected = [...body.querySelectorAll<HTMLElement>('[data-trash-id]')].find(row => row.dataset.trashId === id);
+     if (affected && action === 'restore' && target.type === 'library') {
+      for (const item of result.items) if (item.type === 'snippet' && item.library === target.library) affected.before(MobileApp.fragment(trashRow({ item })));
+     }
+     affected?.remove();
+     body.querySelector<HTMLElement>('.empty-state')!.hidden = !!body.querySelector('[data-trash-id]');
+    }
+    await Promise.all([MobileApp.load(), MobileApp.refreshTrashCount()]);
+    if (session !== Auth.version) return;
+    MobileApp.toast(action === 'restore' ? 'Item restored' : 'Item permanently deleted'); void MobileApp.sync().catch(MobileApp.error);
+   });
+  };
+  MobileApp.$('detail-content').replaceChildren(panel);
   MobileApp.$('detail-modal').classList.add('is-drawer'); Modal.getOrCreateInstance(MobileApp.$('detail-modal')).show();
- }
- static renderTrash(items: any[]) {
-  MobileApp.$('detail-content').replaceChildren(MobileApp.fragment(trash({ items })));
-  for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-trash-action]')) button.onclick = () => { void MobileApp.busy(button, async () => {
-   const action = button.dataset.trashAction!; const target = JSON.parse(button.dataset.target!);
-   if (action === 'purge') { const confirmation = await Swal.fire({ title: 'Delete permanently?', text: target.name, icon: 'warning', showCancelButton: true, confirmButtonText: 'Delete permanently' }); if (!confirmation.isConfirmed) return; }
-   const result = await Native.call('trash_action', { trash_action: action, target, operation_id: button.dataset.operation ||= crypto.randomUUID() });
-   if (button.isConnected) MobileApp.renderTrash(result.items);
-   await MobileApp.load(); await MobileApp.refreshTrashCount(); MobileApp.toast(action === 'restore' ? 'Item restored' : 'Item permanently deleted'); void MobileApp.sync().catch(MobileApp.error);
-  }); };
  }
  static async discardDraft(closeEditor = false) {
   const result = await Swal.fire({ title: 'Discard draft?', text: 'The unsaved snippet draft will be removed from this device.', icon: 'warning', showCancelButton: true, confirmButtonText: 'Discard draft' });
