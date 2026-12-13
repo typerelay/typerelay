@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import pug from 'pug';
-import { Account } from '../model/index.js';
+import { Account, mongoose } from '../model/index.js';
 import { AccountAccess } from '../services/account_access.js';
 import { Billing } from '../services/billing.js';
 import { StripeSchedule } from './stripe-schedule.js';
@@ -248,6 +248,7 @@ test('subscription controls follow the billed plan while limits reflect access o
 	assert.match(paid, /data-billing-change[^>]*data-plan="pro"/);
 	assert.match(paid, /Access set by administrator<\/th><td>Free/);
 	assert.doesNotMatch(paid, /data-(checkout-plan|billing-checkout|start-trial)|Upgrade to Pro/);
+	assert.doesNotMatch(render('free', 'free'), /data-start-trial/);
 	const free = render('free', 'team');
 	assert.match(free, /data-checkout-plan="pro"/);
 	assert.match(free, /Access set by administrator<\/th><td>Team/);
@@ -310,4 +311,23 @@ test('checkout defaults only an omitted plan to Pro and rejects invalid plans be
 	for (const plan of ['other', 'free', '', null, ['team']]) await assert.rejects(Billing.checkout(account._id, null, { plan }, { stripe }), { status: 400, code: 'invalid_plan' });
 	assert.equal(Billing.account.mock.callCount(), 0);
 	assert.equal(await Billing.checkout(account._id, null, {}, { stripe }), 'price_pro');
+});
+
+test('a plan override blocks trial start even when applied during the transaction', async t => {
+	Fixture.env(t, 'us');
+	const account = Fixture.account(t, { helpmonks_sequence: { status: 'completed' } });
+	account.plan = 'free';
+	account.admin_override = { plan: 'free' };
+	const transaction = t.mock.method(mongoose.connection, 'transaction', async action => action({}));
+	const start = () => Billing.startTrial(account._id);
+	await assert.rejects(start(), { code: 'trial_unavailable' });
+	assert.equal(transaction.mock.callCount(), 0);
+	account.admin_override = { limits: { people: 3 } };
+	assert.ok(Billing.locals(account, { role: 'owner' }).trialAvailable);
+	const write = t.mock.method(Account, 'findOneAndUpdate', filter => {
+		assert.equal(filter['admin_override.plan'], null);
+		return { lean: async () => null };
+	});
+	await assert.rejects(start(), { code: 'trial_unavailable' });
+	assert.equal(write.mock.callCount(), 1);
 });

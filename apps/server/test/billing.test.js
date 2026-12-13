@@ -533,14 +533,16 @@ test('scheduled seat reductions reserve capacity during Stripe calls and can be 
 	schedules.release = async () => { released = true; };
 	const stripe = { prices: Fixture.prices, subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: schedules };
 	await Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 1 }, { stripe });
-	assert.equal(Billing.seatCapacity(await Billing.account(account._id)), 1);
-	await assert.rejects(Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 4 }, { stripe }), error => error.code === 'billing_change_scheduled');
 	const review = await Billing.fragments(account._id, ctx);
+	assert.equal(Billing.seatCapacity(review.account), 1);
+	await assert.rejects(Billing.change(account._id, { version: Billing.changeVersion(review.account), plan: 'pro', seats: 4 }, { stripe }), error => error.code === 'billing_change_scheduled');
 	assert.doesNotMatch(JSON.stringify(review), /sched_seats|sub_seats/);
 	assert.equal(review.account.billing.scheduled_change.request, undefined);
 	await Billing.cancelChange(account._id, { stripe, version: review.account.billing.scheduled_change.version });
 	assert.equal(released, true);
 	assert.equal(Billing.seatCapacity(await Billing.account(account._id)), 5);
+	await assert.rejects(Billing.change(account._id, { version: Billing.changeVersion(account), plan: 'pro', seats: 1 }, { stripe }), { code: 'billing_changed' });
+	await assert.rejects(Billing.change(account._id, { version: Billing.changeVersion(review.account), plan: 'pro', seats: 1 }, { stripe }), { code: 'billing_changed' });
 });
 
 test('open Checkout reserves trial seats, is reused, and releases capacity only after expiration or cancellation', async () => {

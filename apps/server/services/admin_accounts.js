@@ -201,17 +201,23 @@ export class AdminAccounts {
 		}
 		return summary;
 	}
-	static async personalDeletions(id = null) {
-		const users = await Models.User.find({ ...(id ? { _id: Support.id(id) } : {}), 'deletion.requested_at': { $ne: null } }).select('email deletion').sort({ 'deletion.requested_at': 1 }).lean();
+	static async personalDeletions(reviewed = null) {
+		const users = reviewed ? [reviewed] : await Models.User.find({ 'deletion.requested_at': { $ne: null } }).select('email deletion').sort({ 'deletion.requested_at': 1 }).lean();
 		const ids = users.flatMap(user => user.deletion.accounts);
 		const accounts = await Models.Account.find({ _id: { $in: ids } }).select('name deletion.stage deletion.error').lean();
 		return users.map(user => ({ ...user, accounts: user.deletion.accounts.map(id => ({ id: String(id), account: accounts.find(account => Support.equal(account._id, id)), review: user.deletion.review_accounts.some(value => Support.equal(value, id)) })) }));
 	}
-	static async reviewUserDeletion(id, confirmation) {
+	static async reviewUserDeletion(id, confirmation, actor = 'system-admin') {
 		Support.assert(confirmation === id, 'Confirm the personal-data review with the user ID');
-		const result = await Models.User.updateOne({ _id: Support.id(id), 'deletion.requested_at': { $ne: null }, 'deletion.reviewed_at': null }, { $set: { 'deletion.reviewed_at': new Date(), 'deletion.next_attempt_at': new Date(), 'deletion.error': '' } });
-		Support.assert(result.matchedCount, 'Request already reviewed or completed', 409);
-		return (await AdminAccounts.personalDeletions(id))[0];
+		const reviewed = await Models.mongoose.connection.transaction(async session => {
+			const now = new Date();
+			const user = await Models.User.findOneAndUpdate({ _id: Support.id(id), 'deletion.requested_at': { $ne: null }, 'deletion.reviewed_at': null }, { $set: { 'deletion.reviewed_at': now, 'deletion.next_attempt_at': now, 'deletion.error': '' } }, { session, returnDocument: 'after' }).select('email deletion').lean();
+			Support.assert(user, 'Request already reviewed or completed', 409);
+			// A review belongs to the system. Keep the audit ID and timestamp without retaining the requester's identity.
+			await Models.AdminAudit.create([{ actor, operation: 'user.deletion.review', status: 200, createdAt: now }], { session });
+			return user;
+		});
+		return (await AdminAccounts.personalDeletions(reviewed))[0];
 	}
 	static async purgeUser(userId) {
 		const pending = await Models.User.findOne({ _id: userId, 'deletion.requested_at': { $ne: null } }).lean();

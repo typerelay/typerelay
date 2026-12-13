@@ -809,7 +809,7 @@ test('team additions and invitations recheck permissions after the initial reque
 	assert.equal(await User.exists({ email }), null);
 });
 
-test('a magic link opened in a fresh browser retains only an active invitation for that recipient', async () => {
+for (const action of ['login', 'signup']) test(`a ${action} magic link opened in a fresh browser retains only an active invitation for that recipient`, async () => {
 	const email = randomUUID() + '@example.test';
 	const user = await User.create({ email, name: 'Former member' });
 	const target = await Account.create({ name: 'Return here' });
@@ -818,7 +818,7 @@ test('a magic link opened in a fresh browser retains only an active invitation f
 	await Ticket.create({ hash: Support.hash(token), kind: 'invite', account: target._id, email, expires: new Date(Date.now() + 60000) });
 	const requester = Object.assign(new Browser(), { ip: `198.51.100.${Fixture.nextClient++}` });
 	await requester.page(destination);
-	await requester.json('/auth/login', 'POST', { email: email.toUpperCase() });
+	await requester.json('/auth/' + action, 'POST', { email: email.toUpperCase(), name: 'Former member' });
 	const link = Fixture.mailUrl(Fixture.mails.findLast(mail => mail.to === email));
 	const receiver = Object.assign(new Browser(), { ip: `198.51.100.${Fixture.nextClient++}` });
 	const callback = await receiver.call(link.pathname + link.search);

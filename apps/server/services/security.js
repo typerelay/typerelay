@@ -186,6 +186,9 @@ export class Security {
 		Support.assert(updated.matchedCount === 1, 'Passkey changed; try again', 409);
 		return Security.establish(req, key.user, true);
 	}
+	static loginContinuation(path) {
+		return typeof path === 'string' && (path.startsWith('/oauth/authorize?') || path.startsWith('/integrations/authorize?') || path.startsWith('/account/delete') || Auth.recoveryPath(path) || Auth.invitationToken(path)) ? path : undefined;
+	}
 	static async login(req, res, { accountId, returnTo, showRegions = false } = {}) {
 		if (req.boundAccount && accountId) Support.assert(req.boundAccount === String(accountId), 'Account access denied', 403);
 		if (returnTo) req.session.return_to = returnTo;
@@ -448,7 +451,7 @@ export class Security {
 			const user = await Auth.signup(email, req.body.name, acquisition);
 			// Existing addresses never get instant access; they receive the usual sign-in link instead.
 			if (user) return res.json(await Security.establish(req, user));
-			await Auth.login(email, req.body.name, { acquisition, return_to: req.session.return_to?.startsWith('/oauth/authorize?') ? req.session.return_to : undefined });
+			await Auth.login(email, req.body.name, { acquisition, return_to: Security.loginContinuation(req.session.return_to) });
 			res.json({ message: 'Check your email to finish creating your account.' });
 		});
 		// The link opens a confirmation form so mail scanners that prefetch links cannot confirm an address.
