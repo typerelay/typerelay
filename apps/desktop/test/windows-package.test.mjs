@@ -58,7 +58,13 @@ test('Windows cancels ordinary Space expansions when another key arrives before 
 	assert.match(windows, /if let Some\(pending\)=&self\.pending\{pending\.store\(true/);
 	assert.match(expand, /from_millis\(75\)\);\s*#\[cfg\(target_os="windows"\)\]\s*if cancelled\.load\(Ordering::SeqCst\)/);
 	assert.match(expand, /let current=\|_\|!cancelled\.load\(Ordering::SeqCst\)/);
-	assert.match(expand, /insert_step\(&target,expansion\.erase,ClipboardStep::Payload\(ClipboardPayload::text\(expansion\.text\)\),\|\|current\(false\)\)/);
+	assert.match(windows, /let suppress = matched_enter \|\| expansion\.template\.is_some\(\)/);
+	assert.match(expand, /let erase = expansion\.erase \+ usize::from\(cfg!\(target_os="windows"\) && !confirm_enter\)/);
+	assert.match(expand, /insert_step\(&target,erase,ClipboardStep::Payload\(ClipboardPayload::text\(expansion\.text\)\),\|\|current\(false\)\)/);
+	const insert = windows.slice(windows.indexOf('pub fn insert('), windows.indexOf('pub fn fallback_allowed'));
+	assert.equal(insert.match(/send\(&/g)?.length, 1);
+	assert.doesNotMatch(insert, /sleep/);
+	assert.match(insert, /input\.extend\(\[key\(VK_BACK[\s\S]*Stroke::Paste => input\.extend[\s\S]*current\(\),[^\n]+\n\s+send\(&input\)/);
 	assert.match(platform, /target\.replace_text\(erase,&payload\.plain,&guarded\)/);
 	assert.match(windows, /ensure!\(current\(\)&&self\.focused\(\)\?,"[^"]+"\);\s*if erase>0/);
 });
