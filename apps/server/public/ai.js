@@ -145,6 +145,7 @@ export class AiClient {
 		const button = event.target.closest('button'); if (!button) return;
 		if (button.matches('[data-ai-edit-action]')) {
 			const root = button.closest('[data-ai-author]');
+			if (button.getAttribute('aria-pressed') !== 'true') this.bindings.get(root)?.job?.abort();
 			for (const choice of root.querySelectorAll('[data-ai-edit-action]')) choice.setAttribute('aria-pressed', String(choice === button));
 			root.querySelector('[data-ai-language-field]').hidden = button.dataset.aiEditAction !== 'translate'; root.querySelector('[data-ai-author-hint]').textContent = button.dataset.aiHint;
 			return;
@@ -168,13 +169,20 @@ export class AiClient {
 		if (button.matches('[data-ai-search-run]')) {
 			const root = button.closest('[data-ai-search]'); const binding = this.bindings.get(root); if (!binding) return;
 			return this.busy(button, async () => {
-				binding.job?.abort(); await this.ready('search'); const query = root.querySelector('[data-ai-query]').value; const job = new AbortController(); binding.job = job; this.jobs.add(job);
+				binding.job?.abort();
+				const field = root.querySelector('[data-ai-query]'), query = field.value, identity = this.identity();
+				const job = new AbortController(); binding.job = job; this.jobs.add(job);
+				const current = () => !job.signal.aborted && root.isConnected && root.querySelector('details').open && this.bindings.get(root) === binding && binding.job === job && identity === this.identity() && query === field.value && this.localEnabled();
 				try {
+					await this.ready('search', job.signal, current);
+					if (!current()) return;
 					const payload = await binding.payload();
-					if (job.signal.aborted || !this.localEnabled() || !this.status.enabled) return;
+					if (!current() || !this.status.enabled) return;
 					const result = await this.request('/search', 'POST', { request_id: crypto.randomUUID(), query, ...payload }, job.signal);
-					if (job.signal.aborted || !root.isConnected || query !== root.querySelector('[data-ai-query]').value || !this.localEnabled()) return;
+					if (!current()) return;
 					this.acceptStatus(result.status); if (!this.status.enabled || job.signal.aborted) return; this.results.set(root, result.results); root.querySelector('[data-ai-results]').replaceChildren(this.fragment(result.html)); root.querySelector('[data-ai-search-status]').textContent = result.results.length + ' matching snippets';
+				} catch (error) {
+					if (current()) throw error;
 				} finally { this.jobs.delete(job); }
 			});
 		}
@@ -251,7 +259,11 @@ export class AiClient {
 			const invalidate = event => {
 				const author = event.currentTarget.querySelector('[data-ai-author]');
 				const binding = this.bindings.get(author);
-				if (!binding || author.contains(event.target)) return;
+				if (!binding) return;
+				if (author.contains(event.target)) {
+					if (event.target.matches('[data-ai-prompt],[data-ai-language],[data-ai-action]')) binding.job?.abort();
+					return;
+				}
 				binding.job?.abort(); binding.proposal = null; author.querySelector('[data-ai-proposal]').hidden = true;
 			};
 			form.addEventListener('input', invalidate);
@@ -273,9 +285,15 @@ export class AiClient {
 	}
 	bindSearch(root, payload, select) {
 		if (!root) return;
-		const binding = { payload, select }; this.bindings.set(root, binding);
-		root.querySelector('[data-ai-query]').addEventListener('input', () => binding.job?.abort());
-		root.querySelector('details').addEventListener('toggle', () => { if (!root.querySelector('details').open) binding.job?.abort(); });
+		const previous = this.bindings.get(root);
+		previous?.job?.abort();
+		this.bindings.set(root, { payload, select });
+		if (!previous) {
+			const cancel = () => this.bindings.get(root)?.job?.abort();
+			root.querySelector('[data-ai-query]').addEventListener('input', cancel);
+			root.querySelector('details').addEventListener('toggle', event => { if (!event.target.open) cancel(); });
+			root.closest('.modal')?.addEventListener('hide.bs.modal', cancel);
+		}
 		this.update();
 	}
 }

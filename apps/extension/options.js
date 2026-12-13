@@ -8,6 +8,7 @@ void send({type:'status'}).then(async value=>{aiOrigin=value.origin;if(value.con
 const $ = selector => document.querySelector(selector);
 let prefix = ';';
 let connected = false;
+let logoutWarning = '';
 let syncBusy = false;
 let connectBusy = false;
 let refreshSerial = 0;
@@ -31,8 +32,9 @@ async function refresh() {
 	const workspace = state.origin + '/' + (state.account ? '?account=' + encodeURIComponent(state.account) : '');
 	$('#statistics-link').href = workspace + (state.account ? '&view=statistics' : '') + '#statistics';
 	$('#account-state').textContent = state.connected ? `Signed in to ${state.origin}` : state.authPending ? 'Finish sign-in in the Chrome tab.' : '';
-	$('#auth-error').textContent = state.authError || '';
-	$('#auth-error').hidden = !state.authError;
+	if (connected || state.authPending) logoutWarning = '';
+	$('#auth-error').textContent = state.authError || logoutWarning;
+	$('#auth-error').hidden = !$('#auth-error').textContent;
 	$('#server-form').hidden = state.connected || !!state.authPending;
 	if (!selectedOrigin) { selectedOrigin = new URL(state.origin); serverRegion.set(state.origin); }
 	$('#restart-connect').hidden = state.connected || !state.authPending;
@@ -63,7 +65,15 @@ $('#server-form').addEventListener('submit', async event => {
 	finally { setConnectBusy(false); }
 });
 $('#restart-connect').addEventListener('click', async () => { setConnectBusy(true); try { await send({ type: 'cancel-connect' }); await send({ type: 'connect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { setConnectBusy(false); } });
-$('#disconnect').addEventListener('click', async () => { const button = $('#disconnect'); button.disabled = true; try { await send({ type: 'disconnect' }); await refresh(); } catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; } finally { button.disabled = false; } });
+$('#disconnect').addEventListener('click', async () => {
+	const button = $('#disconnect'); button.disabled = true;
+	try {
+		const result = await send({ type: 'disconnect' });
+		logoutWarning = result.revoked === false ? 'Logged out on this browser. We could not confirm logout on the server. Revoke this extension in Settings under Devices.' : '';
+		await refresh();
+	} catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; }
+	finally { button.disabled = false; }
+});
 $('#sync').addEventListener('click', async () => { syncBusy = true; $('#sync').disabled = true; $('#sync-status').textContent = 'Syncing…'; try { await send({ type: 'sync' }); await refresh(); $('#sync-status').textContent = 'Synced'; } catch (error) { $('#sync-status').textContent = error.message; } finally { syncBusy = false; $('#sync').disabled = !connected; } });
 $('#prefix').addEventListener('change', async event => { const control = event.target; control.disabled = true; try { await send({ type: 'prefix', value: control.value }); prefix = control.value; $('#prefix-status').textContent = 'Saved'; } catch (error) { control.value = prefix; $('#prefix-status').textContent = error.message; } finally { control.disabled = false; } });
 chrome.storage.onChanged.addListener((changes, area) => { if ((area === 'local' && ['tokens', 'items', 'lastSync'].some(key => key in changes)) || (area === 'session' && ['browserAuth', 'browserAuthError'].some(key => key in changes))) void refresh().catch(error => { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; }); });

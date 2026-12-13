@@ -264,6 +264,7 @@ test('removing a library clears its AI previews and invalidates an in-flight res
 	const { document, client } = fixture;
 	document.body.insertAdjacentHTML('beforeend', pug.renderFile('views/ajax/ai-search.pug'));
 	const root = document.querySelector('[data-ai-search]');
+	root.querySelector('details').open = true;
 	client.bindSearch(root, async () => ({}), () => {});
 	client.ready = async () => {};
 	const search = () => client.click({ target: root.querySelector('[data-ai-search-run]') });
@@ -391,4 +392,57 @@ test('regenerating a draft preserves edits and discard remains unavailable durin
 		assert.equal(discard.disabled, false); assert.equal(draft.readOnly, false);
 		assert.deepEqual(fixture.errors, []);
 	} finally { fixture.dom.window.close(); }
+});
+
+for (const change of ['edit', 'collapse', 'close modal', 'rebind', 'cancel', 'detach', 'identity', 'unchanged']) test('AI search checks the original submission after settings: ' + change, async t => {
+	const settings = Promise.withResolvers(), queries = [];
+	const fixture = BrowserFixture.create(async (path, method, body) => {
+		if (path === '/settings') return settings.promise;
+		queries.push(body.query);
+		return { status: BrowserFixture.status, results: [], html: '<div></div>' };
+	});
+	t.after(() => fixture.dom.window.close());
+	const { document, client, window } = fixture;
+	const modal = document.createElement('div'); modal.className = 'modal';
+	modal.innerHTML = pug.renderFile('views/ajax/ai-search.pug'); document.body.append(modal);
+	const root = modal.firstElementChild, field = root.querySelector('[data-ai-query]'), details = root.querySelector('details');
+	details.open = true; field.value = 'Submitted';
+	let reads = 0;
+	client.bindSearch(root, async () => { reads++; return {}; }, () => {});
+	const pending = client.click({ target: root.querySelector('[data-ai-search-run]') });
+	if (change === 'edit') { field.value = 'Unsubmitted'; field.dispatchEvent(new window.Event('input')); }
+	if (change === 'collapse') details.open = false;
+	if (change === 'close modal') modal.dispatchEvent(new window.Event('hide.bs.modal'));
+	if (change === 'rebind') client.bindSearch(root, async () => ({}), () => {});
+	if (change === 'cancel') client.cancel();
+	if (change === 'detach') root.remove();
+	if (change === 'identity') client.identity = () => 'other';
+	settings.resolve({ status: BrowserFixture.status });
+	await pending;
+	assert.equal(reads, change === 'unchanged' ? 1 : 0);
+	assert.deepEqual(queries, change === 'unchanged' ? ['Submitted'] : []);
+	assert.deepEqual(fixture.errors, []);
+	assert.equal(client.jobs.size, 0);
+});
+
+for (const change of ['prompt', 'language', 'action']) test('AI proposals cannot replace newer instructions: ' + change, async t => {
+	const author = Promise.withResolvers();
+	const fixture = BrowserFixture.create(async path => path === '/author' ? author.promise : { status: BrowserFixture.status });
+	t.after(() => fixture.dom.window.close());
+	const { root } = await BrowserFixture.editor(fixture, { id: 'saved', trigger: 'hi', title: 'Greeting', replace: 'Hello', content: { type: 'plain_text', text: 'Hello' } });
+	root.open = true;
+	await fixture.client.click({ target: root.querySelector('[data-ai-edit-action="translate"]') });
+	root.querySelector('[data-ai-language]').value = 'French';
+	const pending = fixture.client.click({ target: root.querySelector('[data-ai-generate]') });
+	await BrowserFixture.tick();
+	if (change === 'action') await fixture.client.click({ target: root.querySelector('[data-ai-edit-action="improve"]') });
+	else {
+		const field = root.querySelector('[data-ai-' + change + ']');
+		field.value = 'Spanish'; field.dispatchEvent(new fixture.window.Event('input', { bubbles: true }));
+	}
+	author.resolve({ status: BrowserFixture.status, proposal: { content: { type: 'plain_text', text: 'Bonjour' } } });
+	await pending;
+	assert.equal(root.querySelector('[data-ai-proposal]').hidden, true);
+	assert.equal(root.querySelector('[data-ai-draft]').value, '');
+	assert.deepEqual(fixture.errors, []);
 });

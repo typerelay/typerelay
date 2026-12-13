@@ -398,3 +398,20 @@ for (const background of [false, true]) test('manual sync repairs an evicted ima
  f.data.tokens.account = 'workspace';
  assert.equal((await f.send('status')).value.account, 'workspace');
 });
+
+for (const failure of ['offline', 'server', 'renewal', 'retry', 'none']) test('logout verifies remote revocation after local cleanup: ' + failure, async () => {
+	const fixture = await Fixture.start();
+	let attempts = 0;
+	fixture.revoke = async () => {
+		assert.equal(fixture.data.tokens, undefined);
+		attempts++;
+		if (failure === 'offline') throw Error('Offline');
+		if (failure === 'server') return new Response(null, { status: 503 });
+		return new Response(null, { status: attempts === 1 ? 401 : failure === 'retry' ? 503 : 204 });
+	};
+	if (failure === 'renewal') fixture.tokens = async () => new Response(null, { status: 503 });
+	const result = await fixture.send('disconnect');
+	assert.deepEqual(result.value, { disconnected: true, revoked: failure === 'none' });
+	assert.equal(attempts, ['retry', 'none'].includes(failure) ? 2 : 1);
+	await fixture.signedOut();
+});

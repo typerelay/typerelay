@@ -96,9 +96,12 @@ async function request(path, options = {}) {
 
 async function revoke(server, tokens) {
 	const send = access => authorizedRequest(server, '/api/v2/connection', { method: 'DELETE' }, access);
-	if (tokenValid(tokens) && (await send(tokens.access_token)).status !== 401) return;
+	if (tokenValid(tokens)) {
+		const response = await send(tokens.access_token);
+		if (response.status !== 401) return response.ok;
+	}
 	const renewed = await refreshTokens(server, tokens);
-	if (renewed.ok) await send((await renewed.json()).access_token);
+	return renewed.ok && (await send((await renewed.json()).access_token)).ok;
 }
 
 async function disconnect() {
@@ -113,8 +116,8 @@ async function disconnect() {
 		if (version === connection.version) invalidateConnection(true);
 		return stored;
 	});
-	if (tokens) await revoke(server, tokens).catch(() => undefined);
-	return { disconnected: true };
+	const revoked = !tokens || await revoke(server, tokens).catch(() => false);
+	return { disconnected: true, revoked };
 }
 
 function connect(selectedOrigin) {

@@ -137,7 +137,7 @@ test('options page updates account, sync and prefix controls in place', async ()
 		if (message.type === 'connect') state = { ...state, authPending: true, origin: message.origin };
 		if (message.type === 'sync') state = { ...state, count: 4, lastSync: Date.now() };
 		if (message.type === 'prefix') state = { ...state, prefix: message.value };
-		if (message.type === 'disconnect') state = { ...state, connected: false, count: 0 };
+		if (message.type === 'disconnect') { state = { ...state, connected: false, count: 0 }; return { ok: true, value: { disconnected: true, revoked: false } }; }
 		return { ok: true, value: message.type === 'status' ? state : {} };
 	} } };
 	await import('../dist/options.js?ui=' + randomUUID());
@@ -193,6 +193,9 @@ test('options page updates account, sync and prefix controls in place', async ()
 	await tick();
 	assert.equal(document.querySelector('section'), accountSection);
 	assert.equal(document.querySelector('#account-state').textContent, '');
+	window.dispatchEvent(new window.Event('focus')); await tick();
+	assert.equal(document.querySelector('#auth-error').hidden, false);
+	assert.match(document.querySelector('#auth-error').textContent, /Revoke this extension/);
 });
 
 test('Detail previews toggle independently without inserting and ignore stale responses', async () => {
@@ -411,6 +414,7 @@ test('AI results use library IDs and refresh old cached revisions before copying
 		throw Error('Unexpected request ' + message.type);
 	} } };
 	await import('../dist/popup.js?ai=' + randomUUID()); await tick(); await tick();
+	document.querySelector('[data-ai-search] details').open = true;
 	document.querySelector('[data-ai-query]').value = 'find it';
 	document.querySelector('[data-ai-search-run]').click(); await tick(); await tick();
 	assert.deepEqual(requests.find(message => message.path === '/search').body.libraries, ['library']);
