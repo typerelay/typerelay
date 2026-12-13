@@ -256,9 +256,7 @@ impl Runtime {
         } else {
             let characters = expansion.text.chars().count().saturating_sub(expansion.erase);
             let identity = expansion.identity;
-            // Windows forwards the plain Space until the replacement actually starts.
-            let erase = expansion.erase + usize::from(cfg!(target_os="windows") && !confirm_enter);
-            platform::insert_step(&target,erase,ClipboardStep::Payload(ClipboardPayload::text(expansion.text)),||current(false))?;
+            platform::insert_step(&target,expansion.erase,ClipboardStep::Payload(ClipboardPayload::text(expansion.text)),||current(false))?;
             if confirm_enter {platform::insert_step(&target,0,ClipboardStep::Enter,||current(false))?;}
             if let Some(identity)=identity { let hit=Hit{id:identity.id,library:identity.library,revision:identity.revision,library_name:String::new(),title:String::new(),abbreviation:String::new(),preview:String::new()};if let Some(usage)=&app.state::<Runtime>().usage{let _=usage.try_send((hit,"insert",characters));} }
         }
