@@ -8,8 +8,9 @@ class Fixture {
 		const fixture = new Fixture();
 		fixture.data = { tokens: { device: 'device-a', account: 'account-a', access_token: 'access', refresh_token: 'refresh', expires_in: 900, obtained_at: Date.now() } };
 		fixture.session = {}; fixture.cache = new Map(); fixture.requests = [];
+		fixture.reads = [];
 		fixture.snapshot = { protocol: 6, cursor: 1, libraries: [{ _id: 'library', name: 'Private', state: 'active', snippets: [{ id: 'snippet', state: 'active', title: 'Private', content: { type: 'plain_text', text: 'Private text' } }] }] };
-		const storage = data => ({ getKeys: async () => Object.keys(data), get: async keys => keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { if (data === fixture.session) await fixture.beforeSessionRemove?.(); for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
+		const storage = data => ({ getKeys: async () => Object.keys(data), get: async keys => { if (data === fixture.data) fixture.reads.push(keys); return keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])); }, set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { if (data === fixture.session) await fixture.beforeSessionRemove?.(); for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
 		globalThis.chrome = { storage: { local: storage(fixture.data), session: storage(fixture.session) }, runtime: { onMessage: { addListener: listener => { fixture.listener = listener; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }, getURL: () => 'chrome-extension://fixture/', getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { onUpdated: { addListener: listener => { fixture.update = listener; } }, remove: async () => {}, query: async () => [] }, alarms: { onAlarm: { addListener: handler => { fixture.alarm = handler; } } } };
 		globalThis.caches = { delete: async () => { fixture.cache.clear(); }, open: async () => ({ match: async key => fixture.cache.get(key), put: async (key, value) => { await fixture.beforeCache?.(); fixture.cache.set(key, value); }, keys: async () => [...fixture.cache.keys()].map(url => ({ url })), delete: async key => { await fixture.beforeDelete?.(); return fixture.cache.delete(key.url ?? key); } }) };
 		globalThis.fetch = async (url, options) => {
@@ -17,7 +18,10 @@ class Fixture {
 			if (url.endsWith('/oauth/token')) return fixture.tokens ? fixture.tokens() : Response.json({ access_token: 'renewed', refresh_token: 'renewed-refresh', expires_in: 900 });
 			if (url.endsWith('/connection')) return fixture.revoke ? fixture.revoke(options, url) : Response.json({ disconnected: true });
 			if (url.includes('/sync?')) return fixture.response ? fixture.response() : Response.json(fixture.snapshot);
-			if (url.includes('/assets/') && (fixture.assetError === true || url.endsWith('/' + fixture.assetError))) throw Error('Download failed');
+			if (url.includes('/assets/') && (fixture.assetError === true || url.endsWith('/' + fixture.assetError))) {
+				if (!fixture.assetStatus) throw new TypeError('Download failed');
+				return Response.json({ error: 'Download failed' }, { status: fixture.assetStatus });
+			}
 			if (url.includes('/api/v2/ai/')) return fixture.ai?.(url, options) ?? Response.json({});
 			if (url.includes('/assets/')) return new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'image/png' } });
 			throw new Error(url);
@@ -254,6 +258,7 @@ test('a failed image download preserves successful sync time and counts only usa
 	library.snippets.push({ ...entry, id: 'ready', content: { assets: [readyId] } });
 	f.snapshot.cursor++;
 	f.assetError = failedId;
+	f.assetStatus = 404;
 	assert.equal((await f.send('sync')).ok, false);
 	const failed = (await f.send('status')).value;
 	assert.equal(failed.lastSync, 1000);
@@ -279,6 +284,36 @@ test('an initial failed asset sync reports no successful sync', async () => {
 	const { count, lastSync } = (await f.send('status')).value;
 	assert.equal(count, 0);
 	assert.equal(lastSync, undefined);
+});
+
+for (const status of [undefined, 503]) test(`asset sync pauses on ${status ?? 'network failure'} and keeps completed downloads`, async () => {
+	const f = await Fixture.start();
+	const [ready, unavailable, later] = ['a', 'b', 'c'].map(letter => letter.repeat(64));
+	const library = f.snapshot.libraries[0];
+	library.snippets = [ready, unavailable, later].map((asset, index) => ({ ...library.snippets[0], id: String(index), content: { assets: [asset] } }));
+	f.assetError = unavailable;
+	f.assetStatus = status;
+	assert.equal((await f.send('sync')).ok, false);
+	assert.deepEqual(f.requests.filter(url => url.includes('/assets/')).map(url => url.split('/').at(-1)), [ready, unavailable]);
+	assert.equal(f.data.offlineCount, 1);
+	assert.equal(f.data.prunedAssetCursor, null);
+	f.assetError = false;
+	f.requests.length = 0;
+	assert.equal((await f.send('sync')).ok, true);
+	assert.deepEqual(f.requests.filter(url => url.includes('/assets/')).map(url => url.split('/').at(-1)), [unavailable, later]);
+	assert.equal(f.data.offlineCount, 3);
+});
+
+for (const type of ['plain_text', 'code']) test(`${type} preparation reads the snippet and usage identity together once`, async () => {
+	const f = await Fixture.start();
+	const item = { id: 'snippet', library_id: 'library', trigger: 'text', revision: 2, content: { type, text: 'Hello' } };
+	f.data.items = [item];
+	f.data.statisticsIdentity = { account: 'account-a', user: 'user-a' };
+	const result = await f.send('prepare', { id: item.id });
+	assert.deepEqual(f.reads.filter(keys => [keys].flat().includes('items')), [['items', 'statisticsIdentity']]);
+	assert.deepEqual(result.value.item, item);
+	assert.deepEqual(result.value.statisticsIdentity, f.data.statisticsIdentity);
+	assert.equal(result.value.rendered.text, 'Hello');
 });
 
 test('AI settings messages cannot use credentials from a different connection', async () => {

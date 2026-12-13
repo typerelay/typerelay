@@ -5,7 +5,6 @@ import { resolveCursor, mergeItems } from './merge.js';
 let origin = 'https://app.typerelay.com';
 const originReady = chrome.storage.local.get('origin').then(data => { origin = data.origin || origin; });
 const client = 'typerelay-browser';
-const usage = new Usage(path => request(path.path, path.options), () => origin);
 const callbackPath = '/oauth/browser-callback';
 const assetPath = id => `/api/v2/assets/${id}`;
 const connectionIdentity = tokens => tokens?.device ? JSON.stringify([origin, tokens.account, tokens.device]) : null;
@@ -23,6 +22,7 @@ const connection = {
 		return result;
 	},
 };
+const usage = new Usage(({ path, options }) => request(path, options), () => origin, connection);
 let bridge;
 let bridgeSequence = 0;
 const bridgeReplies = new Map();
@@ -258,7 +258,7 @@ async function sync(checkAssets = false) {
 					try { image = await request(assetPath(id)); }
 					catch (error) {
 						connection.assert(version);
-						if (error.status === 429 || error.status === 401) throw error;
+						if (error.status !== 404 && error.status !== 410) throw error;
 						failed ??= error;
 						continue;
 					}
@@ -303,17 +303,22 @@ async function render(item, values = {}, preview = false) {
 
 async function prepared(id, values, preview) {
 	const version = connection.version;
-	const { items = [] } = await chrome.storage.local.get('items');
-	const item = items.find(row => row.id === id);
+	const { item, statisticsIdentity } = await connection.write(version, () => preparedItem(id, version));
 	if (!item) throw new Error('Snippet no longer available');
 	const rendered = await render(item, values, preview);
+	connection.assert(version);
+	if (item.content.type === 'plain_text' || item.content.type === 'code') return { item, rendered, statisticsIdentity };
 	return connection.write(version, async () => {
-		const { items = [], statisticsIdentity } = await chrome.storage.local.get(['items', 'statisticsIdentity']);
-		connection.assert(version);
-		const current = items.find(row => row.id === id);
+		const { item: current, statisticsIdentity } = await preparedItem(id, version);
 		if (!current || current.library_id !== item.library_id || current.revision !== item.revision) throw new Error('This snippet changed. Search again.');
 		return { item: current, rendered, statisticsIdentity };
 	});
+}
+
+async function preparedItem(id, version) {
+	const { items = [], statisticsIdentity } = await chrome.storage.local.get(['items', 'statisticsIdentity']);
+	connection.assert(version);
+	return { item: items.find(row => row.id === id), statisticsIdentity };
 }
 
 async function claim() {

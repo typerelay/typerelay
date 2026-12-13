@@ -101,12 +101,28 @@ test('unmatched, modified, repeated and composing Enter pass normally', async ()
 });
 
 test('late preparation cannot steal focus or submit', async () => {
-	const f = await fixture();
+	const f = await fixture({ items: [{ id: 'one', trigger: 'brb', content: { type: 'plain_text' } }], prefix: ';' });
 	try {
 		let finish; f.delay(new Promise(resolve => { finish = resolve; }));
 		const event = f.event('Enter'); f.handlers.keydown(event); await tick();
 		const other = f.dom.window.document.querySelector('input'); other.focus(); finish(); await tick(); await tick();
 		assert.equal(f.editor.value, ';brb'); assert.equal(f.dom.window.document.activeElement, other); assert.equal(event.prevented, true);
+		assert.equal(f.messages.filter(type => type === 'prepare').length, 1);
+	} finally { f.dom.window.close(); }
+});
+
+for (const change of [
+	{ items: { newValue: [{ id: 'one', trigger: 'brb', revision: 2, content: { type: 'plain_text' } }] } },
+	{ tokens: { oldValue: { account: 'old' }, newValue: { account: 'new' } } },
+]) test(`a pending plain text expansion ignores a stale reply after ${Object.keys(change)[0]} changes`, async () => {
+	const f = await fixture({ items: [{ id: 'one', trigger: 'brb', content: { type: 'plain_text' } }], prefix: ';' });
+	try {
+		const release = Promise.withResolvers();f.delay(release.promise);
+		f.handlers.keydown(f.event('Enter'));await tick();
+		f.change(change, 'local');release.resolve();await tick();
+		assert.equal(f.editor.value, change.tokens ? ';brb' : ';brb\n');
+		assert.equal(f.messages.filter(type => type === 'prepare').length, 1);
+		assert.equal(f.messages.includes('usage'), false);
 	} finally { f.dom.window.close(); }
 });
 

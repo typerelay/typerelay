@@ -35,3 +35,13 @@ for (const markup of ['<input>', '<textarea></textarea>']) test(`keyboard matchi
   assert.equal(fixture.editor.value, before.slice(0, -4) + 'Hi-tail');
  } finally { fixture.dom.window.close(); }
 });
+
+for (const type of ['plain_text', 'code']) test(`keyboard expansion prepares ${type} content once`, async () => {
+ const fixture = await keyboardInsertion('<textarea></textarea>', { type, rendered: { text: 'Hi\nthere' } });
+ try {
+  const requests = fixture.sent.filter(message => message.type === 'prepare');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].preview, false);
+  assert.equal(fixture.editor.value, 'Hi\nthere');
+ } finally { fixture.dom.window.close(); }
+});

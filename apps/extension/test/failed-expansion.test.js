@@ -55,6 +55,12 @@ test('an Enter swallowed for an unavailable snippet leaves a single-line input u
 	try { assert.equal(fixture.event.prevented, true); assert.equal(fixture.editor.value, ';brbXXXX'); assert.deepEqual(fixture.commands, []); } finally { fixture.dom.window.close(); }
 });
 
+for (const [type, text] of [['plain_text', 'first\nsecond'], ['code', 'first\r\nsecond']]) test(`${type} multiline without a cursor leaves a single-line input unchanged`, async () => {
+	const prepare = () => ({ ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type } }, rendered: { text, fields: [] } } });
+	const fixture = await abbreviation('<input>', ';brbXYZ', 'Enter', prepare);
+	try { assert.equal(fixture.event.prevented, true); assert.equal(fixture.editor.value, ';brbXYZ'); assert.deepEqual(fixture.commands, []); } finally { fixture.dom.window.close(); }
+});
+
 test('a successful expansion never re-inserts the delimiter', async () => {
 	const fixture = await abbreviation('<textarea></textarea>', ';brbXXXX', ' ', () => ({ ok: true, value: { item: { id: 'one', trigger: 'brb', content: { type: 'plain_text' } }, rendered: { text: 'Hello!', fields: [] } } }));
 	try { assert.equal(fixture.event.prevented, true); assert.equal(fixture.editor.value, 'Hello!XXXX'); assert.deepEqual(fixture.commands, ['insertText']); } finally { fixture.dom.window.close(); }
