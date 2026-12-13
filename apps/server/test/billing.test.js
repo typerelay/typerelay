@@ -737,6 +737,26 @@ test('interrupted invitation sends release their seat without expiring the link 
 	assert.ok(await Member.exists({ account: account._id, user: user._id }));
 });
 
+test('a late delivery acknowledgment cannot reclaim a released seat', async t => {
+	const account = await Account.create({ name: 'Late send', plan: 'pro', billing: { status: 'active', seat_quantity: 2 } });
+	await Member.create({ account: account._id, user: Fixture.owner._id, role: 'owner' });
+	const ctx = await Fixture.context(account);
+	const email = randomUUID() + '@example.test';
+	const started = Promise.withResolvers();
+	const finish = Promise.withResolvers();
+	t.mock.method(AdminSettings, 'send', async (kind, recipient) => {
+		if (recipient === email) { started.resolve(); await finish.promise; }
+	});
+	const late = Team.invite(ctx, email);
+	await started.promise;
+	try {
+		await Ticket.updateOne({ account: account._id, email }, { $set: { 'data.pending_sends.0.until': new Date(Date.now() - 1000) } });
+		await Team.invite(ctx, randomUUID() + '@example.test');
+	} finally { finish.resolve(); await late; }
+	assert.equal((await Billing.usage(account._id)).invitations, 1);
+	assert.equal((await Team.list(ctx)).invitations.find(row => row.email === email).delivery_unconfirmed, true);
+});
+
 test('a failed invitation and concurrent resends share one usable seat reservation', async t => {
 	const account = await Account.create({ name: 'Resend', plan: 'pro', billing: { status: 'active', seat_quantity: 2 } });
 	await Member.create({ account: account._id, user: Fixture.owner._id, role: 'owner' });

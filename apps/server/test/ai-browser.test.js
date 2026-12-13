@@ -381,14 +381,14 @@ test('regenerating a draft preserves edits and discard remains unavailable durin
 		assert.equal(draft.value, 'Reviewed original draft');
 		pauseSettings = true;
 		const pending = fixture.client.click({ target: apply });
-		assert.equal(discard.disabled, true);
+		assert.equal(discard.disabled, true); assert.equal(draft.readOnly, true);
 		await fixture.client.click({ target: discard });
 		assert.equal(root.querySelector('[data-ai-proposal]').hidden, false);
 		applying.resolve({ status: BrowserFixture.status });
 		await pending;
 		assert.equal(form.querySelector('#replace').value, 'Reviewed original draft');
 		assert.equal(form.querySelector('#snippet-title').value, 'First proposal');
-		assert.equal(discard.disabled, false);
+		assert.equal(discard.disabled, false); assert.equal(draft.readOnly, false);
 		assert.deepEqual(fixture.errors, []);
 	} finally { fixture.dom.window.close(); }
 });

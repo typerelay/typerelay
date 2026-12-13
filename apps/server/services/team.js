@@ -62,7 +62,8 @@ export class Team {
 			if (claim) await Ticket.updateOne({ _id: invitation, 'data.pending_sends.id': claim }, { $pull: { 'data.pending_sends': { id: claim } } });
 			throw error;
 		}
-		if (claim) await Ticket.updateOne({ _id: invitation }, { $unset: { 'data.pending_sends': '' } });
+		// A late acknowledgment cannot reclaim a seat that another invitation may now hold.
+		if (claim) await Ticket.updateOne({ _id: invitation, 'data.pending_sends': { $elemMatch: { id: claim, until: { $gt: new Date() } } } }, { $unset: { 'data.pending_sends': '' } });
 		return { invited: email, invitation: String(invitation) };
 	}
 	static async add(ctx, body) {

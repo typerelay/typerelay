@@ -205,7 +205,7 @@ export class AiClient {
 			const attached = () => root.isConnected && this.identity() === identity && this.bindings.get(root) === binding && binding.job === job;
 			const current = () => attached() && !job.signal.aborted;
 			const discard = root.querySelector('[data-ai-discard]');
-			if (apply) { binding.applying = true; discard.disabled = true; this.update(); }
+			if (apply) { binding.applying = true; draft.readOnly = discard.disabled = true; this.update(); }
 			try {
 				await this.ready('authoring', job.signal, current);
 				if (!current()) return;
@@ -236,7 +236,7 @@ export class AiClient {
 				if (current()) throw error;
 			} finally {
 				this.jobs.delete(job);
-				if (apply) { binding.applying = false; discard.disabled = false; }
+				if (apply) { binding.applying = false; draft.readOnly = discard.disabled = false; }
 			}
 		});
 	}

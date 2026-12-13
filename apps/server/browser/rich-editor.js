@@ -240,6 +240,7 @@ export class RichEditor {
 	}
 	toggleSource() {
 		this.visualVersion++;
+		this.pending.clear();
 		this.source = !this.source;
 		if (this.source) this.field.value = this.serializeMarkdown();
 		else this.editor.commands.setContent(this.prepareMarkdown(this.field.value), { contentType: 'markdown' });

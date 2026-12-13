@@ -142,8 +142,11 @@ test('TipTap rich editor round-trips GFM, raw HTML, asset images and source mode
 		await overlapping;
 		assert.equal(editor.content(), 'Replnew ace this');
 
-		const beforeSource = editor.files([pasted]);
+		editor.host.dispatchEvent(paste);
+		const beforeSource = Promise.all(editor.pending);
+		assert.equal(editor.pending.size, 1);
 		editor.toggleSource(); field.value = '**Keep Markdown edits**'; editor.toggleSource();
+		assert.equal(editor.pending.size, 0);
 		finishUpload({ id: 'b'.repeat(64) });
 		await beforeSource;
 		assert.equal(editor.content(), '**Keep Markdown edits**');

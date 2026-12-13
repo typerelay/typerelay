@@ -348,7 +348,12 @@ export class MobileApp {
      replacements.set(source, `typerelay-asset:${asset.id}`);
     }
     entry.replace = images.rewrite(replacements);
-    if (MobileApp.richView && entry.replace !== MobileApp.richView.content()) { MobileApp.richView.editor.commands.setContent(entry.replace, { contentType: 'markdown' }); await MobileApp.persistDraft(); }
+    if (MobileApp.richView && entry.replace !== MobileApp.richView.content()) {
+     if (MobileApp.richView.source) MobileApp.input('replace').value = entry.replace;
+     else MobileApp.richView.editor.commands.setContent(entry.replace, { contentType: 'markdown' });
+     MobileApp.editorDirty = true;
+     await MobileApp.persistDraft();
+    }
    }
    await Native.call('save', { ...MobileApp.editing, entry }); await MobileApp.clearDraft();
   } finally { editor.inert = false; MobileApp.editorSaving = false; }

@@ -24,9 +24,9 @@ export class TemplateEditor {
 				if (rich && this.client.richView && !this.client.richView.source) this.client.richView.insertText(token, keypress); else { area.setRangeText(rich && keypress ? '\n\n' + token + '\n\n' : token, area.selectionStart, area.selectionEnd, 'end'); area.focus(); area.dispatchEvent(new Event('input', { bubbles: true })); }
 			};
 		}
-		if (!root.hidden) this.preview();
+		if (!root.hidden) this.preview(); else this.sequence++;
 	}
-	async content() { if (document.querySelector('#snippet-type').value === 'rich_text') { const result = await RichTextRuntime.render({ markdown: this.client.richView?.content() || this.area.value, variables: this.variables }, {}, true); this.variables = result.variables; return { variables: result.variables }; } return (await TemplateRuntime.render({ text: this.area.value, variables: this.variables }, {}, true)).template; }
+	async content() { if (document.querySelector('#snippet-type').value === 'rich_text') { const result = await RichTextRuntime.render({ markdown: this.client.richView?.content() || this.area.value, variables: this.variables }, {}, true); return { variables: result.variables }; } return (await TemplateRuntime.render({ text: this.area.value, variables: this.variables }, {}, true)).template; }
 	schedule() { clearTimeout(this.timer); this.timer = setTimeout(() => this.preview(), 150); }
 	async preview() {
 		clearTimeout(this.timer);
@@ -35,7 +35,7 @@ export class TemplateEditor {
 		try {
 			const rich = document.querySelector('#snippet-type').value === 'rich_text';
 			const source = rich ? this.client.richView?.content() || this.area.value : this.area.value;
-			if (!rich && this.original?.type === 'plain_text' && source === this.original.text) {
+			if (!source || (!rich && this.original?.type === 'plain_text' && source === this.original.text)) {
 				this.variables = {}; this.names = '';
 				document.querySelector('#variable-definitions').replaceChildren();
 				document.querySelector('#template-preview').hidden = true;
@@ -43,7 +43,6 @@ export class TemplateEditor {
 				document.querySelector('#template-error').textContent = '';
 				return;
 			}
-			if (!source) { document.querySelector('#template-preview').hidden = true; document.querySelector('#template-preview').textContent = ''; document.querySelector('#template-error').textContent = ''; return; }
 			const result = rich ? await RichTextRuntime.render({ markdown: source, variables: this.variables }, {}, true) : await TemplateRuntime.render({ text: source, variables: this.variables }, {}, true);
 			if (sequence !== this.sequence || !this.area.isConnected) return;
 			this.variables = rich ? result.variables : result.template.variables;

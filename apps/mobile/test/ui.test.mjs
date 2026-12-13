@@ -518,6 +518,24 @@ test('saving a mobile rich snippet caches the image and preserves the same URL i
   app.remoteImage = async (path, request) => { assert.equal(request.url, url); return { id: 'asset' }; };
   await app.save();
   assert.deepEqual(calls, [prefix + '![Tree](typerelay-asset:asset)']);
+  const area = { value: markdown };
+  const input = app.input;
+  app.input = id => id === 'replace' ? area : input(id);
+  app.richView = { pending: [], source: true, content: () => area.value };
+  app.editing = { operation_id: 'draft-save' };
+  app.editorDirty = true;
+  let draft;
+  dom.window.Native.call = async (action, request) => {
+   if (action === 'draft') draft = request.draft;
+   if (action === 'save') {
+    assert.equal(request.entry.replace, calls[0]);
+    assert.equal(draft.fields.replace, request.entry.replace);
+    assert.equal(draft.editing.operation_id, request.operation_id);
+    throw Error('Lost reply');
+   }
+  };
+  await assert.rejects(app.save(), /Lost reply/);
+  assert.equal(area.value, calls[0]);
  } finally { dom.window.close(); }
 });
 
@@ -527,7 +545,9 @@ test('open conflicts show link targets and reconcile new, pending and resolved c
   dom.window.reviewConflict = pug.compileFile(fileURLToPath(new URL('../views/ajax/review-conflict.pug', import.meta.url)));
   const content = host => ({ content: { type: 'rich_text', text: 'Site', markdown: '[Site](https://' + host + '/)<script>unsafe</script>' } });
   const first = { _id: 'one', library: 'library', base_revision: 1, local: content('mine.test'), server: content('theirs.test') };
-  const second = { _id: 'two', library: 'library', base_revision: 2 };
+  const second = { _id: 'two', library: 'library', base_revision: 2,
+   local: { title: 'Same', trigger: 'short', content: { type: 'code', text: 'Hello', language: 'python' } },
+   server: { title: 'Same', trigger: 'long', content: { type: 'template', text: 'Hello', variables: { name: { default: '<script>test</script>' } } } } };
   state.conflicts = [first]; state.libraries = [];
   await app.showReview('conflicts');
   const body = document.querySelector('[data-review-conflicts]');
@@ -539,6 +559,9 @@ test('open conflicts show link targets and reconcile new, pending and resolved c
   button.focus(); button.dataset.operation = 'retry';
   review([second, first]); review([second, first]);
   assert.equal(body.querySelectorAll('article').length, 2);
+  const added = body.querySelector('[data-review-conflict="two"]');
+  for (const label of ['Abbreviation: short', 'Abbreviation: long', 'Type: Code', 'Language: python', 'Type: Template', '<script>test</script>']) assert.ok(added.textContent.includes(label));
+  assert.equal(added.querySelector('script'), null);
   assert.equal(document.activeElement, button); assert.equal(button.dataset.operation, 'retry');
   let job; const calls = [];
   app.busy = (_, operation) => { job = operation(); }; app.load = app.sync = async () => {};
@@ -910,8 +933,9 @@ test('the mobile Image dialog preserves the editor on insert and cancellation', 
   const inserted = [];
   const { RichEditor } = await import('../../server/browser/rich-editor.js');
   dom.window.RichEditor = class {
-   constructor(field, host, toolbar, options) { this.options = options; }
-   editor = { commands: { focus() {} }, chain: () => ({ focus() { return this; }, setImage(data) { inserted.push(data); return this; }, run() {} }) };
+   constructor(field, host, toolbar, options) { this.host = host; this.options = options; }
+   editor = { commands: { focus() {} } };
+   visualCurrent = RichEditor.prototype.visualCurrent;
   };
   dom.window.RichEditor.prototype.image = dom.window.eval('({' + RichEditor.prototype.image.toString() + '}).image');
   const configure = source.slice(source.indexOf(' static configureEditor()'), source.indexOf(' static async remoteImage('));
@@ -920,7 +944,8 @@ test('the mobile Image dialog preserves the editor on insert and cancellation', 
   const app = dom.window.MobileApp;
   app.configureEditor();
   const view = app.richView;
-  const insert = view.image(); await new Promise(resolve => setImmediate(resolve));
+  const openImage = () => view.image(image => inserted.push(image.attrs));
+  const insert = openImage(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(editor.classList.contains('show'), false); assert.equal(image.classList.contains('show'), true);
   assert.equal(editor.dataset.preserveEditor, undefined);
   document.getElementById('rich-image-url').value = 'https://example.test/photo.png';
@@ -929,11 +954,11 @@ test('the mobile Image dialog preserves the editor on insert and cancellation', 
   assert.equal(inserted.length, 1); assert.equal(inserted[0].src, 'typerelay-asset:photo'); assert.equal(inserted[0].alt, 'Photo');
   const pending = Promise.withResolvers();
   app.remoteImage = () => pending.promise;
-  const cancel = view.image(); await new Promise(resolve => setImmediate(resolve));
+  const cancel = openImage(); await new Promise(resolve => setImmediate(resolve));
   document.getElementById('rich-image-url').value = 'https://example.test/stale.png';
   form.requestSubmit(); modal(image).hide(); await cancel;
   assert.equal(inserted.length, 1); assert.equal(editor.classList.contains('show'), true);
-  const upload = view.image(); await new Promise(resolve => setImmediate(resolve));
+  const upload = openImage(); await new Promise(resolve => setImmediate(resolve));
   pending.resolve({ id: 'stale' }); await new Promise(resolve => setImmediate(resolve));
   assert.equal(image.classList.contains('show'), true);
   dom.window.Native = { call: async (action, data) => { assert.equal(action, 'asset_import'); assert.equal(data.base64, 'AQID'); return { id: 'local' }; } };
