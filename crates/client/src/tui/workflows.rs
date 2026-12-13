@@ -41,12 +41,12 @@ impl Workflow {
 impl App {
     pub(super) fn refresh_draft(&mut self) -> Result<()> {
         self.check_identity()?;
-        self.refresh_saved_draft()
+        if self.draft_record.is_none() { return Ok(()); }
+        self.refresh_saved_draft(&Database::open(&self.store.directory)?)
     }
-    fn refresh_saved_draft(&mut self) -> Result<()> {
-        let Some(previous)=self.draft_record.clone() else{return Ok(());};
-        let db=Database::open(&self.store.directory)?;
-        if let Some(stored)=db.drafts(&self.identity)?.into_iter().find(|row|row.id==previous.id) {
+    fn refresh_saved_draft(&mut self, db: &Database) -> Result<()> {
+        let Some(previous)=&self.draft_record else{return Ok(());};
+        if let Some(stored)=db.draft(&self.identity,&previous.id)? {
             anyhow::ensure!(stored.entry==previous.entry && stored.updated_at==previous.updated_at,"Draft changed outside this terminal; reload it");
             if let Some(file) = &mut self.file {
                 anyhow::ensure!(file.id == previous.file.id && self.editing.and_then(|index| file.ids.get(index)) == previous.file.ids.first(), "Draft belongs to another snippet. Reopen Drafts");
@@ -61,19 +61,20 @@ impl App {
         }
         Ok(())
     }
-    pub(super) fn verify_draft(&self, draft: &Draft) -> Result<()> { self.check_identity()?;anyhow::ensure!(Database::open(&self.store.directory)?.drafts(&self.identity)?.iter().any(|row|serde_json::to_value(row).ok()==serde_json::to_value(draft).ok()),"Draft changed or was removed; reload Drafts");Ok(()) }
+    pub(super) fn verify_draft(&self, draft: &Draft) -> Result<()> { self.check_identity()?;anyhow::ensure!(Database::open(&self.store.directory)?.draft(&self.identity,&draft.id)?.is_some_and(|row|serde_json::to_value(row).ok()==serde_json::to_value(draft).ok()),"Draft changed or was removed; reload Drafts");Ok(()) }
     pub(super) fn check_identity(&self) -> Result<()> { anyhow::ensure!(Draft::identity(self.settings.config_dir())?==self.identity,"Connection changed in another session. Quit and reopen; drafts remain isolated by account and server");Ok(()) }
     pub(crate) fn persist_draft(&mut self, force: bool) -> Result<()> {
         if !matches!(self.effective_screen(),Screen::Edit|Screen::Image) || self.file.is_none() || (!force && !self.dirty() && self.draft_record.is_none()) { return Ok(()); }
         if !self.quit {self.check_identity()?;}
-        self.refresh_saved_draft()?;
+        let db=Database::open(&self.store.directory)?;
+        self.refresh_saved_draft(&db)?;
         if self.file.is_none(){return Ok(());}
         let entry=self.draft();
         if self.draft_record.as_ref().is_some_and(|draft|draft.entry==entry&&draft.destination==self.move_destination&&draft.destination_audience==self.move_audience) { return Ok(()); }
         let mut draft=self.draft_record.clone().unwrap_or_else(||Draft::new(self.file.as_ref().unwrap(),self.editing,entry.clone(),self.move_destination.clone()));
         if self.draft_lock.is_none() { self.draft_lock=Some(Draft::claim(&self.store.directory,&draft.id)?); }
         draft.entry=entry;draft.destination=self.move_destination.clone();draft.destination_audience=self.move_audience.clone();draft.updated_at=chrono::Utc::now().to_rfc3339();
-        Database::open(&self.store.directory)?.put_draft(&self.identity,&draft,self.draft_record.as_ref())?;
+        db.put_draft(&self.identity,&draft,self.draft_record.as_ref())?;
         self.draft_record=Some(draft);
         Ok(())
     }
@@ -121,7 +122,7 @@ impl App {
     }
     pub(super) fn resume_draft(&mut self, draft: Draft) -> Result<()> {
         self.ensure_idle()?;self.check_identity()?;let lock=Draft::claim(&self.store.directory,&draft.id)?;
-        anyhow::ensure!(Database::open(&self.store.directory)?.drafts(&self.identity)?.iter().any(|row|row.id==draft.id&&row.updated_at==draft.updated_at),"Draft changed; reopen Drafts");
+        anyhow::ensure!(Database::open(&self.store.directory)?.draft(&self.identity,&draft.id)?.is_some_and(|row|row.updated_at==draft.updated_at),"Draft changed; reopen Drafts");
         self.file=Some(draft.file.clone());self.editing=(!draft.file.ids.is_empty()).then_some(0);self.original_entry=draft.file.entries.first().cloned();
         self.title=Self::text(&draft.entry.title);self.trigger=Self::text(&draft.entry.trigger);self.expansion=Self::text(&draft.entry.replace);self.language=draft.entry.language.clone();self.variables=draft.entry.variables.clone();self.code=draft.entry.kind=="code";self.rich=draft.entry.kind=="rich_text";self.template=draft.entry.kind=="template";self.rich_preview=false;self.move_destination=draft.destination.clone();self.move_audience=draft.destination_audience.clone();self.editor_focus=1;self.screen=Screen::Edit;self.workflow=None;self.draft_record=Some(draft);self.draft_lock=Some(lock);self.writing_undo.clear();self.message("Draft resumed. Commands: save as new, destination, code settings, or export.",false);Ok(())
     }
@@ -405,6 +406,27 @@ mod tests {
         row["data"]["item"]["value"] = Value::Null;
         assert_eq!(Database::recovered_entry(&row).unwrap().replace,"Original");
         assert!(!Database::recovery_has_assets(&row));
+    }
+    #[test]
+    fn persisting_one_edit_does_not_decode_unrelated_drafts_or_snippets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let file = db.import("Local","matches: [{replace: Original}, {replace: Other}]").unwrap();
+        app.file = Some(file.clone());
+        app.screen = Screen::Browse;
+        app.snippets_state.select(Some(0));
+        app.edit(false).unwrap();
+        app.expansion = App::text("First");
+        app.persist_draft(true).unwrap();
+        db.connection.execute("INSERT INTO tui_drafts VALUES('unrelated','null','{}')", []).unwrap();
+        db.connection.execute("UPDATE snippets SET data='broken' WHERE id=?1", [&file.ids[1]]).unwrap();
+        app.expansion = App::text("Second");
+        app.persist_draft(true).unwrap();
+        let draft = app.draft_record.as_ref().unwrap();
+        app.verify_draft(draft).unwrap();
+        assert_eq!(db.draft(&Value::Null,&draft.id).unwrap().unwrap().entry.replace, "Second");
+        assert!(db.draft(&json!({"user":"other"}),&draft.id).unwrap().is_none());
     }
     #[test]
     fn restart_gates_navigation_and_quit_preserves_until_save() {
