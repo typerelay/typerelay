@@ -37,41 +37,38 @@ pub fn remote_session()->bool {unsafe{GetSystemMetrics(SM_REMOTESESSION)!=0}}
 pub fn insert(target:&Target,erase:usize,stroke:Stroke,current:impl Fn()->bool)->Result<()> {
     fn key(key:VIRTUAL_KEY,up:bool)->INPUT{INPUT{r#type:INPUT_KEYBOARD,Anonymous:INPUT_0{ki:KEYBDINPUT{wVk:key,dwFlags:if up{KEYEVENTF_KEYUP}else{Default::default()},dwExtraInfo:TYPERELAY_EVENT_MARKER,..Default::default()}}}}
     fn send(input:&[INPUT])->Result<()>{let sent=unsafe{SendInput(input,std::mem::size_of::<INPUT>() as i32)};ensure!(sent as usize==input.len(),"Windows rejected native input");Ok(())}
-    ensure!(current()&&target.focused()?,"Original window or input changed; remaining actions cancelled");
-    if erase>0 {
-        let mut removal=Vec::with_capacity(erase*2);
-        for _ in 0..erase {removal.extend([key(VK_BACK,false),key(VK_BACK,true)]);}
-        send(&removal)?;
-        std::thread::sleep(Duration::from_millis(30));
-        ensure!(current()&&target.focused()?,"Original window or input changed; remaining actions cancelled");
-    }
+    // SendInput keeps this sequence together even if typing resumes during replacement.
+    let mut input = Vec::with_capacity(erase * 2 + 4);
+    for _ in 0..erase { input.extend([key(VK_BACK,false),key(VK_BACK,true)]); }
     match stroke {
-        Stroke::Paste=>send(&[key(VK_CONTROL,false),key(VK_V,false),key(VK_V,true),key(VK_CONTROL,true)]),
-        Stroke::Enter | Stroke::Tab=>{
-            let code=if stroke==Stroke::Tab {VK_TAB} else {VK_RETURN};
-            send(&[key(code,false),key(code,true)])
+        Stroke::Paste => input.extend([key(VK_CONTROL,false),key(VK_V,false),key(VK_V,true),key(VK_CONTROL,true)]),
+        Stroke::Enter | Stroke::Tab => {
+            let code = if stroke == Stroke::Tab { VK_TAB } else { VK_RETURN };
+            input.extend([key(code,false),key(code,true)]);
         },
     }
+    ensure!(target.focused()? && current(), "Original window or input changed; remaining actions cancelled");
+    send(&input)
 }
 pub fn fallback_allowed()->bool { unsafe { let window=GetForegroundWindow();let mut pid=0;GetWindowThreadProcessId(window,Some(&mut pid));let mut class=[0u16;256];let length=GetClassNameW(window,&mut class);pid==std::process::id() || ["Shell_TrayWnd","NotifyIconOverflowWindow","#32768"].contains(&String::from_utf16_lossy(&class[..length as usize]).as_str()) } }
 pub fn open_url(url:&str)->Result<()> { std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler",url]).spawn().context("Could not open link")?;Ok(()) }
 pub fn open_tui()->Result<()> { let executable=std::env::current_exe()?.with_file_name("typerelay-tui.exe");ensure!(executable.is_file(),"TypeRelay TUI is missing from this installation");std::process::Command::new(executable).spawn().context("Could not open TypeRelay TUI")?;Ok(()) }
 
 pub struct ExpansionRequest { pub target:Target, pub expansion:Expansion, pub released:Receiver<()>,pub confirm_enter:bool,pub cancelled:Arc<std::sync::atomic::AtomicBool>, pub restore_space:bool }
-struct HookState { reloads:Watcher<(Option<typerelay_core::Snapshot>,Option<String>)>, engine:Engine, target:Option<Target>, sender:SyncSender<ExpansionRequest>, suppress_delimiter:Option<((u32,u32,bool),SyncSender<()>)>, pending:Option<Arc<std::sync::atomic::AtomicBool>>, suppress_right:bool, right_forwarded:bool, enter_forwarded:std::collections::BTreeSet<(u32,bool)> }
+struct HookState { reloads:Watcher<(Option<typerelay_core::Snapshot>,Option<String>)>, engine:Engine, target:Option<Target>, sender:SyncSender<ExpansionRequest>, delimiter:Option<((u32,u32,bool),SyncSender<()>,bool)>, pending:Option<Arc<std::sync::atomic::AtomicBool>>, suppress_right:bool, right_forwarded:bool, enter_forwarded:std::collections::BTreeSet<(u32,bool)> }
 thread_local! { static HOOK_STATE:RefCell<Option<HookState>>=const{RefCell::new(None)}; }
 impl HookState {
     fn new(directory:PathBuf,settings_path:PathBuf,sender:SyncSender<ExpansionRequest>)->Result<Self>{let store=DatabaseSnapshot::open(&directory)?;let settings=SettingsStore::open(settings_path)?;let mut engine=Engine::new(store.snapshot.clone());engine.set_prefix(&settings.settings.trigger_prefix).map_err(anyhow::Error::msg)?;
         // SQLite snapshot rebuilds and settings file reads stay off the hook thread; the timer only drains this channel.
         let reloads=store.watch_settings(settings);
-        Ok(Self{reloads,engine,target:None,sender,suppress_delimiter:None,pending:None,suppress_right:false,right_forwarded:false,enter_forwarded:Default::default()})}
+        Ok(Self{reloads,engine,target:None,sender,delimiter:None,pending:None,suppress_right:false,right_forwarded:false,enter_forwarded:Default::default()})}
     fn input(vk:u32,scan:u32)->Input {match vk{0x08=>Input::Backspace,0x2e=>Input::Delete,0x25=>Input::Left,0x27=>Input::Right,0x20=>Input::Space,0x0d=>Input::Enter,_=>unsafe{let window=GetForegroundWindow();let thread=GetWindowThreadProcessId(window,None);let layout=GetKeyboardLayout(thread);let mut state=[0u8;256];if GetKeyboardState(&mut state).is_err(){return Input::Cancel;}
         for modifier in [0x10usize,0x11,0x12]{state[modifier]=(state[modifier]&1)|if GetAsyncKeyState(modifier as i32)<0{0x80}else{0};}if let Some(key)=state.get_mut(vk as usize){*key|=0x80;}let mut buffer=[0u16;8];let length=ToUnicodeEx(vk,scan,&state,&mut buffer,5,Some(layout));if length<=0{return Input::Cancel;}let Ok(value)=String::from_utf16(&buffer[..usize::try_from(length).unwrap_or_default().min(buffer.len())])else{return Input::Cancel;};let mut characters=value.chars();let Some(character)=characters.next()else{return Input::Cancel;};if characters.next().is_some(){Input::Cancel}else{Input::Character(character)}}}}
     fn modified()->bool {unsafe{let control=GetAsyncKeyState(VK_CONTROL.0 as i32)<0;let alt=GetAsyncKeyState(VK_MENU.0 as i32)<0;[VK_LWIN,VK_RWIN,VK_SHIFT].iter().any(|key|GetAsyncKeyState(key.0 as i32)<0)||control!=alt}}
     fn key(&mut self,vk:u32,scan:u32,extended:bool,down:bool)->bool {
         let physical=(vk,scan,extended);
-        if !down {if vk==0x0d{self.enter_forwarded.remove(&(scan,extended));}if vk==0x27{if self.suppress_right{self.suppress_right=false;return true;}self.right_forwarded=false;}if self.suppress_delimiter.as_ref().is_some_and(|(key,_)|*key==physical)&&let Some((_,released))=self.suppress_delimiter.take(){let _=released.try_send(());return true;}return false;}
-        if self.suppress_delimiter.as_ref().is_some_and(|(key,_)|*key==physical){return true;}
+        if !down {if vk==0x0d{self.enter_forwarded.remove(&(scan,extended));}if vk==0x27{if self.suppress_right{self.suppress_right=false;return true;}self.right_forwarded=false;}if self.delimiter.as_ref().is_some_and(|(key,_,_)|*key==physical)&&let Some((_,released,suppress))=self.delimiter.take(){let _=released.try_send(());return suppress;}return false;}
+        if self.delimiter.as_ref().is_some_and(|(key,_,_)|*key==physical){return true;}
         if vk==0x0d&&!self.enter_forwarded.insert((scan,extended)){return false;}
         if let Some(pending)=&self.pending{pending.store(true,std::sync::atomic::Ordering::SeqCst);}
         let repeated_right=vk==0x27&&self.right_forwarded;
@@ -85,8 +82,18 @@ impl HookState {
         let result=if repeated_right{self.engine.feed_repeated_event(input)}else{self.engine.feed_event(input)};
         let matched_enter=matches!(input,Input::Enter)&&matches!(result,FeedResult::Expand(_));
         if matches!(result,FeedResult::Suppress){self.right_forwarded=false;self.suppress_right=true;return true;}
-        if let FeedResult::Expand(expansion)=result&&let Some(target)=self.target.take()&&target.focused().ok()==Some(true){let (release,released)=sync_channel(1);let cancelled=Arc::new(std::sync::atomic::AtomicBool::new(false));self.pending=Some(cancelled.clone());if self.sender.try_send(ExpansionRequest{target,expansion,released,confirm_enter:matches!(input,Input::Enter),cancelled,restore_space:matches!(input,Input::Space)}).is_ok()||matches!(input,Input::Enter){self.suppress_delimiter=Some((physical,release));return true;}}
-        if matched_enter {let (release,_)=sync_channel(1);self.suppress_delimiter=Some((physical,release));return true;}
+        if let FeedResult::Expand(expansion) = result && let Some(target) = self.target.take() && target.focused().ok() == Some(true) {
+            let (release,released) = sync_channel(1);
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.pending = Some(cancelled.clone());
+            // Forward plain Space so cancellation leaves the original input intact. Suppress auto-repeat until release.
+            let suppress = matched_enter || expansion.template.is_some();
+            if self.sender.try_send(ExpansionRequest { target, expansion, released, confirm_enter: matched_enter, cancelled, restore_space: suppress && !matched_enter }).is_ok() || matched_enter {
+                self.delimiter = Some((physical,release,suppress));
+                return suppress;
+            }
+        }
+        if matched_enter {let (release,_)=sync_channel(1);self.delimiter=Some((physical,release,true));return true;}
         if matches!(input,Input::Cancel|Input::Space|Input::Enter){self.target=None;}
         false
     }
@@ -253,7 +260,23 @@ mod observation_tests {
     #[test]
     fn held_right_from_suppressed_boundary_forwards_down_and_release(){let directory=tempfile::tempdir().unwrap();let (sender,_)=std::sync::mpsc::sync_channel(1);let mut state=HookState::new(directory.path().join("snippets"),directory.path().join("settings.yml"),sender).unwrap();state.engine=typerelay_core::Engine::new(typerelay_core::Snapshot::new(vec![typerelay_core::Snippet{trigger:"apr".into(),replacement:"Corrected".into()}]).unwrap());for c in ";apr".chars(){state.engine.feed(typerelay_core::Input::Character(c));}state.suppress_right=true;assert!(!state.key(0x27,0x4d,true,true));assert!(!state.suppress_right);assert!(state.right_forwarded);assert!(!state.key(0x27,0x4d,true,false));assert!(!state.right_forwarded);assert!(state.engine.feed(typerelay_core::Input::Space).is_none());}
     #[test]
-    fn matching_delimiter_release_uses_physical_identity(){let directory=tempfile::tempdir().unwrap();let (sender,_)=std::sync::mpsc::sync_channel(1);let mut state=HookState::new(directory.path().join("snippets"),directory.path().join("settings.json"),sender).unwrap();let (release,released)=std::sync::mpsc::sync_channel(1);state.suppress_delimiter=Some(((0x0d,0x1c,false),release));assert!(state.key(0x0d,0x1c,false,true));assert!(!state.key(0x0d,0x1c,true,false));assert!(released.try_recv().is_err());assert!(state.key(0x0d,0x1c,false,false));assert!(released.try_recv().is_ok());assert!(matches!(HookState::input(0x0d,0x1c),typerelay_core::Input::Enter));}
+    fn forwarded_space_suppresses_only_repeats_and_next_key_cancels() {
+        let directory = tempfile::tempdir().unwrap();
+        let (sender,_) = std::sync::mpsc::sync_channel(1);
+        let mut state = HookState::new(directory.path().join("snippets"),directory.path().join("settings.json"),sender).unwrap();
+        let (release,released) = std::sync::mpsc::sync_channel(1);
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.pending = Some(pending.clone());
+        state.delimiter = Some(((0x20,0x39,false),release,false));
+        assert!(state.key(0x20,0x39,false,true));
+        assert!(!state.key(0x20,0x39,false,false));
+        assert!(released.try_recv().is_ok());
+        assert!(!pending.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.key(0x58,0x2d,false,true));
+        assert!(pending.load(std::sync::atomic::Ordering::SeqCst));
+    }
+    #[test]
+    fn matching_delimiter_release_uses_physical_identity(){let directory=tempfile::tempdir().unwrap();let (sender,_)=std::sync::mpsc::sync_channel(1);let mut state=HookState::new(directory.path().join("snippets"),directory.path().join("settings.json"),sender).unwrap();let (release,released)=std::sync::mpsc::sync_channel(1);state.delimiter=Some(((0x0d,0x1c,false),release,true));assert!(state.key(0x0d,0x1c,false,true));assert!(!state.key(0x0d,0x1c,true,false));assert!(released.try_recv().is_err());assert!(state.key(0x0d,0x1c,false,false));assert!(released.try_recv().is_ok());assert!(matches!(HookState::input(0x0d,0x1c),typerelay_core::Input::Enter));}
 
     use windows::Win32::UI::{Input::KeyboardAndMouse::HKL,TextServices::{TF_INPUTPROCESSORPROFILE,TF_PROFILETYPE_INPUTPROCESSOR,TF_PROFILETYPE_KEYBOARDLAYOUT}};
     #[test]
