@@ -468,6 +468,26 @@ impl Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn read_request(stream: impl Read) -> std::io::Result<(String, Vec<u8>)> {
+        use std::io::BufRead;
+        let mut request = std::io::BufReader::new(stream);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            if request.read_line(&mut headers)? == 0 { return Err(ErrorKind::UnexpectedEof.into()); }
+        }
+        let size = headers.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse().unwrap())).unwrap_or(0);
+        let mut body = vec![0; size];
+        request.read_exact(&mut body)?;
+        Ok((headers, body))
+    }
+
+    #[test]
+    fn mock_server_rejects_truncated_requests() {
+        for request in ["", "GET / HTTP/1.1\r\n", "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nab"] {
+            assert_eq!(read_request(request.as_bytes()).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        }
+    }
+
     #[test]
     fn legacy_image_sources_fit_the_servers_remaining_capacity() {
         let mut local = vec![json!("ftp://images.test/a"), json!("https://"), json!(format!("https://images.test/{}", "a".repeat(2048)))];
@@ -501,15 +521,8 @@ mod tests {
         let worker = std::thread::spawn(move || {
             for index in 0..7 {
                 let (mut stream, _) = listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut reader = std::io::BufReader::new(&mut stream);
-                let mut line = String::new(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-                let path = line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-                let mut length = 0; loop {
-                    line.clear(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-                    if line == "\r\n" { break; }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") { length = value.trim().parse().unwrap(); }
-                }
-                let mut body = vec![0;length]; reader.read_exact(&mut body).unwrap();
+                let (headers, body) = read_request(&stream).unwrap();
+                let path = headers.lines().next().unwrap().split_whitespace().take(2).collect::<Vec<_>>().join(" ");
                 let (status, response) = match index {
                     0 | 4 | 6 => { assert!(path.starts_with("GET /api/v2/sync?")); ("200 OK", json!({"protocol":6,"cursor":remote["revision"],"libraries":[remote],"accessible":[id],"assets":[],"conflicts":[]})) },
                     1 | 5 => {
@@ -560,15 +573,8 @@ mod tests {
         let worker = std::thread::spawn(move || {
             for index in 0..8 {
                 let (mut stream, _) = listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut reader = std::io::BufReader::new(&mut stream);
-                let mut line = String::new(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-                let path = line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-                let mut length = 0; loop {
-                    line.clear(); std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-                    if line == "\r\n" { break; }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") { length = value.trim().parse().unwrap(); }
-                }
-                let mut body = vec![0;length]; reader.read_exact(&mut body).unwrap();
+                let (headers, body) = read_request(&stream).unwrap();
+                let path = headers.lines().next().unwrap().split_whitespace().take(2).collect::<Vec<_>>().join(" ");
                 let result = match index {
                     0 | 2 | 3 | 7 => { assert!(path.starts_with("GET /api/v2/sync?")); json!({"protocol":6,"cursor":remote["revision"],"libraries":[remote],"accessible":[id],"assets":[],"conflicts":[]}) },
                     1 | 6 => {
@@ -935,7 +941,6 @@ mod tests {
     }
     #[test]
     fn merged_markdown_uploads_new_images_before_resolving_and_retries_after_failure() {
-        use std::io::BufRead;
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("snippets");
         let sync = Sync::new(root.path().into(),directory.clone()).unwrap();
@@ -952,12 +957,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             for step in 0..6 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = std::io::BufReader::new(&stream);
-                let mut headers = String::new();
-                while !headers.ends_with("\r\n\r\n") { assert!(request.read_line(&mut headers).unwrap() > 0); }
-                let size = headers.to_lowercase().lines().find_map(|line| line.strip_prefix("content-length: ").and_then(|n| n.parse().ok())).unwrap_or(0);
-                let mut body = vec![0; size];
-                request.read_exact(&mut body).unwrap();
+                let (headers, body) = read_request(&stream).unwrap();
                 let response = match step {
                     0 | 2 => {
                         assert!(headers.starts_with("POST /api/v2/assets/presence "));
