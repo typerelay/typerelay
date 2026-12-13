@@ -182,6 +182,8 @@ test('a stale or pre-upgrade draft cannot change libraries through the editor se
    selector.dispatchEvent(new dom.window.Event('change'));
    assert.equal(app.editing.id, a.id);
    assert.equal(app.editing.library, library._id);
+   assert.equal(app.editing.record_key, record_key);
+   app.editing = null;
   }
  } finally { dom.window.close(); }
 });
@@ -619,7 +621,7 @@ test('recovery asks before replacing a saved draft, resuming it does not, and st
  const method = (start, end) => source.slice(source.indexOf(' static ' + start), source.indexOf(' static ' + end));
  const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div><div id="form-modal"><div id="editor-content"></div></div>', { runScripts: 'outside-only' });
  try {
-  const methods = method('$(', 'toggleAnchoredMenu') + method('library(', 'configureEditor') + method('async persistDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrashCount') + method('async finishEditorClose', 'restoreLoginServer') + method('reviewDestination', 'showSettings');
+  const methods = method('$(', 'toggleAnchoredMenu') + method('library(', 'configureEditor') + method('async persistDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrash') + method('async finishEditorClose', 'restoreLoginServer') + method('reviewDestination', 'showSettings');
   const library = { _id: 'library', name: 'Team', audience: 'personal', editor_revision: 3, permissions: { read: true, edit: true } };
   const other = { ...library, _id: 'other', name: 'Other team', shared: true, audience: 'team-a', permissions: { ...library.permissions } };
   dom.window.Auth = { version: 1, assert: version => assert.equal(version, 1) };
@@ -843,7 +845,7 @@ test('mobile sync uses its returned snapshot, reloads on failure and ignores sta
 
 test('retrying a delete replays the same payload through publication and state reconciliation', async () => {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
- const method = source.slice(source.indexOf(' static async deleteSnippet('), source.indexOf(' static async refreshTrashCount('));
+ const method = source.slice(source.indexOf(' static async deleteSnippet('), source.indexOf(' static async refreshTrash('));
  const dom = new JSDOM('', { runScripts: 'outside-only' });
  try {
   const requests = [];
@@ -866,7 +868,7 @@ test('retrying a delete replays the same payload through publication and state r
 test('discard and delete clear the draft after queued writes and suppress late captures', async () => {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
  const method = (start, end) => source.slice(source.indexOf(' static ' + start), source.indexOf(' static ' + end));
- const methods = method('scheduleDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrashCount') + method('async discardDraft', 'async finishEditorClose');
+ const methods = method('scheduleDraft', 'saveAsNew') + method('async deleteSnippet', 'async refreshTrash') + method('async discardDraft', 'async finishEditorClose');
  for (const action of ['discard', 'delete']) {
   const dom = new JSDOM('<div id="form-modal"><div id="editor-content"></div></div>', { runScripts: 'outside-only' });
   try {
@@ -938,7 +940,7 @@ test('the mobile Image dialog preserves the editor on insert and cancellation', 
    visualCurrent = RichEditor.prototype.visualCurrent;
   };
   dom.window.RichEditor.prototype.image = dom.window.eval('({' + RichEditor.prototype.image.toString() + '}).image');
-  const configure = source.slice(source.indexOf(' static configureEditor()'), source.indexOf(' static async remoteImage('));
+  const configure = source.slice(source.indexOf(' static configureEditor('), source.indexOf(' static async remoteImage('));
   const hidden = source.split('\n').find(line => line.includes("MobileApp.$('form-modal').addEventListener('hidden.bs.modal'"));
   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static template = { attach() {} }; static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } static async hydrateImages() {} static async remoteImage() { return { id: "photo" }; } ' + configure + '}') + '\n' + hidden);
   const app = dom.window.MobileApp;
@@ -971,7 +973,7 @@ test('the mobile Image dialog preserves the editor on insert and cancellation', 
 
 test('independent Trash actions update rows in place as results arrive out of order', async () => {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
- const methods = source.slice(source.indexOf(' static async refreshTrashCount('), source.indexOf(' static async discardDraft('));
+ const methods = source.slice(source.indexOf(' static async refreshTrash('), source.indexOf(' static async discardDraft('));
  const dom = new JSDOM('<div id="detail-modal"><div id="detail-content"></div></div><span id="trash-count"></span>', { runScripts: 'outside-only' });
  const parent = { type: 'library', id: 'library', library: 'library', name: 'Trashed library' };
  const child = { type: 'snippet', id: 'child', library: 'library', name: 'Trashed child', can_purge: true };
@@ -993,7 +995,7 @@ test('independent Trash actions update rows in place as results arrive out of or
   busy: (button, operation) => { button.disabled = true; jobs.push(operation().finally(() => { button.disabled = false; })); },
  });
  try {
-  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static trashCountRequest = 0; static $(id) { return document.getElementById(id); } static fragment(html) { return new DOMParser().parseFromString(html, "text/html").body.firstElementChild; } static busy = window.busy; static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static trashRequest = 0; static $(id) { return document.getElementById(id); } static fragment(html) { return new DOMParser().parseFromString(html, "text/html").body.firstElementChild; } static busy = window.busy; static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
   const app = dom.window.MobileApp;
   await app.showTrash();
   const drawer = app.$('detail-modal'); const body = drawer.querySelector('.modal-body');
@@ -1025,4 +1027,162 @@ test('independent Trash actions update rows in place as results arrive out of or
   assert.equal(body.querySelector('.empty-state').hidden, false);
   assert.equal(app.$('trash-count').textContent, '');
  } finally { dom.window.close(); }
+});
+
+async function mobileEditorFixture(t) {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
+ const dom = new JSDOM(shell, { runScripts: 'outside-only', pretendToBeVisual: true });
+ const { document, Event } = dom.window;
+ const modal = node => ({
+  show() { node.classList.add('show'); },
+  hide() {
+   if (!node.dispatchEvent(new Event('hide.bs.modal', { cancelable: true }))) return;
+   node.classList.remove('show'); node.dispatchEvent(new Event('hidden.bs.modal'));
+  },
+ });
+ const templates = Object.fromEntries([['edit','edit'], ['mobileSelect','mobile-select'], ['trash','trash'], ['trashRow','trash-row']].map(([name,file]) => [name, pug.compileFile(fileURLToPath(new URL('../views/ajax/' + file + '.pug', import.meta.url)))]));
+ Object.assign(dom.window, templates, {
+  Auth: { version: 1, tokens: {}, assert: version => assert.equal(version, 1), access: async () => 'token' },
+  Modal: { getOrCreateInstance: modal, getInstance: modal },
+  Swal: { fire: async () => ({ isConfirmed: true }) },
+  TemplateEditor: class { attach() { dom.window.MobileApp.richView?.content(); } async content() { return {}; } },
+  TemplateRuntime: { storageType: TemplateRuntime.storageType, call: async () => [] },
+  Native: {},
+ });
+ const methods = source.slice(source.indexOf('class MobileApp'), source.indexOf('const Controller ='));
+ const events = source.slice(source.indexOf("  MobileApp.$('form-modal').addEventListener('hide.bs.modal'"), source.indexOf("  const form = MobileApp.$('login-form')", source.indexOf(' static async start()')));
+ dom.window.eval(stripTypeScriptTypes('window.MobileApp = ' + methods + '\n' + events));
+ const app = dom.window.MobileApp;
+ const snippet = { id: 'a', title: 'First', trigger: 'first', record_key: 'original', revision: 1, content: { type: 'plain_text', text: 'Hello' } };
+ const library = { _id: 'library', name: 'Personal', editor_revision: 1, audience: 'personal', permissions: { read: true, edit: true }, records: [snippet] };
+ app.state = { libraries: [library], pending: 0, conflicts: [] };
+ const errors = []; app.error = error => errors.push(error.message);
+ app.load = async () => true; app.toast = () => {};
+ t.after(() => { app.richView?.destroy(); dom.window.close(); });
+ return { app, window: dom.window, library, snippet, errors, drawer: app.$('form-modal'), close: () => modal(document.querySelector('#form-modal')).hide() };
+}
+
+test('a delayed editor delete blocks dismissal and cannot clear another editor on completion', async t => {
+ const { app, window, library, snippet, drawer, close } = await mobileEditorFixture(t);
+ const gate = Promise.withResolvers(); const calls = [];
+ window.Native.call = async action => { calls.push(action); return gate.promise; };
+ app.sync = async () => {};
+ await app.openEditor(library, snippet);
+ const owner = app.editing;
+ const deleting = app.deleteSnippet(library, snippet, true);
+ await new Promise(resolve => setImmediate(resolve));
+ assert.equal(app.$('editor-content').inert, true);
+ close(); await app.openEditor(library); await app.save();
+ assert.ok(drawer.classList.contains('show'));
+ assert.equal(app.editing, owner);
+ const replacement = { ...owner, operation_id: 'new draft' };
+ app.editing = replacement;
+ gate.resolve(); await deleting;
+ assert.deepEqual(calls, ['delete']);
+ assert.ok(drawer.classList.contains('show'));
+ assert.equal(app.editing, replacement);
+ assert.equal(app.$('editor-content').inert, false);
+ window.Native.call = async () => { throw Error('Delete failed'); };
+ await assert.rejects(app.deleteSnippet(library, snippet, true), /Delete failed/);
+ assert.equal(app.$('editor-content').inert, false);
+ assert.equal(app.editorSaving, false);
+});
+
+test('failed close writes reopen the same edited form and block a waiting replacement until retry', async t => {
+ const { app, window, library, snippet, errors, drawer, close } = await mobileEditorFixture(t);
+ const gate = Promise.withResolvers();
+ window.Native.call = async () => gate.promise;
+ await app.openEditor(library, snippet);
+ const field = app.$('replace');
+ field.value = 'Unsaved'; field.dispatchEvent(new window.Event('input', { bubbles: true }));
+ close();
+ const replacement = app.openEditor(library);
+ await new Promise(resolve => setImmediate(resolve));
+ gate.reject(Error('Storage full')); await replacement;
+ assert.deepEqual(errors, ['Storage full']);
+ assert.ok(drawer.classList.contains('show'));
+ assert.equal(app.$('replace'), field);
+ assert.equal(field.value, 'Unsaved');
+ assert.equal(app.editorDirty, true);
+ let saved;
+ window.Native.call = async (_action, data) => { saved = data.draft; };
+ close(); await app.editorCloseJob;
+ assert.equal(saved.fields.replace, 'Unsaved');
+ assert.equal(app.editing, null);
+ await app.openEditor(library);
+ assert.notEqual(app.$('replace'), field);
+});
+
+test('a Markdown source draft reopens and retries the exact payload after a lost save reply', async t => {
+ const { app, window, library, snippet, close } = await mobileEditorFixture(t);
+ const keys = ['window', 'document', 'MutationObserver', 'HTMLElement', 'Node', 'Event', 'navigator', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame'];
+ const previous = Object.getOwnPropertyDescriptors(globalThis);
+ for (const key of keys) Object.defineProperty(globalThis, key, { configurable: true, value: window[key] });
+ t.after(() => { for (const key of keys) if (previous[key]) Object.defineProperty(globalThis, key, previous[key]); else delete globalThis[key]; });
+ window.Range.prototype.getClientRects = () => [];
+ window.Range.prototype.getBoundingClientRect = () => new window.DOMRect();
+ window.RichEditor = (await import('../../server/browser/rich-editor.js')).RichEditor;
+ window.ImageSources = (await import('../../server/browser/image-sources.js')).ImageSources;
+ snippet.content = { type: 'rich_text', markdown: 'Original' };
+ const requests = [];
+ window.Native.call = async (action, data) => {
+  if (action === 'draft') { app.state.draft = JSON.parse(JSON.stringify(data.draft)); return; }
+  assert.equal(action, 'save');
+  requests.push(JSON.stringify(data));
+  if (requests.length === 1) throw Error('Lost reply');
+ };
+ app.sync = async () => {};
+ await app.openEditor(library, snippet);
+ app.richView.toggleSource();
+ const markdown = '__bold__\n\nHello';
+ app.$('replace').value = markdown;
+ app.$('replace').dispatchEvent(new window.Event('input', { bubbles: true }));
+ await assert.rejects(app.save(), /Lost reply/);
+ close(); await app.editorCloseJob;
+ assert.equal(app.state.draft.fields.replace, markdown);
+ assert.equal(app.state.draft.richSource, true);
+ await app.resumeDraft();
+ assert.equal(app.richView.source, true);
+ assert.equal(app.richView.content(), markdown);
+ await app.save(); await app.editorCloseJob;
+ assert.equal(requests.length, 2);
+ assert.equal(requests[1], requests[0]);
+ assert.equal(app.state.draft, null);
+});
+
+test('sync refreshes visible Trash rows and count, retaining the last good result after a failed or stale read', async t => {
+ const { app, window } = await mobileEditorFixture(t);
+ const first = { id: 'a', type: 'snippet', library: 'one', name: 'A', revision: 1 };
+ const second = { ...first, library: 'two', name: 'B' };
+ let items = [first, second];
+ const gate = Promise.withResolvers();
+ window.Native.call = async action => {
+  if (action === 'sync') return { ...app.state, mobile_bridge_version: 3 };
+  assert.equal(action, 'trash');
+  if (items === null) throw Error('Read failed');
+  return items;
+ };
+ app.screen = 'settings';
+ await app.showTrash();
+ const body = app.$('detail-content').querySelector('.modal-body');
+ const [row, other] = body.querySelectorAll('article');
+ const button = row.querySelector('button'); button.focus(); body.scrollTop = 75;
+ items = gate.promise; const stale = app.refreshTrash();
+ items = [first, { ...second, name: 'Renamed', revision: 2 }, { ...first, id: 'c', name: 'C' }];
+ await app.sync();
+ assert.equal(app.$('trash-count').textContent, '3');
+ assert.equal(body.querySelector('article'), row);
+ assert.equal(other.isConnected, false);
+ assert.match(body.textContent, /Renamed/);
+ assert.equal(window.document.activeElement, button);
+ assert.equal(body.scrollTop, 75);
+ items = null; await app.sync();
+ gate.resolve([]); await stale;
+ assert.equal(app.$('trash-count').textContent, '3');
+ assert.equal(body.querySelectorAll('article').length, 3);
+ items = []; await app.sync();
+ assert.equal(app.$('trash-count').textContent, '');
+ assert.equal(body.querySelectorAll('article').length, 0);
+ assert.equal(body.querySelector('.empty-state').hidden, false);
 });

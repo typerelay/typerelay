@@ -537,7 +537,7 @@ impl Database {
         let mut total = 0;
         for library in self.libraries()?.into_iter().filter(|library| library["state"] == "active") {
             let id = library["_id"].as_str().context("Missing library ID")?;
-            let records = self.records_with_personal(id, &library, &personal)?;
+            let records = self.records_with_personal(id, library["shared"] == true && self.synced(id)?, &personal)?;
             let canonical = Self::entries(&records)?;
             Bridge::snapshot(&canonical, true)?;
             let size = serde_json::to_vec(&canonical)?.len();
@@ -620,11 +620,10 @@ impl Database {
     pub fn effective_records(&self, library: &str) -> Result<Vec<Value>> {
         let info = self.library(library)?;
         let personal = if info["shared"] == true { self.personal_state()? } else { Default::default() };
-        self.records_with_personal(library, &info, &personal)
+        self.records_with_personal(library, info["shared"] == true && self.synced(library)?, &personal)
     }
-    fn records_with_personal(&self, library: &str, info: &Value, overrides: &std::collections::BTreeMap<String, Value>) -> Result<Vec<Value>> {
+    fn records_with_personal(&self, library: &str, shared: bool, overrides: &std::collections::BTreeMap<String, Value>) -> Result<Vec<Value>> {
         let mut records = self.records(library)?;
-        let shared = info["shared"] == true && self.synced(library)?;
         for record in &mut records { Self::apply_personal(record, shared, overrides); }
         Ok(records)
     }
@@ -641,13 +640,33 @@ impl Database {
         }
         counts.into_iter().filter(|(_, count)| *count > 1).map(|(trigger, _)| trigger).collect()
     }
-    pub fn abbreviation_collisions(&self) -> Result<std::collections::BTreeSet<String>> {
+    /// Read metadata and effective records together inside the caller's snapshot transaction.
+    pub fn editor_libraries(&self) -> Result<Vec<(Value, Vec<Value>)>> {
         let personal = self.personal_state()?;
-        let mut records = Vec::new();
-        for library in self.libraries()?.into_iter().filter(|library| library["state"] == "active") {
-            records.extend(self.records_with_personal(library["_id"].as_str().context("Missing library ID")?, &library, &personal)?);
+        let mut libraries = Vec::new();
+        let mut statement = self.connection.prepare("SELECT data,name,version,synced FROM libraries WHERE json_extract(data,'$.state')='active' ORDER BY name,id")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let mut library: Value = serde_json::from_str(&row.get::<_,String>(0)?)?;
+            let id = library["_id"].as_str().context("Missing library ID")?;
+            let synced = row.get::<_,bool>(3)?;
+            let mut records = self.records_with_personal(id, synced && library["shared"] == true, &personal)?;
+            records.retain(|record| record["state"] == "active");
+            library["name"] = json!(row.get::<_,String>(1)?);
+            library["editor_revision"] = json!(row.get::<_,i64>(2)?);
+            library["synced"] = json!(synced);
+            libraries.push((library, records));
         }
-        Ok(Self::collisions(&records))
+        // All active libraries participate in collision detection, even when omitted from the editor.
+        let collisions = Self::collisions(libraries.iter().flat_map(|(_, records)| records));
+        libraries.retain(|(library, _)| library["permissions"]["read"] == true);
+        for (_, records) in &mut libraries {
+            Self::entries(records)?;
+            for record in records {
+                record["abbreviation_collision"] = json!(collisions.contains(record["effective_trigger"].as_str().unwrap_or("")));
+            }
+        }
+        Ok(libraries)
     }
     pub fn names(&self) -> Result<Vec<String>> {
         let mut statement = self.connection.prepare("SELECT name FROM libraries WHERE json_extract(data,'$.state')='active' ORDER BY name")?;
@@ -2319,6 +2338,33 @@ mod tests {
         assert!(db.personal_edit(&file.id,id,Some("other"),1,None).is_err());
         db.personal_edit(&file.id,id,None,1,None).unwrap();
         assert_eq!(db.effective_records(&file.id).unwrap()[0]["effective_trigger"],"tw");
+    }
+    #[test]
+    fn editor_libraries_scan_each_active_library_once_and_keep_local_metadata_and_overrides() {
+        let fixture = Fixture::new(); let db = fixture.db();
+        let local = db.import("Local", "matches: [{trigger: alias, replace: Local}]").unwrap();
+        let remote = json!({"_id":"team","name":"Team","revision":42,"state":"active","shared":true,"permissions":{"read":true,"edit":false},"records":[{"id":"a","state":"active","trigger":"original","revision":1,"content":{"version":1,"type":"plain_text","text":"Shared"}}]});
+        db.apply(&json!({"libraries":[remote],"personal_abbreviations":[{"snippet":"a","trigger":"alias","revision":1}]}),None).unwrap();
+        db.connection.execute("UPDATE libraries SET name='A team',version=17 WHERE id='team'", []).unwrap();
+        db.record_scans.set(0);
+        let libraries = db.editor_libraries().unwrap();
+        assert_eq!(db.record_scans.get(),2);
+        assert_eq!(libraries.len(),2);
+        let (team, records) = &libraries[0];
+        assert_eq!(team["name"],"A team");
+        assert_eq!(team["editor_revision"],17);
+        assert_eq!(team["revision"],42);
+        assert_eq!(team["synced"],true);
+        assert_eq!(records[0]["trigger"],"original");
+        assert_eq!(records[0]["effective_trigger"],"alias");
+        assert_eq!(records[0]["abbreviation_collision"],true);
+        assert_eq!(libraries[1].0["_id"],local.id);
+        assert_eq!(libraries[1].0["synced"],false);
+        assert_eq!(libraries[1].1[0]["abbreviation_collision"],true);
+        db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.read',json('false')) WHERE id='team'", []).unwrap();
+        let visible = db.editor_libraries().unwrap();
+        assert_eq!(visible.len(),1);
+        assert_eq!(visible[0].1[0]["abbreviation_collision"],true);
     }
     #[test]
     fn personal_collision_preserves_search_and_content_and_suspends_only_automatic_matching() {
