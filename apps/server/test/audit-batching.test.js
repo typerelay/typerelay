@@ -104,7 +104,7 @@ test('usage batches discard invalid IDs/dates, deduplicate, and insert once per 
 	const invalidIds = [null, false, {}, ['abcdefghijklmnop'], 1234567890123456].map(event_id => ({ ...valid, event_id }));
 	t.mock.method(Library, 'find', () => Fixture.query([Fixture.library])); t.mock.method(Snippet, 'find', () => Fixture.query([{ id: valid.snippet, library: valid.library }])); t.mock.method(UsageEvent, 'find', () => Fixture.query([]));
 	t.mock.method(UsageEvent, 'insertMany', async rows => { assert.equal(rows.length, 1); assert.equal(rows[0].account, Fixture.ctx.account); });
-	t.mock.method(AccountAccess, 'write', async (id, action) => { await action({}); return action({}); });
+	t.mock.method(AccountAccess, 'write', async (id, action) => { const session = { inTransaction: () => true }; await action(session); return action(session); });
 	assert.deepEqual(await Statistics.ingest(Fixture.ctx, { events: [...invalid, ...invalidIds, valid, valid] }), { accepted: [valid.event_id, valid.event_id], discarded: invalid.map(event => event.event_id) });
 	assert.equal(UsageEvent.insertMany.mock.callCount(), 2); assert.equal(Library.find.mock.callCount(), 2); assert.equal(Snippet.find.mock.callCount(), 2);
 });
