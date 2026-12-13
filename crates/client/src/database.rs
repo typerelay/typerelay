@@ -1927,7 +1927,7 @@ impl Database {
             let submitted_entry = submitted.matches.iter().find(|old| old.trigger == entry.trigger);
             if submitted_entry == Some(entry) { continue; }
             let old = baseline.iter().find(|record| record["trigger"] == entry.trigger);
-            let replaced = old.is_some_and(|record| !in_receipt(record) || (versions.get(local_id).is_some() && record["id"] != *local_id));
+            let replaced = old.is_some_and(|record| submitted_entry.is_none() || !in_receipt(record) || (versions.get(local_id).is_some() && record["id"] != *local_id));
             if replaced || (old.is_none() && submitted_entry.is_some()) {
                 self.recover(id, Some(local_id), &entry.value(), "The original snippet no longer matches this abbreviation. Review your offline edit.")?;
                 continue;
@@ -4056,6 +4056,21 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["snippet"], file.ids[0]);
         assert_eq!(rows[0]["data"], edit.value());
+    }
+
+    #[test]
+    fn legacy_empty_receipt_cannot_overwrite_a_concurrent_addition() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let file = db.import("Legacy", "matches: [{trigger: tw, replace: Offline}]").unwrap();
+        let mut records = db.records(&file.id).unwrap();
+        records[0]["id"] = json!("other-device");
+        records[0]["content"]["text"] = json!("Other device");
+        let remote = json!({"_id":"remote","name":"Legacy","revision":1,"state":"active","permissions":{"read":true,"edit":true},"records":records});
+        db.reconcile_legacy("Legacy", &remote, "matches: []", &json!({})).unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.records("remote").unwrap(), records);
+        assert_eq!(db.recovery().unwrap()[0]["data"], file.entries[0].value());
     }
 
     #[test]
