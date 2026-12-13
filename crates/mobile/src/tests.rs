@@ -251,6 +251,12 @@ fn suspended_keyboard_stays_empty_when_app_reads_state() {
     let fixture = Fixture::new(); fixture.call(json!({"action":"suspend"})).unwrap();
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["libraries"].as_array().unwrap().len(), 1);
     assert!(fixture.call(json!({"action":"keyboard"})).unwrap()["libraries"].as_array().unwrap().is_empty());
+    let db = Database::open(fixture.private.path()).unwrap();
+    db.set_meta("statistics_identity", &json!({"user":"new"})).unwrap();
+    fixture.call(json!({"action":"state"})).unwrap();
+    let snapshot = fixture.call(json!({"action":"keyboard"})).unwrap();
+    assert_eq!(snapshot["generation"], "suspended");
+    assert_eq!(snapshot["statistics_identity"]["user"], "new");
 }
 
 #[test]
@@ -286,7 +292,19 @@ fn rich_assets_are_shared_without_credentials_and_removed_after_revocation() {
     let output = fixture.call(json!({"action":"keyboard_render","generation":snapshot["generation"],"library":fixture.library,"id":"snippet-one"})).unwrap();
     assert!(!output["html"].as_str().unwrap().contains("data:image/"));
     assert_eq!(output["assets"][0], id);
-    assert!(fixture.shared.path().join("assets").join(id).exists());
+    let asset = fixture.shared.path().join("assets").join(id);
+    assert!(asset.exists());
+    fs::remove_file(&asset).unwrap();
+    fs::write(fixture.shared.path().join("assets/orphan"), b"unused").unwrap();
+    #[cfg(unix)]
+    let mut cache = KeyboardCache::default();
+    #[cfg(unix)]
+    let before = cache.read(fixture.shared.path()).unwrap();
+    fixture.call(json!({"action":"state"})).unwrap();
+    #[cfg(unix)]
+    assert!(Arc::ptr_eq(&before, &cache.read(fixture.shared.path()).unwrap()));
+    assert!(asset.exists());
+    assert!(!fixture.shared.path().join("assets/orphan").exists());
     let clipboard = fixture.call(json!({"action":"keyboard_render","generation":snapshot["generation"],"library":fixture.library,"id":"snippet-one","clipboard":true})).unwrap();
     assert!(clipboard["html"].as_str().unwrap().contains("data:image/"));
     assert!(!fixture.private.path().join("sync/credentials.json").exists());
@@ -323,6 +341,12 @@ fn rejected_save_rolls_back_record_outbox_and_acknowledgement() {
 fn mobile_delete_is_offline_durable_and_idempotent() {
     let fixture = Fixture::new();
     let request = json!({"action":"delete","operation_id":"delete-operation-one","library":fixture.library,"id":"snippet-one","record_key":fixture.key(&fixture.library),"record_revision":1});
+    let path = fixture.shared.path().join("keyboard.json");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(fixture.call(request.clone()).is_err());
+    assert_eq!(Database::open(fixture.private.path()).unwrap().pending_count().unwrap(), 1);
+    fs::remove_dir(&path).unwrap();
     let result = fixture.call(request.clone()).unwrap();
     assert_eq!(result["deleted"], true);
     assert_eq!(fixture.call(request).unwrap(), result);

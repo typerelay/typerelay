@@ -32,7 +32,7 @@ export class Auth {
    try {
     // An older install can prove its identity with its existing device's refresh grant.
     const version = Auth.version;
-    const current = tokens.user ? tokens : await Auth.renew(tokens, version);
+    const current = tokens.user ? tokens : await Auth.renew(Auth.server, tokens, version);
     if (!Preview.enabled) await Native.call('check_binding', { server: Auth.server, account: current.account, user: current.user, legacy_refresh: !tokens.user });
     Auth.assert(version);
     if (current !== tokens) await Auth.save(current, version);
@@ -79,25 +79,25 @@ export class Auth {
   const params = new URLSearchParams({ client_id: Auth.client, redirect_uri: Auth.callback, response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge, state, client_type: 'mobile', os: Capacitor.getPlatform(), device_name: `TypeRelay ${Capacitor.getPlatform()}` });
   if (device) params.set('reconnect', '1');
   const url = signup ? `${server}/signup?${new URLSearchParams({ return_to: `/oauth/authorize?${params}` })}` : `${server}/oauth/authorize?${params}`;
-  if (Preview.enabled) location.assign(url); else if (Capacitor.getPlatform() === 'ios') { const result = await Native.plugin.authenticate({ url, scheme: 'com.typerelay.mobile' }); if (result.url) await Auth.handle(result.url); } else await Auth.openAndroid(url, state);
+  if (Preview.enabled) location.assign(url); else if (Capacitor.getPlatform() === 'ios') { const result = await Native.plugin.authenticate({ url, scheme: 'com.typerelay.mobile' }); if (result.url) await Auth.handle(result.url); } else await Auth.openAndroid(url, state, version);
  }
- static async openAndroid(url: string, state: string) {
+ static async openAndroid(url: string, state: string, version = Auth.version) {
   let finish!: () => void;
   const done = new Promise<void>(resolve => { finish = resolve; });
   const { sdk } = await Native.plugin.androidVersion();
   // Earlier Android versions also report browserFinished when the tab is minimized.
   const listener = sdk >= 34 ? await Browser.addListener('browserFinished', finish) : null;
-  Auth.androidAttempt = { state, cancelling: false, finish };
-  Auth.onAndroidCancelAvailable(sdk < 34);
+  const attempt = { state, cancelling: false, finish };
   const timeout = setTimeout(finish, 900000);
   try {
+   Auth.assert(version); Auth.androidAttempt = attempt;
+   Auth.onAndroidCancelAvailable(sdk < 34);
    await Promise.race([Browser.open({ url }).then(() => done), done]);
    // Closing the browser during callback processing can also fire browserFinished.
    await Auth.completing?.catch(() => undefined);
   } finally {
    clearTimeout(timeout);
-   Auth.androidAttempt = null;
-   Auth.onAndroidCancelAvailable(false);
+   if (Auth.androidAttempt === attempt) { Auth.androidAttempt = null; Auth.onAndroidCancelAvailable(false); }
    await listener?.remove();
   }
  }
@@ -162,11 +162,21 @@ export class Auth {
   }); } catch (error) { if (!reconnect || tokens.device !== reconnect.device) await Auth.revoke(pending.server, tokens).catch(() => undefined); throw error; }
   Auth.assert(connectedVersion); return connectedVersion;
  }
- static async tokenRequest(server: string, body: Record<string,string>, version = Auth.version) { const result = await (Preview.enabled ? Preview.request('/oauth/token', 'POST', body) : CapacitorHttp.post({ url: `${server}/oauth/token`, headers: { 'Content-Type': 'application/json' }, data: body, disableRedirects: true })); if (version !== Auth.version && result.status === 200 && body.grant_type === 'authorization_code' && (!body.reconnect_device || body.reconnect_device !== result.data.device)) await Auth.revoke(server, result.data as Tokens).catch(() => undefined); Auth.assert(version); if (result.status !== 200) { if (result.status === 401 && body.grant_type === 'refresh_token') await Auth.write(version, () => Native.call('suspend')); throw new Error(result.data?.error || 'Sign-in failed'); } return { ...result.data, obtained_at: Date.now() } as Tokens; }
+ static async tokenRequest(server: string, body: Record<string,string>, version: number | null) {
+  const result = await (Preview.enabled ? Preview.request('/oauth/token', 'POST', body) : CapacitorHttp.post({ url: `${server}/oauth/token`, headers: { 'Content-Type': 'application/json' }, data: body, disableRedirects: true }));
+  if (version !== null && version !== Auth.version && result.status === 200 && body.grant_type === 'authorization_code' && (!body.reconnect_device || body.reconnect_device !== result.data.device)) await Auth.revoke(server, result.data as Tokens).catch(() => undefined);
+  // A signed-out device may refresh its captured grant only to finish cleanup.
+  if (version !== null) Auth.assert(version);
+  if (result.status !== 200) {
+   if (version !== null && result.status === 401 && body.grant_type === 'refresh_token') await Auth.write(version, () => Native.call('suspend'));
+   throw new Error(result.data?.error || 'Sign-in failed');
+  }
+  return { ...result.data, obtained_at: Date.now() } as Tokens;
+ }
  static async save(tokens: Tokens, version = Auth.version) { await Auth.write(version, async () => { await SecureStorage.set('tokens', tokens as any); Auth.assert(version); Auth.tokens = tokens; }); }
 
- static async renew(previous: Tokens, version: number) {
-  const tokens = await Auth.tokenRequest(Auth.server, { grant_type: 'refresh_token', client_id: Auth.client, refresh_token: previous.refresh_token }, version);
+ static async renew(server: string, previous: Tokens, version: number | null) {
+  const tokens = await Auth.tokenRequest(server, { grant_type: 'refresh_token', client_id: Auth.client, refresh_token: previous.refresh_token }, version);
   if (!tokens.user || (previous.user && previous.user !== tokens.user) || previous.account !== tokens.account || !previous.device || previous.device !== tokens.device) throw new Error('Could not verify this device. Sign in again with the original account.');
   return tokens;
  }
@@ -174,7 +184,7 @@ export class Auth {
   const version = Auth.version;
   if (!Auth.tokens) throw new Error('Sign in first');
   if (!force && Date.now() < Auth.tokens.obtained_at + (Auth.tokens.expires_in - 60) * 1000) return Auth.tokens.access_token;
-  if (!Auth.refresh) Auth.refresh = Auth.renew(Auth.tokens, version).then(async tokens => { await Auth.save(tokens, version); return tokens; }).finally(() => { if (version === Auth.version) Auth.refresh = null; });
+  if (!Auth.refresh) Auth.refresh = Auth.renew(Auth.server, Auth.tokens, version).then(async tokens => { await Auth.save(tokens, version); return tokens; }).finally(() => { if (version === Auth.version) Auth.refresh = null; });
   return (await Auth.refresh).access_token;
  }
  static async request(path: string, method: string, data?: unknown) {
@@ -183,7 +193,7 @@ export class Auth {
   let response = await send(false); Auth.assert(version); if (response.status === 401) response = await send(true); Auth.assert(version);
   if (response.status < 200 || response.status >= 300) throw new Error(response.data?.error || 'Request failed'); return response.data;
  }
- static async clear() { const version = ++Auth.version; Auth.tokens = null; Auth.server = ''; Auth.refresh = null; Auth.completing = null; await Auth.write(version, async () => {
+ static async clear() { const version = ++Auth.version; Auth.tokens = null; Auth.server = ''; Auth.refresh = null; Auth.completing = null; Auth.androidAttempt?.finish(); await Auth.write(version, async () => {
   const cleanup = await Promise.allSettled([SecureStorage.remove('tokens'), SecureStorage.remove('pending'), SecureStorage.remove('server'), ...(Auth.lastServer ? [SecureStorage.set('lastServer', Auth.lastServer)] : [])]);
   const failure = cleanup.find(result => result.status === 'rejected');
   if (failure?.status === 'rejected') throw failure.reason;

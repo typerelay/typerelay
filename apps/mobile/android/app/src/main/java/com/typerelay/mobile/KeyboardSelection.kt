@@ -3,6 +3,8 @@ package com.typerelay.mobile
 import java.text.BreakIterator
 
 internal object KeyboardSelection {
+	fun sameCursor(anchor: Int, start: Int, end: Int) = start == end && (anchor < 0 || start < 0 || anchor == start)
+
 	fun range(text: CharSequence, anchor: Int, cursor: Int, erase: Boolean = false): Pair<Int, Int> {
 		val start = minOf(anchor, cursor).coerceIn(0, text.length)
 		val end = maxOf(anchor, cursor).coerceIn(0, text.length)

@@ -422,7 +422,11 @@ impl Mobile {
                 }
             }
         }
-        Paths::atomic_write(&shared.join("keyboard.json"), &serde_json::to_vec(&json!({"generation":generation,"libraries":libraries,"statistics_identity":db.meta("statistics_identity")?}))?, false)?;
+        let mut snapshot = json!({"generation":generation,"libraries":libraries,"statistics_identity":db.meta("statistics_identity")?});
+        for library in snapshot["libraries"].as_array_mut().unwrap() { library.as_object_mut().unwrap().remove("editor_revision"); }
+        if !Self::keyboard_snapshot(shared).is_ok_and(|current| *current == snapshot) {
+            Paths::atomic_write(&shared.join("keyboard.json"), &serde_json::to_vec(&snapshot)?, false)?;
+        }
         for file in fs::read_dir(shared.join("assets"))? { let file = file?; if !referenced.contains(&file.file_name().to_string_lossy().to_string()) && file.file_type()?.is_file() { fs::remove_file(file.path())?; } }
         Ok(())
     }

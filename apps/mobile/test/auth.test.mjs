@@ -18,6 +18,61 @@ function fixture() {
 const tokens = { access_token: 'access', refresh_token: 'refresh', account: 'old', user: 'one', device: 'phone', expires_in: 900, obtained_at: 0 };
 const callback = 'com.typerelay.mobile://oauth/callback?state=expected&code=code';
 
+function signOutFixture() {
+ const f = fixture();
+ f.Auth.tokens = tokens; f.Auth.server = 'https://old.test';
+ f.storage.set('tokens', tokens);
+ f.Swal = { fire: async () => ({ isConfirmed: true }) };
+ const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const method = main.slice(main.indexOf(' static async signOut()'), main.indexOf(' static configureSwipeSettings()'));
+ vm.runInContext(stripTypeScriptTypes('globalThis.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static pendingDeletes = new Map(); static assetURLs = new Map(); static listeners = []; static switchScreen() {}' + method + '}'), f);
+ return f;
+}
+
+test('logout drains a rotating grant and revokes the captured device after a 401', async () => {
+ const f = signOutFixture(); const requests = [];
+ f.CapacitorHttp.post = request => { requests.push(request); return new Promise(resolve => f.requests.push(resolve)); };
+ f.CapacitorHttp.delete = async request => { f.revocations.push(request); return { status: f.revocations.length === 1 ? 401 : 200 }; };
+ const rotating = f.Auth.access(true); const logout = f.MobileApp.signOut(); await tick();
+ assert.equal(f.revocations.length, 0);
+ f.requests[0]({ status: 200, data: { ...tokens, access_token: 'before-logout', refresh_token: 'rotated' } });
+ await rotating; await tick();
+ assert.equal(f.storage.has('tokens'), false);
+ assert.deepEqual(f.actions, ['reset']);
+ assert.equal(requests[1].data.refresh_token, 'rotated');
+ f.Auth.version++; f.Auth.server = 'https://new.test'; f.Auth.tokens = { ...tokens, device: 'different' };
+ f.requests[1]({ status: 200, data: { ...tokens, access_token: 'old-device-fresh' } });
+ await logout;
+ assert.deepEqual(f.revocations.map(request => [request.url, request.headers.Authorization]), [
+  ['https://old.test/api/v2/connection', 'Bearer before-logout'], ['https://old.test/api/v2/connection', 'Bearer old-device-fresh']
+ ]);
+ assert.equal(f.Auth.tokens.device, 'different'); assert.equal(f.storage.has('tokens'), false);
+});
+
+test('logout clears local credentials and snippets when offline', async () => {
+ const f = signOutFixture(); f.CapacitorHttp.delete = async () => { throw new Error('Offline'); };
+ await assert.rejects(f.MobileApp.signOut(), /Local data was cleared/);
+ assert.deepEqual(f.actions, ['reset']); assert.equal(f.storage.has('tokens'), false); assert.equal(f.Auth.tokens, null);
+});
+
+test('logout refuses a renewed grant for a different device', async () => {
+ const f = signOutFixture(); f.CapacitorHttp.delete = async request => { f.revocations.push(request); return { status: 401 }; };
+ const attempt = assert.rejects(f.MobileApp.signOut(), /could not be confirmed/); await tick();
+ f.requests[0]({ status: 200, data: { ...tokens, device: 'different' } }); await attempt;
+ assert.equal(f.revocations.length, 1); assert.equal(f.Auth.tokens, null);
+});
+
+test('preview logout refreshes an expired captured grant to reset the cache before revocation', async () => {
+ const f = signOutFixture(); f.Preview.enabled = true; const events = [];
+ f.Native.call = async (_, request) => { events.push('reset ' + request.access_token); if (request.access_token === 'access') throw Object.assign(new Error('Expired'), { code: '401' }); };
+ f.Preview.request = async (url, method, body, token) => {
+  events.push(method + ' ' + (body?.refresh_token || token));
+  return { status: 200, data: url === '/oauth/token' ? { ...tokens, access_token: 'fresh' } : {} };
+ };
+ await f.MobileApp.signOut();
+ assert.deepEqual(events, ['reset access', 'POST refresh', 'reset fresh', 'DELETE fresh']); assert.equal(f.Auth.tokens, null);
+});
+
 test('a delayed mobile sign-in cannot bind or restore credentials after sign-out', async () => {
  const f = fixture(); const pending = assert.rejects(f.Auth.complete(callback), /Connection changed/); await tick();
  await f.Auth.clear(); await f.Native.call('reset');
@@ -287,6 +342,15 @@ for (const cancelUS of [false, true]) test('Android 13 completes EU callback aft
  assert.equal(f.Auth.androidAttempt, null);
 });
 
+test('signing out releases a pending Android reconnect', async () => {
+ const f = signOutFixture();
+ f.Native.plugin.androidVersion = async () => ({ sdk: 33 }); f.Browser.open = async () => {};
+ const reconnect = f.Auth.openAndroid(f.Auth.server, 'pending'); await tick();
+ assert.equal(f.Auth.androidAttempt.state, 'pending');
+ await f.MobileApp.signOut(); await reconnect;
+ assert.equal(f.Auth.androidAttempt, null); assert.equal(f.storage.has('pending'), false);
+});
+
 test('expiry releases a stalled Android launch and removes its dismissal listener', async () => {
  const f = fixture(); let expire; let removed = false;
  f.setTimeout = (callback, delay) => { assert.equal(delay, 900000); expire = callback; };
@@ -310,16 +374,17 @@ test('Android 13 cancel button unlocks regional actions and allows EU sign-in', 
  t.after(() => { f.Auth.androidAttempt?.finish(); dom.window.close(); });
  Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
  f.Native.plugin.androidVersion = async () => ({ sdk: 33 });
- const first = Promise.withResolvers(), second = Promise.withResolvers();
- const launches = [first, second];
+ const first = Promise.withResolvers(), second = Promise.withResolvers(), reconnect = Promise.withResolvers();
+ const launches = [first, second, reconnect];
  f.Browser.open = async ({ url }) => launches.shift().resolve(new URL(url));
  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
  const section = (from, to) => main.slice(main.indexOf(from), main.indexOf(to));
  const busy = section(' static async busy(', ' static async refreshEmailConfirmation(');
  const login = section("  const form = MobileApp.$('login-form')", "  MobileApp.$('settings-sync').onclick");
  const cancelHandler = section("  const cancelSignIn =", "  Auth.onError = MobileApp.error");
+ const reconnectHandler = section("  MobileApp.$('reconnect').onclick", "  MobileApp.$('keyboard-settings').onclick");
  Object.assign(dom.window, { Auth: f.Auth, hostedServers, Preview: f.Preview });
- dom.window.eval(stripTypeScriptTypes('class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); }' + busy + '}' + login + cancelHandler));
+ dom.window.eval(stripTypeScriptTypes('class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); }' + busy + '}' + login + cancelHandler + reconnectHandler));
  const page = dom.window.document;
  const signIn = page.querySelector('#login-form [type=submit]');
  const actions = [signIn, page.querySelector('#signup-us'), page.querySelector('#signup-eu')];
@@ -339,6 +404,18 @@ test('Android 13 cancel button unlocks regional actions and allows EU sign-in', 
  assert.equal((await second.promise).origin, hostedServers.eu);
  cancel.click();
  await tick();
+ f.Auth.tokens = tokens; f.Auth.server = hostedServers.eu;
+ page.querySelector('#login').hidden = true; page.querySelector('#signed-in').hidden = false; page.querySelector('#settings-screen').hidden = false;
+ const reconnectButton = page.querySelector('#reconnect'); reconnectButton.click();
+ assert.equal((await reconnect.promise).searchParams.get('reconnect'), '1');
+ const cancelReconnect = page.querySelector('#cancel-reconnect');
+ assert.equal(cancelReconnect.closest('[hidden]'), null);
+ assert.equal(cancel.hidden, true);
+ cancelReconnect.click(); await tick();
+ assert.equal(f.storage.has('pending'), false);
+ assert.equal(reconnectButton.disabled, false);
+ assert.equal(cancelReconnect.hidden, true);
+ assert.equal(f.Auth.tokens, tokens);
 });
 
 test('reconnect and refresh cannot switch users in the same workspace', async () => {
@@ -391,7 +468,7 @@ test('expired legacy sign-in keeps drafts locked until an explicit local reset',
  const signOut = section(' static async signOut()', ' static configureSwipeSettings()');
  const reconcile = section(' static reconcile(state:', "  MobileApp.$('sync-status').textContent = `${state.pending}");
  Object.assign(dom.window, { Auth: f.Auth, Native: f.Native, hostedServers, Preview: f.Preview, Swal: { fire: async options => { warning = options; return { isConfirmed: confirmed }; } } });
- dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } static switchScreen() {} static draftJob = Promise.resolve(); static assetURLs = new Map(); static listeners = [() => MobileApp.reconcile({})];' + signOut + reconcile + '} }; MobileApp.reconcile({});' + login));
+ dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } static switchScreen() {} static draftJob = Promise.resolve(); static assetURLs = new Map(); static pendingDeletes = new Map(); static listeners = [() => MobileApp.reconcile({})];' + signOut + reconcile + '} }; MobileApp.reconcile({});' + login));
  const page = dom.window.document;
  const reset = page.querySelector('#reset-device');
  assert.equal(page.querySelector('#locked-device').hidden, false);

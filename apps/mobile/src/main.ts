@@ -38,6 +38,7 @@ export class MobileApp {
  static syncVersion: number;
  static stateRequest = 0;
  static appliedStateRequest = 0;
+ static pendingDeletes = new Map<string, { library: string; id: string; record_key: string; record_revision: number; operation_id: string }>();
  static editorSaving = false;
  static active = true;
  static draftTimer: ReturnType<typeof setTimeout>;
@@ -491,17 +492,36 @@ export class MobileApp {
   const resetLocal = !Auth.tokens;
   const result = await Swal.fire({ title: resetLocal ? 'Reset local data?' : 'Sign out?', text: 'This permanently removes cached snippets, unsynced edits and drafts from this device. You cannot undo this. Synced data on the server will stay intact.', icon: 'warning', showCancelButton: true, focusCancel: true, confirmButtonText: resetLocal ? 'Reset local data' : 'Sign out' });
   if (!result.isConfirmed || Auth.version !== version || Auth.completing) return;
-  MobileApp.active = false; const server = Auth.server; const tokens = Auth.tokens; const cleared = Promise.allSettled([Auth.clear()]); await MobileApp.syncJob?.catch(() => undefined); await MobileApp.draftJob.catch(() => undefined); clearTimeout(MobileApp.draftTimer);
+  if (Auth.refresh) await Auth.refresh.catch(() => undefined);
+  if (Auth.version !== version || Auth.completing) return;
+  MobileApp.active = false; const server = Auth.server; let tokens = Auth.tokens; const cleared = Promise.allSettled([Auth.clear()]); await MobileApp.syncJob?.catch(() => undefined); await MobileApp.draftJob.catch(() => undefined); clearTimeout(MobileApp.draftTimer);
   try {
    const credentialCleanup = await cleared;
-   const reset = await Promise.allSettled([Native.call('reset', { access_token: tokens?.access_token })]);
-   MobileApp.assetURLs.clear(); MobileApp.editing = null;
-   MobileApp.state = { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] };
-   for (const listener of MobileApp.listeners) listener();
-   MobileApp.switchScreen('snippets');
-   if (tokens) await Auth.revoke(server, tokens).catch(() => undefined);
+   const reset = await Promise.allSettled([Auth.write(version + 1, async () => {
+    try { await Native.call('reset', { access_token: tokens?.access_token }); }
+    catch (error: any) {
+     if (!Preview.enabled || !tokens || String(error.code) !== '401') throw error;
+     tokens = await Auth.renew(server, tokens, null);
+     await Native.call('reset', { access_token: tokens.access_token });
+    }
+   })]);
+   if (Auth.version === version + 1) {
+    MobileApp.pendingDeletes.clear(); MobileApp.assetURLs.clear(); MobileApp.editing = null;
+    MobileApp.state = { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] };
+    for (const listener of MobileApp.listeners) listener();
+    MobileApp.switchScreen('snippets');
+   }
+   let revoked = true;
+   if (tokens) {
+    try {
+     let response = await Auth.revoke(server, tokens);
+     if (response.status === 401) { tokens = await Auth.renew(server, tokens, null); response = await Auth.revoke(server, tokens); }
+     revoked = response.status >= 200 && response.status < 300;
+    } catch { revoked = false; }
+   }
    const failure = [...credentialCleanup, ...reset].find(result => result.status === 'rejected');
    if (failure?.status === 'rejected') throw failure.reason;
+   if (!revoked) throw new Error('Local data was cleared. Device sign-out could not be confirmed on the server.');
   } finally { MobileApp.active = true; }
  }
  static configureSwipeSettings() {
@@ -542,9 +562,12 @@ export class MobileApp {
   const result = await Swal.fire({ title: 'Move snippet to Trash?', text: snippet.title || snippet.trigger || 'Untitled snippet', icon: 'warning', showCancelButton: true, confirmButtonText: 'Move to Trash' });
   if (!result.isConfirmed) return false;
   Auth.assert(session);
-  await Native.call('delete', { library: library._id, id: snippet.id, revision: library.editor_revision, record_key, record_revision: revision, operation_id: crypto.randomUUID() });
+  const key = JSON.stringify([session, library._id, snippet.id, record_key]);
+  const request = MobileApp.pendingDeletes.get(key) || { library: library._id, id: snippet.id, record_key, record_revision: snippet.revision, operation_id: crypto.randomUUID() };
+  MobileApp.pendingDeletes.set(key, request);
+  await Native.call('delete', request); Auth.assert(session);
   if (closeEditor) { await MobileApp.clearDraft(); Modal.getInstance(MobileApp.$('form-modal'))?.hide(); }
-  await MobileApp.load(); MobileApp.toast('Snippet moved to Trash'); void MobileApp.sync().catch(MobileApp.error);
+  await MobileApp.load(); Auth.assert(session); MobileApp.pendingDeletes.delete(key); MobileApp.toast('Snippet moved to Trash'); void MobileApp.sync().catch(MobileApp.error);
   return true;
  }
  static async refreshTrashCount() {
@@ -662,8 +685,9 @@ export class MobileApp {
   };
   createRoot(MobileApp.$('controller')).render(createElement(Controller));
   const cancelSignIn = MobileApp.$('cancel-sign-in') as HTMLButtonElement;
-  Auth.onAndroidCancelAvailable = available => { cancelSignIn.hidden = !available; };
-  cancelSignIn.onclick = () => { void MobileApp.busy(cancelSignIn, () => Auth.cancelAndroidSignIn()); };
+  const cancelReconnect = MobileApp.$('cancel-reconnect') as HTMLButtonElement;
+  Auth.onAndroidCancelAvailable = available => { cancelSignIn.hidden = !available || !!Auth.tokens; cancelReconnect.hidden = !available || !Auth.tokens; };
+  for (const button of [cancelSignIn, cancelReconnect]) button.onclick = () => { void MobileApp.busy(button, () => Auth.cancelAndroidSignIn()); };
   Auth.onError = MobileApp.error;
   await Auth.initialize(async () => { await MobileApp.load(); void MobileApp.refreshEmailConfirmation().catch(() => undefined); await MobileApp.sync(); });
   MobileApp.restoreLoginServer();
