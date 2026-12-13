@@ -1,12 +1,13 @@
 import { ServerRegion } from './server-region.js';
 import { send } from './messages.js';
 import { AiClient } from './ai.js';
-let aiOrigin='';
-const ai=new AiClient({request:(path,method='GET',body)=>send({type:'ai-request',path,method,body}),identity:()=>aiOrigin+':'+ai.status?.identity?.account+':'+ai.status?.identity?.user,notify:(message,icon)=>Swal.fire({toast:true,position:"top-end",title:message,icon:icon||"success",timer:4000,showConfirmButton:false}),manage:()=>chrome.tabs.create({url:aiOrigin+'/?account='+encodeURIComponent(ai.status?.identity?.account||'')+'#settings-ai'})});
-void send({type:'status'}).then(async value=>{aiOrigin=value.origin;if(value.connected)await ai.refresh();}).catch(()=>ai.update());
+let aiOrigin = '', aiConnection = null;
+const ai = new AiClient({ request: (path, method = 'GET', body) => send({ type: 'ai-request', path, method, body, connection: aiConnection }), identity: () => aiConnection, notify: (message, icon) => Swal.fire({ toast: true, position: "top-end", title: message, icon: icon || "success", timer: 4000, showConfirmButton: false }), manage: () => chrome.tabs.create({ url: aiOrigin + '/?account=' + encodeURIComponent(ai.status?.identity?.account || '') + '#settings-ai' }) });
 
 const $ = selector => document.querySelector(selector);
 let prefix = ';';
+let prefixVersion = 0;
+let prefixSaving = false;
 let connected = false;
 let logoutWarning = '';
 let syncBusy = false;
@@ -26,8 +27,15 @@ function setConnectBusy(value) {
 
 async function refresh() {
 	const serial = ++refreshSerial;
-	const state = await send({ type: 'status' });
+	const prefixAtRequest = prefixVersion;
+	const canRefreshPrefix = !prefixSaving;
+	let state;
+	try { state = await send({ type: 'status' }); }
+	catch (error) { if (serial === refreshSerial) throw error; return; }
 	if (serial !== refreshSerial) return;
+	if (state.aiConnection !== aiConnection) { ai.reset(); aiConnection = state.aiConnection; }
+	aiOrigin = state.origin;
+	if (state.connected && !ai.status) void ai.refresh().catch(() => ai.update());
 	connected = state.connected;
 	const workspace = state.origin + '/' + (state.account ? '?account=' + encodeURIComponent(state.account) : '');
 	$('#statistics-link').href = workspace + (state.account ? '&view=statistics' : '') + '#statistics';
@@ -42,8 +50,7 @@ async function refresh() {
 	$('#sync').disabled = !state.connected || syncBusy;
 	$('#sync-summary').textContent = state.connected ? `${state.count} snippets available offline.` : 'Sign in to sync your snippets.';
 	$('#last-sync').textContent = state.lastSync ? `Last synced ${new Date(state.lastSync).toLocaleString()}` : '';
-	$('#prefix').value = state.prefix;
-	prefix = state.prefix;
+	if (canRefreshPrefix && !prefixSaving && prefixAtRequest === prefixVersion) $('#prefix').value = prefix = state.prefix;
 	$('#edit').href = workspace;
 }
 
@@ -75,9 +82,19 @@ $('#disconnect').addEventListener('click', async () => {
 	finally { button.disabled = false; }
 });
 $('#sync').addEventListener('click', async () => { syncBusy = true; $('#sync').disabled = true; $('#sync-status').textContent = 'Syncing…'; try { await send({ type: 'sync' }); await refresh(); $('#sync-status').textContent = 'Synced'; } catch (error) { $('#sync-status').textContent = error.message; } finally { syncBusy = false; $('#sync').disabled = !connected; } });
-$('#prefix').addEventListener('change', async event => { const control = event.target; control.disabled = true; try { await send({ type: 'prefix', value: control.value }); prefix = control.value; $('#prefix-status').textContent = 'Saved'; } catch (error) { control.value = prefix; $('#prefix-status').textContent = error.message; } finally { control.disabled = false; } });
-chrome.storage.onChanged.addListener((changes, area) => { if ((area === 'local' && ['tokens', 'items', 'lastSync'].some(key => key in changes)) || (area === 'session' && ['browserAuth', 'browserAuthError'].some(key => key in changes))) void refresh().catch(error => { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; }); });
+$('#prefix').addEventListener('change', async event => {
+	if (prefixSaving) return;
+	const control = event.target, value = control.value;
+	prefixVersion++; prefixSaving = control.disabled = true;
+	try { await send({ type: 'prefix', value }); control.value = prefix = value; $('#prefix-status').textContent = 'Saved'; }
+	catch (error) { control.value = prefix; $('#prefix-status').textContent = error.message; }
+	finally { prefixSaving = control.disabled = false; }
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+	const old = changes.tokens?.oldValue, next = changes.tokens?.newValue;
+	const changed = area === 'local' && (changes.origin || (changes.tokens && (!old || !next || old.account !== next.account || old.device !== next.device)));
+	if (changed) { aiConnection = null; ai.reset(); }
+	if ((area === 'local' && ['origin', 'tokens', 'items', 'offlineCount', 'lastSync'].some(key => key in changes)) || (area === 'session' && ['browserAuth', 'browserAuthError'].some(key => key in changes))) void refresh().catch(error => { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; });
+});
 window.addEventListener('focus', () => void refresh().catch(() => undefined));
 void refresh().catch(error => { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; });
-
-chrome.storage.onChanged.addListener((changes,area)=>{const old=changes.tokens?.oldValue;const next=changes.tokens?.newValue;if(area==="local"&&(changes.server||changes.origin||(changes.tokens&&(!old||!next||old.account!==next.account||old.device!==next.device)))){ai.reset();void send({type:"status"}).then(async value=>{aiOrigin=value.origin;if(value.connected)await ai.refresh();}).catch(()=>ai.update());}});

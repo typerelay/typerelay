@@ -8,6 +8,7 @@ const client = 'typerelay-browser';
 const usage = new Usage(path => request(path.path, path.options), () => origin);
 const callbackPath = '/oauth/browser-callback';
 const assetPath = id => `/api/v2/assets/${id}`;
+const connectionIdentity = tokens => tokens?.device ? JSON.stringify([origin, tokens.account, tokens.device]) : null;
 let refreshJob;
 let completionJob;
 let connectJob;
@@ -35,7 +36,7 @@ function invalidateConnection(retire = false) {
 }
 
 async function clearStorage() {
-	await chrome.storage.local.remove(['tokens', 'items', 'cursor', 'prunedAssetCursor', 'account', 'lastSync', 'statisticsIdentity']);
+	await chrome.storage.local.remove(['tokens', 'items', 'cursor', 'prunedAssetCursor', 'account', 'lastSync', 'offlineCount', 'statisticsIdentity']);
 	await usage.retain(null);
 	await caches.delete('typerelay-assets-v1');
 }
@@ -52,11 +53,12 @@ function refreshTokens(server, tokens) {
 
 const tokenValid = tokens => Date.now() < tokens.obtained_at + (tokens.expires_in - 60) * 1000;
 
-async function token(force = false) {
+async function token(force, expectedConnection) {
 	const version = connection.version;
 	const server = origin;
 	const { tokens } = await chrome.storage.local.get('tokens');
 	connection.assert(version);
+	if (expectedConnection !== undefined && connectionIdentity(tokens) !== expectedConnection) throw new Error('Connection changed; retry from the current account');
 	if (!tokens) throw new Error('Sign in to TypeRelay');
 	if (!force && tokenValid(tokens)) return tokens.access_token;
 	if (!refreshJob) {
@@ -82,10 +84,10 @@ function authorizedRequest(server, path, options, access) {
 	return fetch(`${server}${path}`, { ...options, headers: { ...options.headers, Authorization: `Bearer ${access}`, 'X-TypeRelay-Sync-Protocol': '6', 'X-TypeRelay-Personal-Abbreviations': '1', 'X-TypeRelay-Tab-Actions': '1' }, redirect: 'error' });
 }
 
-async function request(path, options = {}) {
+async function request(path, options = {}, expectedConnection) {
 	const version = connection.version;
 	const server = origin;
-	const send = async force => { const access = await token(force); connection.assert(version); return authorizedRequest(server, path, options, access); };
+	const send = async force => { const access = await token(force, expectedConnection); connection.assert(version); return authorizedRequest(server, path, options, access); };
 	let response = await send(false);
 	connection.assert(version);
 	if (response.status === 401) response = await send(true);
@@ -221,35 +223,47 @@ async function sync(checkAssets = false) {
 	const version = connection.version;
 	if (syncJob) {
 		if (!checkAssets || syncJob.checkAssets) return syncJob;
-		await syncJob;
+		await syncJob.catch(() => undefined);
 		connection.assert(version);
 		return sync(true);
 	}
 	syncJob = (async () => {
-		const stored = await chrome.storage.local.get(['items', 'cursor', 'prunedAssetCursor']);
+		const stored = await chrome.storage.local.get(['items', 'cursor', 'prunedAssetCursor', 'offlineCount']);
 		const cursor = resolveCursor(stored);
 		const response = await request(`/api/v2/sync?cursor=${cursor}`);
 		const snapshot = await response.json();
 		if (snapshot.protocol !== 6) throw new Error('TypeRelay sync protocol mismatch');
-		const cache = await connection.write(version, () => caches.open('typerelay-assets-v1'));
 		const items = mergeItems(Array.isArray(stored.items) ? stored.items : [], snapshot);
 		const statisticsIdentity = snapshot.statistics_identity ? { server: origin, account: snapshot.statistics_identity.account, user: snapshot.statistics_identity.user } : null;
 		const prune = checkAssets || cursor === 0 || snapshot.resync || snapshot.cursor !== stored.prunedAssetCursor || items.length !== stored.items?.length || snapshot.libraries.length > 0;
-		await connection.write(version, async () => { await chrome.storage.local.set({ items, cursor: snapshot.cursor, lastSync: Date.now(), statisticsIdentity, ...(prune && { prunedAssetCursor: null }) }); await usage.retain(statisticsIdentity); });
+		const available = new Set();
+		const countAvailable = () => items.filter(item => (item.content?.assets || []).every(id => available.has(id))).length;
+		await connection.write(version, () => chrome.storage.local.set({ items, cursor: snapshot.cursor, statisticsIdentity, ...(prune && { prunedAssetCursor: null, offlineCount: countAvailable() }), ...(stored.offlineCount === undefined && stored.cursor !== stored.prunedAssetCursor && { lastSync: null }) }));
 		if (prune) {
-			const referenced = new Set(items.flatMap(item => item.content?.assets || []));
-			for (const key of await cache.keys()) {
-				const id = key.url.split('/').at(-1);
-				if (key.url !== origin + assetPath(id) || !referenced.delete(id)) await connection.write(version, () => cache.delete(key));
+			const missing = new Set(items.flatMap(item => item.content?.assets || []));
+			try {
+				const cache = await connection.write(version, () => caches.open('typerelay-assets-v1'));
+				const unreferenced = [];
+				for (const key of await cache.keys()) {
+					const id = key.url.split('/').at(-1);
+					if (key.url === origin + assetPath(id) && missing.delete(id)) available.add(id);
+					else unreferenced.push(key);
+				}
+				for (const key of unreferenced) await connection.write(version, () => cache.delete(key));
+				for (const id of missing) {
+					if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Invalid asset ID');
+					connection.assert(version);
+					const image = await request(assetPath(id));
+					await connection.write(version, () => cache.put(origin + assetPath(id), image));
+					available.add(id);
+				}
+			} catch (error) {
+				if (version === connection.version) await connection.write(version, () => chrome.storage.local.set({ offlineCount: countAvailable() }));
+				throw error;
 			}
-			for (const id of referenced) {
-				if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Invalid asset ID');
-				connection.assert(version);
-				const image = await request(assetPath(id));
-				await connection.write(version, () => cache.put(origin + assetPath(id), image));
-			}
-			await connection.write(version, () => chrome.storage.local.set({ prunedAssetCursor: snapshot.cursor }));
 		}
+		await connection.write(version, () => chrome.storage.local.set({ lastSync: Date.now(), offlineCount: items.length, ...(prune && { prunedAssetCursor: snapshot.cursor }) }));
+		await connection.write(version, () => usage.retain(statisticsIdentity));
 		await usage.flush().catch(() => undefined);
 		await connection.write(version, () => chrome.storage.session.remove('browserAuthError'));
 		return { count: items.length, cursor: snapshot.cursor };
@@ -313,10 +327,15 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 		switch (message.type) {
 			case 'ai-request': {
 				if (!sender.url?.startsWith(chrome.runtime.getURL(''))) throw new Error('AI requests must be initiated from the extension UI.');
-				const method=message.method||'GET';const path=message.path;
-				if (!(method==='GET'&&['/settings','/settings?scope=personal'].includes(path))&&!(method==='PATCH'&&path==='/settings')&&!(method==='POST'&&path==='/search')) throw new Error('Unsupported extension AI request.');
-				const response=await request('/api/v2/ai'+path,{method,headers:{'Content-Type':'application/json'},...(message.body===undefined?{}:{body:JSON.stringify(message.body)})});
-				return response.json();
+				const method = message.method || 'GET', path = message.path, version = connection.version;
+				if (!(method === 'GET' && ['/settings', '/settings?scope=personal'].includes(path)) && !(method === 'PATCH' && path === '/settings') && !(method === 'POST' && path === '/search')) throw new Error('Unsupported extension AI request.');
+				if (!message.connection) throw new Error('Sign in to TypeRelay');
+				await connection.writes;
+				connection.assert(version);
+				const response = await request('/api/v2/ai' + path, { method, headers: { 'Content-Type': 'application/json' }, ...(message.body === undefined ? {} : { body: JSON.stringify(message.body) }) }, message.connection);
+				const result = await response.json();
+				connection.assert(version);
+				return result;
 			}
 			case 'connect': { if (sender.url && new URL(sender.url).protocol !== 'chrome-extension:') throw new Error('Open extension settings to sign in.'); return connect(message.origin); }
 			case 'disconnect': return disconnect();
@@ -328,9 +347,20 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 					for (const tab of callbacks) if (tab.url?.startsWith(`${origin}${callbackPath}`)) await finishPending(tab.id, tab.url);
 					auth = await chrome.storage.session.get(['browserAuth', 'browserAuthError']);
 				}
-				const data = await chrome.storage.local.get(['tokens', 'items', 'lastSync', 'prefix']);
 				const platform = await chrome.runtime.getPlatformInfo();
-				return { connected: !!data.tokens, account: data.tokens?.account, count: data.items?.length || 0, lastSync: data.lastSync, prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
+				const version = connection.version;
+				await connection.writes;
+				const data = await chrome.storage.local.get(['tokens', 'offlineCount', 'lastSync', 'prefix']);
+				if (data.offlineCount === undefined) {
+					const legacy = await chrome.storage.local.get(['items', 'cursor', 'prunedAssetCursor']);
+					if (legacy.cursor === legacy.prunedAssetCursor) data.offlineCount = legacy.items?.length;
+					else {
+						data.offlineCount = legacy.items?.filter(item => !item.content?.assets?.length).length;
+						data.lastSync = undefined;
+					}
+				}
+				connection.assert(version);
+				return { connected: !!data.tokens, account: data.tokens?.account, aiConnection: connectionIdentity(data.tokens), count: data.offlineCount || 0, lastSync: data.lastSync, prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
 			}
 			case 'cancel-connect': {
 				if (completionJob) await disconnect();

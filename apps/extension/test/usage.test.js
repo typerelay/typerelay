@@ -4,7 +4,7 @@ import { Usage } from '../usage.js';
 
 test('offline usage survives retry and stays bound to the originating identity', async () => {
 	const identity = { server: 'https://example.test', account: 'one', user: 'owner' }; const state = { statisticsIdentity: identity }; let online = false; const sent = [];
-	globalThis.chrome = { storage: { local: { async get(key) { return key === null ? { ...state } : { [key]: state[key] }; }, async set(values) { Object.assign(state, values); }, async remove(keys) { for (const key of keys) delete state[key]; } } } };
+	globalThis.chrome = { storage: { local: { async get(key) { return key === null ? { ...state } : Object.fromEntries([key].flat().map(key => [key, state[key]])); }, async set(values) { Object.assign(state, values); }, async remove(keys) { for (const key of keys) delete state[key]; } } } };
 	try {
 		const usage = new Usage(async request => { if (!online) throw new Error('offline'); const body = JSON.parse(request.options.body); sent.push(body); return { async json() { return { accepted: body.events.map(event => event.event_id), discarded: [] }; } }; }, () => identity.server);
 		const event = { event_id: 'one-event', identity, library: 'library', characters: 10 };
@@ -18,7 +18,40 @@ test('offline usage survives retry and stays bound to the originating identity',
 test('identity retention deletes only usage from other identities', async () => {
  const identity={server:'https://example.test',account:'one',user:'owner'};
  const state={'usage-old':{identity:{...identity,account:'two'}},'usage-current':{identity},tokens:{access_token:'secret'}};
- globalThis.chrome={storage:{local:{get:async()=>({...state}),remove:async keys=>{for(const key of keys)delete state[key];}}}};
+ globalThis.chrome={storage:{local:{get:async keys=>keys === null ? { ...state } : Object.fromEntries(keys.map(key => [key, state[key]])),remove:async keys=>{for(const key of keys)delete state[key];}}}};
  try { const usage=new Usage(()=>{},()=>identity.server);await usage.retain(identity);assert.equal(state['usage-old'],undefined);assert(state['usage-current']);await usage.retain(null);assert.equal(state['usage-current'],undefined);assert(state.tokens); }
  finally {delete globalThis.chrome;}
+});
+
+
+test('usage uploads and retention only load key batches for queued events', async () => {
+	const identity = { server: 'https://example.test', account: 'one', user: 'owner' };
+	const state = { items: [{ secret: 'offline snippet' }], statisticsIdentity: identity, 'usage-old': { identity: { ...identity, account: 'old' } } };
+	for (let index = 0; index < 205; index++) state['usage-' + index] = { identity, event_id: String(index) };
+	const reads = [], sent = [];
+	globalThis.chrome = { storage: { local: {
+		getKeys: async () => Object.keys(state),
+		get: async keys => {
+			assert.ok(keys);
+			const selected = [keys].flat();
+			assert.ok(selected.length <= 101);
+			assert.ok(selected.every(key => key === 'statisticsIdentity' || key.startsWith('usage-')));
+			reads.push(selected);
+			return Object.fromEntries(selected.map(key => [key, state[key]]));
+		},
+		remove: async keys => { for (const key of keys) delete state[key]; },
+	} } };
+	try {
+		const usage = new Usage(async ({ options }) => {
+			const { events } = JSON.parse(options.body);
+			sent.push(events.length);
+			return Response.json({ accepted: events.map(event => event.event_id), discarded: [] });
+		}, () => identity.server);
+		await usage.retain(identity);
+		assert.equal(state['usage-old'], undefined);
+		assert.deepEqual(reads.map(batch => batch.length), [100, 100, 6]);
+		await usage.flush();
+		assert.deepEqual(sent, [100, 100, 5]);
+		assert.deepEqual(Object.keys(state), ['items', 'statisticsIdentity']);
+	} finally { delete globalThis.chrome; }
 });

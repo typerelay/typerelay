@@ -6,25 +6,26 @@ class Fixture {
 	static deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 	static async start() {
 		const fixture = new Fixture();
-		fixture.data = { tokens: { access_token: 'access', refresh_token: 'refresh', expires_in: 900, obtained_at: Date.now() } };
+		fixture.data = { tokens: { device: 'device-a', account: 'account-a', access_token: 'access', refresh_token: 'refresh', expires_in: 900, obtained_at: Date.now() } };
 		fixture.session = {}; fixture.cache = new Map(); fixture.requests = [];
 		fixture.snapshot = { protocol: 6, cursor: 1, libraries: [{ _id: 'library', name: 'Private', state: 'active', snippets: [{ id: 'snippet', state: 'active', title: 'Private', content: { type: 'plain_text', text: 'Private text' } }] }] };
-		const storage = data => ({ get: async keys => keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { if (data === fixture.session) await fixture.beforeSessionRemove?.(); for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
-		globalThis.chrome = { storage: { local: storage(fixture.data), session: storage(fixture.session) }, runtime: { onMessage: { addListener: listener => { fixture.listener = listener; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }, getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { onUpdated: { addListener: listener => { fixture.update = listener; } }, remove: async () => {}, query: async () => [] }, alarms: { onAlarm: { addListener: handler => { fixture.alarm = handler; } } } };
+		const storage = data => ({ getKeys: async () => Object.keys(data), get: async keys => keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { if (data === fixture.session) await fixture.beforeSessionRemove?.(); for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
+		globalThis.chrome = { storage: { local: storage(fixture.data), session: storage(fixture.session) }, runtime: { onMessage: { addListener: listener => { fixture.listener = listener; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }, getURL: () => 'chrome-extension://fixture/', getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { onUpdated: { addListener: listener => { fixture.update = listener; } }, remove: async () => {}, query: async () => [] }, alarms: { onAlarm: { addListener: handler => { fixture.alarm = handler; } } } };
 		globalThis.caches = { delete: async () => { fixture.cache.clear(); }, open: async () => ({ match: async key => fixture.cache.get(key), put: async (key, value) => { await fixture.beforeCache?.(); fixture.cache.set(key, value); }, keys: async () => [...fixture.cache.keys()].map(url => ({ url })), delete: async key => { await fixture.beforeDelete?.(); return fixture.cache.delete(key.url ?? key); } }) };
 		globalThis.fetch = async (url, options) => {
 			fixture.requests.push(url);
 			if (url.endsWith('/oauth/token')) return fixture.tokens ? fixture.tokens() : Response.json({ access_token: 'renewed', refresh_token: 'renewed-refresh', expires_in: 900 });
 			if (url.endsWith('/connection')) return fixture.revoke ? fixture.revoke(options, url) : Response.json({ disconnected: true });
 			if (url.includes('/sync?')) return fixture.response ? fixture.response() : Response.json(fixture.snapshot);
-			if (url.includes('/assets/') && fixture.assetError) throw Error('Download failed');
+			if (url.includes('/assets/') && (fixture.assetError === true || url.endsWith('/' + fixture.assetError))) throw Error('Download failed');
+			if (url.includes('/api/v2/ai/')) return fixture.ai?.(url, options) ?? Response.json({});
 			if (url.includes('/assets/')) return new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'image/png' } });
 			throw new Error(url);
 		};
 		await import(`../worker.js?connection-test=${++Fixture.sequence}`);
 		return fixture;
 	}
-	send(type, data = {}) { return new Promise(resolve => this.listener({ type, ...data }, {}, resolve)); }
+	send(type, data = {}) { return new Promise(resolve => this.listener({ type, ...data }, { url: 'chrome-extension://fixture/options.html' }, resolve)); }
 	async signedOut() {
 		assert.equal(this.data.tokens, undefined);
 		assert.equal(this.data.items, undefined);
@@ -240,21 +241,72 @@ test('an incremental permission change prunes only unreferenced cached images', 
  assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [sharedId]);
 });
 
-test('a failed image download cannot retain revoked images or prevent a later retry', async () => {
- const f = await Fixture.start();
- const entry = f.snapshot.libraries[0].snippets[0];
- const [oldId, newId] = ['a'.repeat(64), 'b'.repeat(64)];
- entry.revision = 1; entry.content.assets = [oldId];
- assert.equal((await f.send('sync')).ok, true);
- entry.revision++; entry.content.assets = [newId];
- f.snapshot.cursor++;
- f.assetError = true;
- assert.equal((await f.send('sync')).ok, false);
- assert.equal(f.cache.size, 0);
- f.assetError = false;
- f.snapshot.libraries = [];
- assert.equal((await f.send('sync')).ok, true);
- assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [newId]);
+test('a failed image download preserves successful sync time and counts only usable snippets', async () => {
+	const f = await Fixture.start();
+	const library = f.snapshot.libraries[0];
+	const entry = library.snippets[0];
+	const [oldId, cachedId, readyId, failedId] = ['a', 'b', 'c', 'd'].map(value => value.repeat(64));
+	entry.revision = 1; entry.content.assets = [oldId];
+	library.snippets.push({ ...entry, id: 'cached', content: { assets: [cachedId] } }, { ...entry, id: 'plain', content: { text: 'Plain' } });
+	assert.equal((await f.send('sync')).ok, true);
+	f.data.lastSync = 1000;
+	entry.revision++; entry.content.assets = [failedId];
+	library.snippets.unshift({ ...entry, id: 'ready', content: { assets: [readyId] } });
+	f.snapshot.cursor++;
+	f.assetError = failedId;
+	assert.equal((await f.send('sync')).ok, false);
+	const failed = (await f.send('status')).value;
+	assert.equal(failed.lastSync, 1000);
+	assert.equal(failed.count, 3);
+	assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [cachedId, readyId]);
+	assert.equal(f.data.cursor, f.snapshot.cursor);
+	assert.equal(f.data.prunedAssetCursor, null);
+	f.assetError = false;
+	f.snapshot.libraries = [];
+	assert.equal((await f.send('sync')).ok, true);
+	const retried = (await f.send('status')).value;
+	assert.ok(retried.lastSync > failed.lastSync);
+	assert.equal(retried.count, 4);
+	assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [cachedId, readyId, failedId]);
+});
+
+test('an initial failed asset sync reports no successful sync', async () => {
+	const f = await Fixture.start();
+	f.snapshot.libraries[0].snippets[0].content.assets = ['a'.repeat(64)];
+	f.assetError = true;
+	assert.equal((await f.send('sync')).ok, false);
+	const { count, lastSync } = (await f.send('status')).value;
+	assert.equal(count, 0);
+	assert.equal(lastSync, undefined);
+});
+
+test('AI settings messages cannot use credentials from a different connection', async () => {
+	const f = await Fixture.start();
+	const old = (await f.send('status')).value.aiConnection;
+	await f.send('ai-request', { path: '/settings?scope=personal', connection: old });
+	assert.equal((await f.send('disconnect')).ok, true);
+	f.data.tokens = { device: 'device-b', account: 'account-b', access_token: 'other', expires_in: 900, obtained_at: Date.now() };
+	const current = (await f.send('status')).value.aiConnection;
+	assert.notEqual(old, current);
+	const rejected = await f.send('ai-request', { method: 'PATCH', path: '/settings', connection: old, body: { routes: { search: 'private' } } });
+	assert.match(rejected.error, /Connection changed/);
+	assert.equal(f.requests.filter(url => url.includes('/api/v2/ai/')).length, 1);
+	f.ai = async (url, options) => {
+		assert.equal(options.headers.Authorization, 'Bearer other');
+		return Response.json({ status: { enabled: false } });
+	};
+	assert.equal((await f.send('ai-request', { path: '/settings', connection: current })).ok, true);
+});
+
+test('AI settings response content is discarded when the connection changes', async () => {
+	const f = await Fixture.start(); const reached = Fixture.deferred(); const release = Fixture.deferred();
+	const { aiConnection } = (await f.send('status')).value;
+	f.ai = async () => ({ ok: true, status: 200, json: async () => { reached.resolve(); await release.promise; return { settings: { routes: { search: 'private' } } }; } });
+	const pending = f.send('ai-request', { path: '/settings?scope=personal', connection: aiConnection });
+	await reached.promise;
+	await f.send('disconnect');
+	release.resolve();
+	assert.match((await pending).error, /Connection changed/);
 });
 
 test('a render finishing after disconnect cannot return private text', async t => {

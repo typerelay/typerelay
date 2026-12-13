@@ -237,6 +237,46 @@ test('managed selection status survives a conflicting concurrent account policy 
 });
 
 
+for (const stage of ['read', 'saved reply', 'failed reply']) test('personal AI policy ignores an old connection ' + stage, async () => {
+	let complete, patches = 0;
+	const oldResponse = { settings: BrowserFixture.settings, status: BrowserFixture.status };
+	const fixture = BrowserFixture.create(async (path, method, body) => {
+		if (method !== 'PATCH') return stage === 'read' ? new Promise(resolve => { complete = () => resolve(oldResponse); }) : oldResponse;
+		patches++;
+		assert.equal(body.enabled, false);
+		return new Promise((resolve, reject) => { complete = () => stage === 'failed reply' ? reject(Error('Old connection failed')) : resolve(oldResponse); });
+	});
+	try {
+		const { client, document } = fixture;
+		const control = document.querySelector('[data-ai-personal]');
+		control.checked = false;
+		const pending = client.change({ target: control });
+		await BrowserFixture.tick();
+		client.reset();
+		const next = { ...BrowserFixture.status, identity: { account: 'second', user: 'second' }, enabled: false, personal_enabled: false };
+		client.acceptStatus(next);
+		complete();
+		await pending;
+		assert.equal(patches, stage === 'read' ? 0 : 1);
+		assert.equal(client.status, next);
+		assert.equal(control.checked, false);
+		assert.equal(control.disabled, false);
+	} finally { fixture.dom.window.close(); }
+});
+
+test('an AI refresh starting before reset cannot restore the old status', async () => {
+	let complete;
+	const fixture = BrowserFixture.create(() => new Promise(resolve => { complete = resolve; }));
+	try {
+		const pending = fixture.client.refresh();
+		fixture.client.reset();
+		complete({ status: BrowserFixture.status });
+		await pending;
+		assert.equal(fixture.client.status, null);
+		assert.equal(fixture.document.querySelector('[data-ai-personal]').disabled, true);
+	} finally { fixture.dom.window.close(); }
+});
+
 test('web AI header has one account switch and ignores legacy browser opt-out while apps retain it', async () => {
 	const fixture = BrowserFixture.create(async () => ({ status: BrowserFixture.status }));
 	try {

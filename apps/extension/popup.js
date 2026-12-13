@@ -10,8 +10,8 @@ let openingOptions = false;
 let copying = null;
 let session = 0;
 let updates = 0;
-let aiOrigin='';
-const ai=new AiClient({request:(path,method='GET',body)=>send({type:'ai-request',path,method,body}),identity:()=>aiOrigin+':'+ai.status?.identity?.account+':'+ai.status?.identity?.user,notify:(message,icon)=>Swal.fire({toast:true,position:"top-end",title:message,icon:icon||"success",timer:4000,showConfirmButton:false}),manage:()=>chrome.tabs.create({url:aiOrigin+'/?account='+encodeURIComponent(ai.status?.identity?.account||'')+'#settings-ai'})});
+let aiOrigin = '', aiConnection = null;
+const ai = new AiClient({ request: (path, method = 'GET', body) => send({ type: 'ai-request', path, method, body, connection: aiConnection }), identity: () => aiConnection, notify: (message, icon) => Swal.fire({ toast: true, position: "top-end", title: message, icon: icon || "success", timer: 4000, showConfirmButton: false }), manage: () => chrome.tabs.create({ url: aiOrigin + '/?account=' + encodeURIComponent(ai.status?.identity?.account || '') + '#settings-ai' }) });
 ai.bindSearch(document.querySelector('[data-ai-search]'),async()=>({libraries:[...new Set(items.map(item=>item.library_id))]}),async result=>{let current=await send({type:'snapshot'});if(current.items?.some(item=>!Number.isSafeInteger(item.revision))){await send({type:'sync'});current=await send({type:'snapshot'});}const item=current.items?.find(item=>item.id===result.id&&item.library_id===result.library);if(!item||item.revision!==result.revision)throw Error('This snippet changed. Sync and search again.');await copy(item);});
 function status(message) { $('#status').textContent = message; $('#status').hidden = !message; }
 
@@ -157,6 +157,7 @@ async function refresh() {
 	const version = session;
 	const state = await send({ type: 'status' });
 	if (version !== session) return;
+	if (state.aiConnection !== aiConnection) { ai.reset(); aiConnection = state.aiConnection; }
 	aiOrigin = state.origin;
 	$('#open-app').href = state.origin + '/' + (state.account ? '?account=' + encodeURIComponent(state.account) : '');
 	$('#open-app').hidden = !state.origin;
@@ -194,6 +195,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 	if (changed) {
 		session++;
 		$('#open-app').hidden = true;
+		aiConnection = null;
 		ai.reset();
 		$('#signed-in').hidden = true;
 		$('#search').value = '';

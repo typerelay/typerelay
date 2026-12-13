@@ -198,6 +198,45 @@ test('options page updates account, sync and prefix controls in place', async ()
 	assert.match(document.querySelector('#auth-error').textContent, /Revoke this extension/);
 });
 
+for (const timing of ['during save', 'after save']) test('an old options status cannot overwrite a prefix ' + timing, async () => {
+	const dom = page('options');
+	try {
+		let stale, finishSave, delay = false;
+		globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { getManifest: () => ({ version: '1.2.0' }), sendMessage: async message => {
+			if (message.type === 'status') {
+				const response = { ok: true, value: { connected: false, prefix: ';', origin: 'https://server.test' } };
+				return delay ? new Promise(resolve => { stale = () => resolve(response); }) : response;
+			}
+			if (message.type === 'prefix') {
+				assert.equal(message.value, '/');
+				return new Promise(resolve => { finishSave = () => resolve({ ok: true, value: { prefix: '/' } }); });
+			}
+			throw Error('Unexpected request ' + message.type);
+		} } };
+		await import('../dist/options.js?ui=' + randomUUID());
+		await tick();
+		const prefix = document.querySelector('#prefix');
+		if (timing === 'during save') {
+			delay = true;
+			window.dispatchEvent(new window.Event('focus'));
+		}
+		prefix.value = '/';
+		prefix.dispatchEvent(new window.Event('change', { bubbles: true }));
+		if (timing === 'after save') {
+			delay = true;
+			window.dispatchEvent(new window.Event('focus'));
+			finishSave();
+			await tick();
+		}
+		stale();
+		await tick();
+		assert.equal(prefix.value, '/');
+		if (timing === 'during save') { finishSave(); await tick(); }
+		assert.equal(prefix.value, '/');
+		assert.equal(document.querySelector('#prefix-status').textContent, 'Saved');
+	} finally { dom.window.close(); }
+});
+
 test('Detail previews toggle independently without inserting and ignore stale responses', async () => {
 	const dom = page('popup');
 	const inserted = [];

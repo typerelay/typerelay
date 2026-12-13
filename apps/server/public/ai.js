@@ -1,6 +1,6 @@
 export class AiClient {
 	constructor({ request, identity, notify, manage, admin = false, local = true }) {
-		this.request = request; this.identity = identity; this.notify = notify; this.manage = manage; this.admin = admin; this.local = local; this.jobs = new Set(); this.modelJobs = new Set(); this.models = new WeakMap(); this.settingsLoads = new WeakMap(); this.authorForms = new WeakSet(); this.bindings = new WeakMap(); this.results = new WeakMap(); this.status = null;
+		this.request = request; this.identity = identity; this.notify = notify; this.manage = manage; this.admin = admin; this.local = local; this.jobs = new Set(); this.modelJobs = new Set(); this.models = new WeakMap(); this.settingsLoads = new WeakMap(); this.authorForms = new WeakSet(); this.bindings = new WeakMap(); this.results = new WeakMap(); this.status = null; this.generation = 0;
 		document.addEventListener('change', event => this.change(event).catch(error => this.notify(error.message, 'error')));
 		document.addEventListener('click', event => this.click(event).catch(error => this.notify(error.message, 'error')));
 		document.addEventListener('submit', event => { const form = event.target; if (form.matches('[data-ai-routes-form],[data-ai-connection-form],[data-ai-endpoints-form]')) { event.preventDefault(); event.stopImmediatePropagation(); void this.busy(event.submitter, () => this.submit(form)); } });
@@ -10,13 +10,13 @@ export class AiClient {
 	localKey() { return 'typerelay.ai.enabled'; }
 	localEnabled() { return !this.local || localStorage.getItem(this.localKey()) !== 'false'; }
 	cancel() { for (const job of this.jobs) job.abort(); this.jobs.clear(); }
-	reset() { this.cancel(); for (const job of this.modelJobs) job.abort(); this.modelJobs.clear(); this.status = null; for (const node of document.querySelectorAll('[data-ai-results]')) node.replaceChildren(); for (const node of document.querySelectorAll('[data-ai-proposal]')) node.hidden = true; this.update(); }
+	reset() { this.generation++; this.pendingPolicy = this.pendingStatus = null; this.cancel(); for (const job of this.modelJobs) job.abort(); this.modelJobs.clear(); this.status = null; this.context = null; for (const node of document.querySelectorAll('[data-ai-results]')) node.replaceChildren(); for (const node of document.querySelectorAll('[data-ai-proposal]')) node.hidden = true; this.update(); }
 	update() {
 		const enabled = this.localEnabled() && this.status?.enabled;
 		if (!enabled) this.cancel();
 		for (const root of document.querySelectorAll('[data-ai-configuration]')) { const control = root.querySelector('[data-ai-managed]'); if (!control) continue; control.disabled = control.dataset.aiBusy === 'true' || (!this.status?.managed?.available && !control.checked); root.querySelector('[data-ai-managed-status]').textContent = this.status?.managed?.available ? (control.checked ? 'Using private Typerelay AI. Your own provider settings are saved for later.' : 'Use AI included with your paid plan, or choose your own provider below.') : this.status?.managed?.reason || 'Checking availability…'; }
 		for (const control of document.querySelectorAll('[data-ai-local]')) control.checked = this.localEnabled();
-		for (const control of document.querySelectorAll('[data-ai-personal]')) control.checked = this.status?.personal_enabled !== false;
+		for (const control of document.querySelectorAll('[data-ai-personal]')) { control.checked = this.status?.personal_enabled !== false; control.disabled = !this.status || !!this.pendingPolicy; }
 		for (const node of document.querySelectorAll('[data-ai-status]')) {
 			const usage = Object.values(this.status?.effective || {}).some(route => route.managed) ? this.status?.allowance : null;
 			node.textContent = !this.status ? 'Connect to your server to use AI.' : !enabled ? 'AI is disabled.' : Object.values(this.status.effective).map(value => value.error || value.name + ' · ' + value.model).filter((value, index, all) => all.indexOf(value) === index).join(' / ') + (usage ? ' · Managed allowance: ' + usage.used + '/' + usage.limit + ' today (UTC)' : '');
@@ -29,7 +29,7 @@ export class AiClient {
 		for (const control of document.querySelectorAll('[data-ai-launch]')) { control.disabled = !enabled; control.setAttribute('aria-disabled', String(!enabled)); }
 	}
 	acceptStatus(status) { if (!status) return; if (this.pendingPolicy) { if (!this.pendingStatus || Object.entries(this.pendingStatus.revisions || {}).every(([scope, revision]) => revision <= (status.revisions?.[scope] || 0))) this.pendingStatus = status; return; } const same = JSON.stringify(this.status?.identity) === JSON.stringify(status.identity) && this.context === this.identity(); if (same && Object.entries(this.status?.revisions || {}).some(([scope, revision]) => revision > (status.revisions?.[scope] || 0))) return; if (!same) this.cancel(); this.status = status; this.context = this.identity(); this.update(); }
-	async refresh(signal, current = () => true) { const result = await this.request('/settings', undefined, undefined, signal); if (current()) this.acceptStatus(result.status); return result; }
+	async refresh(signal, current = () => true) { const generation = this.generation; const identity = this.identity(); const result = await this.request('/settings', undefined, undefined, signal); if (generation === this.generation && identity === this.identity() && current()) this.acceptStatus(result.status); return result; }
 	async ready(workflow, signal, current = () => true) { if (!this.localEnabled()) throw Error('AI is disabled in this app'); await this.refresh(signal, current); if (!current()) return; if (!this.localEnabled()) throw Error('AI is disabled in this app'); if (!this.status.enabled) throw Error('AI is disabled for this account or user'); if (this.status.effective[workflow].error) throw Error(this.status.effective[workflow].error); }
 	fragment(html) { return new DOMParser().parseFromString(html, 'text/html').body.firstElementChild; }
 	async busy(control, action) {
@@ -43,11 +43,28 @@ export class AiClient {
 		const control = event.target;
 		if (control.matches('[data-ai-managed]')) { const root = this.config(control); const previous = this.configValue(root).use_managed === true; await this.busy(control, async () => { try { const result = await this.request('/settings', 'PATCH', { scope: root.dataset.aiConfiguration, use_managed: control.checked, revision: this.configValue(root).revision }); this.updateConfig(root, result); control.checked = result.settings.use_managed; } catch (error) { control.checked = previous; throw error; } }); return; }
 		if (control.matches('[data-ai-local]')) { localStorage.setItem(this.localKey(), String(control.checked)); this.update(); }
-		if (control.matches('[data-ai-personal]')) {
-			this.cancel(); control.disabled = true; const previous = this.status; this.pendingPolicy = true; this.pendingStatus = null;
-			if (this.status) { this.status = { ...this.status, personal_enabled: control.checked, enabled: control.checked && this.status.team_enabled && this.status.installation_enabled }; this.update(); }
-			try { const current = await this.request('/settings?scope=personal'); const result = await this.request('/settings', 'PATCH', { scope: 'personal', enabled: control.checked, routes: current.settings.routes, revision: current.settings.revision }); this.pendingPolicy = false; this.acceptStatus(result.status); for (const root of document.querySelectorAll('[data-ai-configuration="personal"]')) { this.updateConfig(root, result); const enabled = root.querySelector('[name="enabled"]'); if (enabled) enabled.checked = result.settings.enabled; } }
-			catch (error) { this.status = previous; this.update(); throw error; } finally { this.pendingPolicy = false; control.disabled = false; const status = this.pendingStatus; this.pendingStatus = null; this.acceptStatus(status); }
+		if (control.matches('[data-ai-personal]') && this.status && !this.pendingPolicy) {
+			const generation = this.generation; const identity = this.identity(); const enabled = control.checked; const previous = this.status;
+			const active = () => this.generation === generation && this.identity() === identity;
+			this.cancel(); this.pendingPolicy = true; this.pendingStatus = null;
+			this.status = { ...previous, personal_enabled: enabled, enabled: enabled && previous.team_enabled && previous.installation_enabled }; this.update();
+			try {
+				const current = await this.request('/settings?scope=personal');
+				if (!active()) return;
+				const result = await this.request('/settings', 'PATCH', { scope: 'personal', enabled, routes: current.settings.routes, revision: current.settings.revision });
+				if (!active()) return;
+				this.pendingPolicy = null; this.acceptStatus(result.status);
+				for (const root of document.querySelectorAll('[data-ai-configuration="personal"]')) { this.updateConfig(root, result); const field = root.querySelector('[name="enabled"]'); if (field) field.checked = result.settings.enabled; }
+			} catch (error) {
+				if (!active()) return;
+				this.status = previous; throw error;
+			} finally {
+				if (this.generation === generation) {
+					this.pendingPolicy = null; const status = this.pendingStatus; this.pendingStatus = null;
+					if (active()) this.acceptStatus(status);
+					this.update();
+				}
+			}
 		}
 		if (control.matches('[data-ai-configuration] select[name$="_connection"]')) this.routeControls(this.config(control));
 		if (control.matches('[data-ai-model],select[name$="_protocol"]')) { const row = control.closest('[data-ai-route]'); if (row) { if (row.querySelector('[name$="_connection"]').value) row.querySelector('[data-ai-model-status]').textContent = 'Verify this model before saving.'; this.routeControls(this.config(control)); } }
