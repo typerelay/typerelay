@@ -24,13 +24,13 @@ export class AiClient {
 		for (const workflow of ['authoring', 'search']) {
 			const route = this.status?.effective[workflow];
 			for (const node of document.querySelectorAll('[data-ai-effective="' + workflow + '"]')) node.textContent = !enabled ? 'AI is disabled.' : route?.error || (route ? route.name + ' · ' + route.model + ' · ' + route.scope : 'Connect to use AI.');
-			for (const button of document.querySelectorAll(workflow === 'authoring' ? '[data-ai-generate],[data-ai-apply]' : '[data-ai-search-run]')) if (button.dataset.aiBusy !== 'true') button.disabled = !enabled || !!route?.error;
+			for (const button of document.querySelectorAll(workflow === 'authoring' ? '[data-ai-generate],[data-ai-apply]' : '[data-ai-search-run]')) if (button.dataset.aiBusy !== 'true') button.disabled = !enabled || !!route?.error || !!this.bindings.get(button.closest('[data-ai-author]'))?.applying;
 		}
 		for (const control of document.querySelectorAll('[data-ai-launch]')) { control.disabled = !enabled; control.setAttribute('aria-disabled', String(!enabled)); }
 	}
 	acceptStatus(status) { if (!status) return; if (this.pendingPolicy) { if (!this.pendingStatus || Object.entries(this.pendingStatus.revisions || {}).every(([scope, revision]) => revision <= (status.revisions?.[scope] || 0))) this.pendingStatus = status; return; } const same = JSON.stringify(this.status?.identity) === JSON.stringify(status.identity) && this.context === this.identity(); if (same && Object.entries(this.status?.revisions || {}).some(([scope, revision]) => revision > (status.revisions?.[scope] || 0))) return; if (!same) this.cancel(); this.status = status; this.context = this.identity(); this.update(); }
-	async refresh() { const result = await this.request('/settings'); this.acceptStatus(result.status); return result; }
-	async ready(workflow) { if (!this.localEnabled()) throw Error('AI is disabled in this app'); await this.refresh(); if (!this.localEnabled()) throw Error('AI is disabled in this app'); if (!this.status.enabled) throw Error('AI is disabled for this account or user'); if (this.status.effective[workflow].error) throw Error(this.status.effective[workflow].error); }
+	async refresh(signal, current = () => true) { const result = await this.request('/settings', undefined, undefined, signal); if (current()) this.acceptStatus(result.status); return result; }
+	async ready(workflow, signal, current = () => true) { if (!this.localEnabled()) throw Error('AI is disabled in this app'); await this.refresh(signal, current); if (!current()) return; if (!this.localEnabled()) throw Error('AI is disabled in this app'); if (!this.status.enabled) throw Error('AI is disabled for this account or user'); if (this.status.effective[workflow].error) throw Error(this.status.effective[workflow].error); }
 	fragment(html) { return new DOMParser().parseFromString(html, 'text/html').body.firstElementChild; }
 	async busy(control, action) {
 		if (!control || control.dataset.aiBusy === 'true') return;
@@ -164,35 +164,7 @@ export class AiClient {
 				if (row.isConnected && identity === this.identity() && form.elements[workflow + '_connection'].value === connection && form.elements[workflow + '_model'].value === model && form.elements[workflow + '_protocol'].value === protocol) row.querySelector('[data-ai-model-status]').textContent = 'Selected model verified.';
 			});
 		}
-		if (button.matches('[data-ai-generate],[data-ai-apply],[data-ai-discard]')) {
-			const root = button.closest('[data-ai-author]'); const binding = this.bindings.get(root); if (!binding) return;
-			if (button.hasAttribute('data-ai-discard')) { binding.job?.abort(); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; return; }
-			return this.busy(button, async () => {
-				if (button.hasAttribute('data-ai-apply')) {
-					if (!this.localEnabled() || !binding.proposal || !root.isConnected) return;
-					await this.ready('authoring');
-					if (JSON.stringify(await binding.read()) !== binding.snapshot) throw Error('The snippet changed. Generate a new proposal to preserve your edits.');
-					const proposal = structuredClone(binding.proposal); const text = root.querySelector('[data-ai-draft]').value;
-					if (proposal.content.type === 'rich_text') proposal.content.markdown = text; else proposal.content.text = text;
-					await binding.apply(proposal); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; root.querySelector('[data-ai-author-status]').textContent = 'Draft applied. Review it, then Save.';
-					if (root.classList.contains('ai-author-compact')) root.hidden = true;
-					return;
-				}
-				const selected = root.querySelector('[data-ai-edit-action][aria-pressed="true"]'); const action = selected?.dataset.aiEditAction || root.querySelector('[data-ai-action]')?.value || 'generate'; let prompt = root.querySelector('[data-ai-prompt]').value;
-				if (selected) {
-					const language = root.querySelector('[data-ai-language]');
-					if (action === 'translate' && !language.value.trim()) { language.focus(); throw Error('Enter the language to translate into.'); }
-					const instruction = action === 'translate' ? 'Translate the snippet into ' + language.value.trim() + '.' : action === 'template' ? 'Replace reusable values with named fields such as {{name}}.' : 'Improve the snippet’s wording, tone, grammar, or length.';
-					prompt = instruction + (prompt.trim() ? '\nCustom instructions: ' + prompt.trim() : '');
-				}
-				binding.job?.abort(); await this.ready('authoring'); const entry = await binding.read(); if (!this.localEnabled() || !this.status.enabled) return; const snapshot = JSON.stringify(entry); const job = new AbortController(); binding.job = job; this.jobs.add(job); binding.snapshot = snapshot;
-				try {
-					const result = await this.request('/author', 'POST', { request_id: crypto.randomUUID(), action, prompt, entry: entry.entry || entry, library: entry.library }, job.signal);
-					if (job.signal.aborted || !root.isConnected || JSON.stringify(await binding.read()) !== snapshot || !this.localEnabled()) return;
-					this.acceptStatus(result.status); if (!this.status.enabled || job.signal.aborted) return; binding.proposal = result.proposal; root.querySelector('[data-ai-draft]').value = result.proposal.content.markdown ?? result.proposal.content.text; root.querySelector('[data-ai-proposal]').hidden = false; root.querySelector('[data-ai-author-status]').textContent = 'Review the proposal before applying it.';
-				} finally { this.jobs.delete(job); }
-			});
-		}
+		if (button.matches('[data-ai-generate],[data-ai-apply],[data-ai-discard]')) return this.author(button);
 		if (button.matches('[data-ai-search-run]')) {
 			const root = button.closest('[data-ai-search]'); const binding = this.bindings.get(root); if (!binding) return;
 			return this.busy(button, async () => {
@@ -210,6 +182,63 @@ export class AiClient {
 			const root = button.closest('[data-ai-search]'); const binding = this.bindings.get(root); const result = this.results.get(root)?.find(result => result.id === button.dataset.snippet && result.library === button.dataset.library && result.source === button.dataset.source);
 			if (result && binding) return this.busy(button, () => binding.select(result));
 		}
+	}
+	async author(button) {
+		const root = button.closest('[data-ai-author]'); const binding = this.bindings.get(root);
+		if (!binding || binding.applying || !root.isConnected) return;
+		const panel = root.querySelector('[data-ai-proposal]'); const draft = root.querySelector('[data-ai-draft]'); const status = root.querySelector('[data-ai-author-status]');
+		if (button.hasAttribute('data-ai-discard')) { binding.job?.abort(); binding.proposal = null; panel.hidden = true; return; }
+		return this.busy(button, async () => {
+			const apply = button.hasAttribute('data-ai-apply');
+			if (apply && !binding.proposal) return;
+			const selected = root.querySelector('[data-ai-edit-action][aria-pressed="true"]'); const action = selected?.dataset.aiEditAction || root.querySelector('[data-ai-action]')?.value || 'generate'; let prompt = root.querySelector('[data-ai-prompt]').value;
+			if (selected && !apply) {
+				const language = root.querySelector('[data-ai-language]');
+				if (action === 'translate' && !language.value.trim()) { language.focus(); throw Error('Enter the language to translate into.'); }
+				const instruction = action === 'translate' ? 'Translate the snippet into ' + language.value.trim() + '.' : action === 'template' ? 'Replace reusable values with named fields such as {{name}}.' : 'Improve the snippet’s wording, tone, grammar, or length.';
+				prompt = instruction + (prompt.trim() ? '\nCustom instructions: ' + prompt.trim() : '');
+			}
+			const previousDraft = draft.value;
+			binding.job?.abort();
+			const job = new AbortController(); binding.job = job; this.jobs.add(job);
+			const identity = this.identity();
+			const attached = () => root.isConnected && this.identity() === identity && this.bindings.get(root) === binding && binding.job === job;
+			const current = () => attached() && !job.signal.aborted;
+			const discard = root.querySelector('[data-ai-discard]');
+			if (apply) { binding.applying = true; discard.disabled = true; this.update(); }
+			try {
+				await this.ready('authoring', job.signal, current);
+				if (!current()) return;
+				const entry = await binding.read();
+				if (!current() || !this.localEnabled() || !this.status.enabled) return;
+				const snapshot = JSON.stringify(entry);
+				if (apply) {
+					if (snapshot !== binding.snapshot) throw Error('The snippet changed. Generate a new proposal to preserve your edits.');
+					const proposal = structuredClone(binding.proposal);
+					if (proposal.content.type === 'rich_text') proposal.content.markdown = draft.value; else proposal.content.text = draft.value;
+					await binding.apply(proposal);
+					if (!attached()) return;
+					binding.proposal = null; panel.hidden = true; status.textContent = 'Draft applied. Review it, then Save.';
+					if (root.classList.contains('ai-author-compact')) root.hidden = true;
+					return;
+				}
+				const result = await this.request('/author', 'POST', { request_id: crypto.randomUUID(), action, prompt, entry: entry.entry || entry, library: entry.library }, job.signal);
+				if (!current()) return;
+				const latest = await binding.read();
+				if (!current() || JSON.stringify(latest) !== snapshot || !this.localEnabled()) return;
+				this.acceptStatus(result.status);
+				if (!current() || !this.status.enabled) return;
+				if (draft.value !== previousDraft) { status.textContent = 'Your draft edits were kept.'; return; }
+				binding.proposal = result.proposal; binding.snapshot = snapshot;
+				draft.value = result.proposal.content.markdown ?? result.proposal.content.text;
+				panel.hidden = false; status.textContent = 'Review the proposal before applying it.';
+			} catch (error) {
+				if (current()) throw error;
+			} finally {
+				this.jobs.delete(job);
+				if (apply) { binding.applying = false; discard.disabled = false; }
+			}
+		});
 	}
 	async confirm(message, label = 'Remove') { if (globalThis.Swal) return (await globalThis.Swal.fire({ title: message, showCancelButton: true, reverseButtons: true, confirmButtonText: label })).isConfirmed; return globalThis.confirm(message); }
 	bindAuthor(root, read, apply) {

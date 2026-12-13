@@ -315,3 +315,80 @@ test('editing an ordinary field invalidates only the current AI binding on the p
 		assert.equal(next.querySelector('[data-ai-proposal]').hidden, true);
 	} finally { fixture.dom.window.close(); }
 });
+
+for (const change of ['close', 'replace form', 'rebind author', 'change identity', 'edit snippet']) test(`authoring never reads a stale form after settings when users ${change}`, async () => {
+	const settings = Promise.withResolvers();
+	const calls = [];
+	const fixture = BrowserFixture.create((path, method, body, signal) => { calls.push({ path, signal }); return settings.promise; });
+	try {
+		const { form, root } = await BrowserFixture.editor(fixture);
+		let reads = 0;
+		const read = () => { reads++; return { library: 'library', entry: {} }; };
+		fixture.client.bindAuthor(root, read, () => {});
+		const generation = fixture.client.click({ target: root.querySelector('[data-ai-generate]') });
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].path, '/settings');
+		assert.ok(calls[0].signal);
+		if (change === 'close') fixture.client.cancel();
+		if (change === 'replace form') root.replaceWith(root.cloneNode(true));
+		if (change === 'rebind author') fixture.client.bindAuthor(root, read, () => {});
+		if (change === 'change identity') fixture.client.identity = () => 'another account';
+		if (change === 'edit snippet') form.querySelector('#replace').dispatchEvent(new fixture.window.Event('input', { bubbles: true }));
+		settings.resolve({ status: BrowserFixture.status });
+		await generation;
+		assert.equal(reads, 0);
+		assert.equal(calls.length, 1);
+		assert.deepEqual(fixture.errors, []);
+	} finally { fixture.dom.window.close(); }
+});
+
+test('authoring rechecks cancellation after an asynchronous snippet read', async () => {
+	let authors = 0;
+	const fixture = BrowserFixture.create(async path => { if (path === '/author') authors++; return { status: BrowserFixture.status }; });
+	try {
+		const { root } = await BrowserFixture.editor(fixture);
+		const reading = Promise.withResolvers(); const entry = Promise.withResolvers();
+		fixture.client.bindAuthor(root, () => { reading.resolve(); return entry.promise; }, () => {});
+		const generation = fixture.client.click({ target: root.querySelector('[data-ai-generate]') });
+		await reading.promise;
+		fixture.client.cancel();
+		entry.resolve({ library: 'library', entry: {} });
+		await generation;
+		assert.equal(authors, 0);
+		assert.deepEqual(fixture.errors, []);
+	} finally { fixture.dom.window.close(); }
+});
+
+test('regenerating a draft preserves edits and discard remains unavailable during apply', async () => {
+	const regeneration = Promise.withResolvers(); const applying = Promise.withResolvers();
+	const proposal = text => ({ status: BrowserFixture.status, proposal: { title: text, content: { type: 'plain_text', text } } });
+	let authors = 0; let pauseSettings = false;
+	const fixture = BrowserFixture.create(async path => {
+		if (path === '/author') return ++authors === 1 ? proposal('First proposal') : regeneration.promise;
+		return pauseSettings ? applying.promise : { status: BrowserFixture.status };
+	});
+	try {
+		const { form, root } = await BrowserFixture.editor(fixture);
+		const generate = root.querySelector('[data-ai-generate]'); const draft = root.querySelector('[data-ai-draft]');
+		const discard = root.querySelector('[data-ai-discard]'); const apply = root.querySelector('[data-ai-apply]');
+		await fixture.client.click({ target: generate });
+		const generation = fixture.client.click({ target: generate });
+		await BrowserFixture.tick();
+		assert.equal(authors, 2);
+		draft.value = 'Reviewed original draft';
+		regeneration.resolve(proposal('Delayed regeneration'));
+		await generation;
+		assert.equal(draft.value, 'Reviewed original draft');
+		pauseSettings = true;
+		const pending = fixture.client.click({ target: apply });
+		assert.equal(discard.disabled, true);
+		await fixture.client.click({ target: discard });
+		assert.equal(root.querySelector('[data-ai-proposal]').hidden, false);
+		applying.resolve({ status: BrowserFixture.status });
+		await pending;
+		assert.equal(form.querySelector('#replace').value, 'Reviewed original draft');
+		assert.equal(form.querySelector('#snippet-title').value, 'First proposal');
+		assert.equal(discard.disabled, false);
+		assert.deepEqual(fixture.errors, []);
+	} finally { fixture.dom.window.close(); }
+});
