@@ -320,13 +320,9 @@ export class Server {
 		app.get('/api/v2/library-view/:id', async (req, res) => Server.result(res, req.ctx, { library: Libraries.view(req.ctx, await Libraries.hydrate(await Libraries.raw(req.ctx, req.params.id))) }));
 		app.get('/api/v2/search', async (req, res) => {
 			const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 200).toLowerCase() : '';
-			const results = [];
-			if (query) for (const library of await Libraries.list(req.ctx)) {
-				if (library.name.toLowerCase().includes(query)) results.push({ library: library._id, title: library.name, name: 'Library' });
-				for (const snippet of library.snippets) if ((snippet.effective_trigger || '').toLowerCase().includes(query) || (snippet.title || '').toLowerCase().includes(query) || snippet.replace.toLowerCase().includes(query)) results.push({ library: library._id, snippet: snippet.id, title: snippet.title || snippet.effective_trigger || 'Untitled snippet', name: library.name, preview: snippet.replace.slice(0, 240) });
-				if (results.length > 60) break;
-			}
-			res.render('ajax/search', { query, results: results.slice(0, 60), truncated: results.length > 60 });
+			const limit = 60;
+			const results = query ? await Libraries.search(req.ctx, query, limit + 1) : [];
+			res.render('ajax/search', { query, results: results.slice(0, limit), truncated: results.length > limit });
 		});
 		app.get('/api/v2/mobile-apps', async (req, res) => {
 			const [iosQrcode, androidQrcode] = await Promise.all([
