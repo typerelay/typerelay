@@ -85,6 +85,7 @@ export class MobileApp {
    const button = control.querySelector<HTMLButtonElement>('.mobile-select-button')!; const menu = control.querySelector<HTMLElement>('.mobile-select-menu')!;
    button.onclick = () => MobileApp.toggleAnchoredMenu(control, menu, button);
    for (const option of menu.querySelectorAll<HTMLButtonElement>('[data-mobile-option]')) option.onclick = () => {
+    if (select.disabled) return;
     select.value = option.dataset.mobileOption!; control.querySelector<HTMLElement>('[data-mobile-select-label]')!.textContent = option.textContent || option.dataset.mobileOption!;
     for (const item of menu.querySelectorAll<HTMLElement>('[data-mobile-option]')) item.setAttribute('aria-selected', String(item === option));
     menu.hidden = true; button.setAttribute('aria-expanded', 'false'); select.dispatchEvent(new Event('input', { bubbles: true })); select.dispatchEvent(new Event('change', { bubbles: true }));
@@ -265,9 +266,11 @@ export class MobileApp {
   };
   const selector = MobileApp.$('edit-library') as HTMLSelectElement;
   selector.onchange = () => {
-   if (selector.disabled || MobileApp.editing?.id) return;
+   const owner = MobileApp.editing;
+   if (!owner) return;
+   if (selector.disabled || owner.id || MobileApp.editorSaving) { selector.value = owner.library; return; }
    const option = selector.selectedOptions[0];
-   MobileApp.editing = { library: option.value, destination_audience: option.dataset.audience!, revision: Number(option.dataset.revision), operation_id: crypto.randomUUID(), source_library: MobileApp.editing?.source_library, source_id: MobileApp.editing?.source_id };
+   MobileApp.editing = { ...owner, library: option.value, destination_audience: option.dataset.audience!, revision: Number(option.dataset.revision) };
    MobileApp.scheduleDraft();
   };
   MobileApp.$('editor-form').addEventListener('input', MobileApp.scheduleDraft);
@@ -330,7 +333,7 @@ export class MobileApp {
   MobileApp.richView?.content();
   const fields = Object.fromEntries(['title','trigger','snippet-type','language','replace','edit-library'].map(id => [id, MobileApp.input(id).value]));
   const original = MobileApp.template?.original;
-  await MobileApp.writeDraft({ editing: MobileApp.editing, fields, richSource: !!MobileApp.richView?.source, original: ['plain_text', 'template'].includes(original?.type) ? original : undefined, variables: MobileApp.template?.variables || {} });
+  await MobileApp.writeDraft({ editing: MobileApp.editing, fields, destinationLocked: MobileApp.input('edit-library').disabled, richSource: !!MobileApp.richView?.source, original: ['plain_text', 'template'].includes(original?.type) ? original : undefined, variables: MobileApp.template?.variables || {} });
  }
  static writeDraft(draft: object | null) {
   const owner = MobileApp.editing;
@@ -388,12 +391,13 @@ export class MobileApp {
     }
    }
    if (owner !== MobileApp.editing) return;
+   // A lost reply may follow a committed create. Only its original destination can replay that receipt.
+   for (const control of editor.querySelectorAll<HTMLButtonElement | HTMLSelectElement>('#edit-library, [data-mobile-select="edit-library"] button')) control.disabled = true;
    const result = await Native.call('save', { ...owner, entry, resume: true });
    if (owner !== MobileApp.editing) return;
    if (result?.rebase && owner) {
     const editing = { ...result.rebase, destination_audience: owner.destination_audience, operation_id: crypto.randomUUID() };
     MobileApp.editing = editing; MobileApp.editorDirty = true;
-    for (const control of editor.querySelectorAll<HTMLButtonElement | HTMLSelectElement>('#edit-library, [data-mobile-select="edit-library"] button')) control.disabled = true;
     await MobileApp.persistDraft();
     if (editing !== MobileApp.editing) return;
     await Native.call('save', { ...editing, entry });
@@ -438,16 +442,7 @@ export class MobileApp {
    event.preventDefault();
    if (!visible()) return;
    const button = form.querySelector<HTMLButtonElement>('[type=submit]')!;
-   void MobileApp.busy(button, async () => {
-    const request = target(); const values = Object.fromEntries(new FormData(form));
-    const output = await Native.call('keyboard_render', { ...request, values, clipboard: true, selection_key: '' });
-    if (!visible()) return;
-    const keys = TemplateRuntime.keyNames(output); if (keys) throw new Error(keys + ' key actions cannot run on mobile.');
-    await Native.plugin.copy({ text: output.text, html: output.html, rtf: output.rtf });
-    if (!visible()) return;
-    await Native.call('keyboard_usage', { ...request, selection_key: output.selection_key, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
-    MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : 'Copied');
-   });
+   void MobileApp.busy(button, () => MobileApp.copySelection(selection, Object.fromEntries(new FormData(form)), () => !!visible()));
   };
   const edit = document.getElementById('edit-from-detail');
   if (edit) edit.onclick = () => {
@@ -499,7 +494,7 @@ export class MobileApp {
     if (!destination) return;
     const editing = { library: destination._id, destination_audience: destination.audience, revision: destination.editor_revision, operation_id: crypto.randomUUID(), source_library: source._id, source_id: draft.editing.source_id || draft.editing.id };
     await MobileApp.closeReview(detail); Auth.assert(session);
-    await MobileApp.openEditor(destination, undefined, { ...draft, editing, fields: { ...draft.fields, trigger: '', 'edit-library': destination._id } }, draft.editing.operation_id);
+    await MobileApp.openEditor(destination, undefined, { ...draft, editing, destinationLocked: false, fields: { ...draft.fields, trigger: '', 'edit-library': destination._id } }, draft.editing.operation_id);
    }); };
   }
   Modal.getOrCreateInstance(detail).show();
@@ -623,17 +618,25 @@ export class MobileApp {
  };
  static async copySnippet(library: Library, snippet: Snippet) {
   const selection = { library: library._id, id: snippet.id, revision: snippet.revision, record_key: snippet.record_key, session: Auth.version };
-  if (!MobileApp.findDetail(selection)) return;
-  const request = { library: selection.library, id: selection.id, record_key: selection.record_key, generation: MobileApp.state.generation };
   const variables = snippet.content.variables || {};
   const values = Object.fromEntries(Object.entries(variables).map(([name, definition]) => [name, definition.default || '']));
-  const output = await Native.call('keyboard_render', { ...request, values, clipboard: true, selection_key: '' });
-  if (!MobileApp.findDetail(selection)) return;
-  const keys = TemplateRuntime.keyNames(output); if (keys) throw new Error('Snippets with ' + keys + ' key actions cannot be copied on mobile.');
-  await Native.plugin.copy({ text: output.text, html: output.html, rtf: output.rtf });
+  await MobileApp.copySelection(selection, values);
+ }
+ static async copySelection(selection: SnippetSelection, values: Record<string, unknown>, visible?: () => boolean) {
+  const current = () => MobileApp.findDetail(selection) && (!visible || visible());
+  if (!current()) return;
+  const request = { library: selection.library, id: selection.id, record_key: selection.record_key, generation: MobileApp.state.generation };
+  let output;
+  try {
+   output = await Native.call('keyboard_render', { ...request, values, clipboard: true, selection_key: '' });
+   if (!current()) return;
+   const keys = TemplateRuntime.keyNames(output); if (keys) throw new Error('Snippets with ' + keys + ' key actions cannot be copied on mobile.');
+   await Native.plugin.copy({ text: output.text, html: output.html, rtf: output.rtf });
+  } catch (error) { if (current()) throw error; return; }
+  // Only the rendered selection and account need to survive a successful clipboard write.
   if (!MobileApp.findDetail(selection)) return;
   await Native.call('keyboard_usage', { ...request, selection_key: output.selection_key, kind: 'copy', characters: output.characters ?? [...output.text].length }).catch(() => undefined);
-  if (MobileApp.findDetail(selection)) MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : 'Snippet copied');
+  if (current()) MobileApp.toast(output.cursor ? 'Copied text. Cursor positioning was omitted.' : visible ? 'Copied' : 'Snippet copied');
  }
  static async deleteSnippet(library: Library, snippet: Snippet, closeEditor = false) {
   if (!library.permissions.edit) throw new Error('This library is read-only.');

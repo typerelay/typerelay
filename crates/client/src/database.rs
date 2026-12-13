@@ -26,6 +26,13 @@ pub struct Database {
 }
 
 #[derive(Debug)]
+pub(crate) struct MissingSnapshotImage;
+impl std::fmt::Display for MissingSnapshotImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.write_str("Rich text image is not available locally") }
+}
+impl std::error::Error for MissingSnapshotImage {}
+
+#[derive(Debug)]
 pub(crate) struct SnapshotLimit(&'static str);
 impl std::fmt::Display for SnapshotLimit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.write_str(self.0) }
@@ -560,7 +567,7 @@ impl Database {
             for record in records.iter().filter(|record| record["state"] == "active" && !collisions.contains(record["effective_trigger"].as_str().unwrap_or(""))) {
                 for asset in record["content"]["assets"].as_array().into_iter().flatten() {
                     let exists: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1)", [asset.as_str().unwrap_or("")], |row| row.get(0))?;
-                    ensure!(exists, "Rich text image is not available locally");
+                    ensure!(exists, MissingSnapshotImage);
                 }
                 snapshot.identify(record["effective_trigger"].as_str().unwrap_or_default(), typerelay_core::Identity {
                     id: record["id"].as_str().context("Missing ID")?.into(), library: library.clone(), revision: record["revision"].as_i64().context("Missing revision")?, fingerprint: Self::fingerprint(record)?,
@@ -712,7 +719,10 @@ impl Database {
         statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?.map(|row| { let (seq, text) = row?; Ok((seq, serde_json::from_str(&text)?)) }).collect()
     }
     pub fn next_pending(&self) -> Result<Option<(i64, Value)>> {
-        let Some((seq, text)) = self.connection.query_row("SELECT seq,operation FROM outbox ORDER BY seq LIMIT 1", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).optional()? else { return Ok(None); };
+        self.next_pending_after(0)
+    }
+    pub(crate) fn next_pending_after(&self, previous: i64) -> Result<Option<(i64, Value)>> {
+        let Some((seq, text)) = self.connection.query_row("SELECT seq,operation FROM outbox WHERE seq>?1 ORDER BY seq LIMIT 1", [previous], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).optional()? else { return Ok(None); };
         Ok(Some((seq, serde_json::from_str(&text)?)))
     }
     pub fn latest_pending_seq(&self) -> Result<i64> {
@@ -1185,7 +1195,7 @@ impl Database {
         transaction.commit()?;
         Ok(())
     }
-    fn record_assets(records: &[Value]) -> std::collections::BTreeSet<&str> {
+    pub(crate) fn record_assets(records: &[Value]) -> std::collections::BTreeSet<&str> {
         records.iter().flat_map(|record| record["content"]["assets"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect()
     }
     fn apply_library_asset_sources(&self, response: &Value) -> Result<()> {
@@ -1729,9 +1739,9 @@ impl Database {
         pending.retain(|(_, operation)| !operation.is_null());
         Ok(())
     }
-    fn operation_mentions_library(operation: &Value, matches: impl Fn(&str) -> bool) -> bool {
+    pub(crate) fn operation_libraries(operation: &Value) -> impl Iterator<Item=&str> {
         [&operation["library"], &operation["body"]["destination_library"], &operation["source"], &operation["destination"]]
-            .into_iter().filter_map(Value::as_str).any(matches)
+            .into_iter().filter_map(Value::as_str)
     }
     fn apply_server_removals(&self, response: &Value, admission_failed: bool) -> Result<Vec<(i64, Value)>> {
         let mut tombstoned = std::collections::BTreeSet::new();
@@ -1796,7 +1806,7 @@ impl Database {
         if !purged.is_empty() {
             let mut recovered = Vec::new();
             for (seq, operation) in &mut pending {
-                if Self::operation_mentions_library(operation, |id| purged.contains(id)) {
+                if Self::operation_libraries(operation).any(|id| purged.contains(id)) {
                     if operation["kind"] == "batch" && operation["library"].as_str().is_some_and(|id| !purged.contains(id))
                         && let Some(items) = operation["body"]["items"].as_array_mut() {
                         items.retain(|item| item["value"].is_object());
@@ -1833,7 +1843,7 @@ impl Database {
                 revoked.insert(id);
             }
             for (seq, operation) in &mut pending {
-                if Self::operation_mentions_library(operation, |id| revoked.contains(id)) {
+                if Self::operation_libraries(operation).any(|id| revoked.contains(id)) {
                     self.recover_operation(operation, "Library access was removed")?;
                     self.connection.execute("DELETE FROM outbox WHERE seq=?1", [*seq])?;
                     *operation = Value::Null;
@@ -1857,6 +1867,8 @@ impl Database {
             }
             if changed {
                 self.connection.execute("UPDATE libraries SET data=?2,version=version+1 WHERE id=?1", params![id,library.to_string()])?;
+                // Acknowledging another library rebuilds pending projections from this baseline.
+                self.connection.execute("UPDATE base_libraries SET data=json_set(data,'$.permissions',json(?2)) WHERE id=?1", params![id,library["permissions"].to_string()])?;
             }
         }
         let Some(mut current) = self.meta("conflicts")? else { return Ok(()); };

@@ -1310,3 +1310,67 @@ test('the mobile statistics link preserves its view across web login', async t =
  assert.equal(opened.searchParams.get('view'), 'statistics');
  assert.equal(opened.hash, '#statistics');
 });
+
+for (const outcome of ['dismiss', 'sign out', 'revoke', 'replace', 'failure']) test('detail copy completion after ' + outcome, async () => {
+ const { dom, app, Auth, document, detail, library, a } = await detailFixture();
+ try {
+  const started = Promise.withResolvers(); const finished = Promise.withResolvers();
+  const usage = []; const toasts = []; let job;
+  app.busy = (_button, run) => { job = run(); };
+  app.toast = message => toasts.push(message);
+  dom.window.Native = {
+   plugin: { copy: async () => { started.resolve(); return finished.promise; } },
+   call: async (action, request) => {
+    if (action === 'keyboard_render') return { fields: [], text: 'Copy', characters: 4, selection_key: 'bound' };
+    assert.equal(action, 'keyboard_usage'); usage.push([request.selection_key, request.record_key, request.kind, request.characters]);
+   },
+  };
+  await app.use(library, a);
+  document.querySelector('#fill-form').requestSubmit();
+  await started.promise;
+  dom.window.Modal.getInstance(detail).hide();
+  if (outcome === 'sign out') ++Auth.version;
+  if (outcome === 'revoke') library.permissions.read = false;
+  if (outcome === 'replace') a.record_key = 'replacement';
+  if (outcome === 'failure') finished.reject(Error('Copy failed'));
+  else finished.resolve();
+  await job;
+  assert.deepEqual(usage, outcome === 'dismiss' ? [['bound', a.record_key, 'copy', 4]] : []);
+  assert.deepEqual(toasts, []);
+ } finally { dom.window.close(); }
+});
+
+for (const failure of ['publish', 'clear']) test('library switching cannot duplicate an interrupted create after failed ' + failure, async t => {
+ const { app, window, library, close } = await mobileEditorFixture(t);
+ app.state.libraries.push({ ...library, _id: 'team', audience: 'shared', editor_revision: 5, name: 'Team' });
+ const operations = new Set(); let failed = false;
+ app.sync = async () => {};
+ window.Native.call = async (action, request) => {
+  if (action === 'draft') {
+   if (request.draft === null && failure === 'clear' && !failed) { failed = true; throw Error('Clear failed'); }
+   app.state.draft = structuredClone(request.draft); return;
+  }
+  assert.equal(action, 'save');
+  assert.equal(request.library, library._id);
+  operations.add(request.operation_id);
+  if (failure === 'publish' && !failed) { failed = true; throw Error('Publish failed'); }
+  return { id: 'saved', library: library._id };
+ };
+ await app.openEditor(library);
+ const choose = id => app.$('editor-form').querySelector('[data-mobile-select="edit-library"] [data-mobile-option="' + id + '"]').click();
+ choose('team'); assert.equal(app.editing.library, 'team');
+ choose(library._id); assert.equal(app.editing.library, library._id);
+ const operation = app.editing.operation_id;
+ app.$('replace').value = 'Copy'; app.scheduleDraft();
+ await assert.rejects(app.save(), /failed/);
+ for (const reopen of [false, true]) {
+  if (reopen) { close(); await app.editorCloseJob; await app.resumeDraft(); }
+  assert.equal(app.$('edit-library').disabled, true);
+  assert.equal(app.$('editor-form').querySelector('[data-mobile-select="edit-library"] .mobile-select-button').disabled, true);
+  choose('team'); assert.equal(app.editing.library, library._id);
+  choose(library._id); assert.equal(app.editing.operation_id, operation);
+ }
+ await app.save(); await app.editorCloseJob;
+ assert.deepEqual([...operations], [operation]);
+ assert.equal(app.state.draft, null);
+});
