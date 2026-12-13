@@ -521,6 +521,40 @@ test('saving a mobile rich snippet caches the image and preserves the same URL i
  } finally { dom.window.close(); }
 });
 
+test('open conflicts show link targets and reconcile new, pending and resolved cards in place', async () => {
+ const { dom, app, document, state } = await detailFixture();
+ try {
+  dom.window.reviewConflict = pug.compileFile(fileURLToPath(new URL('../views/ajax/review-conflict.pug', import.meta.url)));
+  const content = host => ({ content: { type: 'rich_text', text: 'Site', markdown: '[Site](https://' + host + '/)<script>unsafe</script>' } });
+  const first = { _id: 'one', library: 'library', base_revision: 1, local: content('mine.test'), server: content('theirs.test') };
+  const second = { _id: 'two', library: 'library', base_revision: 2 };
+  state.conflicts = [first]; state.libraries = [];
+  await app.showReview('conflicts');
+  const body = document.querySelector('[data-review-conflicts]');
+  const card = body.querySelector('article');
+  assert.deepEqual([...card.querySelectorAll('pre')].map(node => node.textContent), [first.local.content.markdown, first.server.content.markdown]);
+  assert.equal(card.querySelector('script'), null);
+  const review = conflicts => app.reconcile({ ...state, conflicts });
+  const button = card.querySelector('[data-choice="local"]');
+  button.focus(); button.dataset.operation = 'retry';
+  review([second, first]); review([second, first]);
+  assert.equal(body.querySelectorAll('article').length, 2);
+  assert.equal(document.activeElement, button); assert.equal(button.dataset.operation, 'retry');
+  let job; const calls = [];
+  app.busy = (_, operation) => { job = operation(); }; app.load = app.sync = async () => {};
+  dom.window.Native = { call: async (action, data) => calls.push({ action, ...data }) };
+  body.querySelector('[data-review-conflict="two"] [data-choice="local"]').click(); await job;
+  assert.equal(calls[0].id, 'two'); assert.equal(calls[0].base_revision, 2);
+  review([]);
+  assert.equal(body.querySelectorAll('article').length, 0);
+  assert.equal(body.querySelector('.empty-state').hidden, false);
+  review([{ ...second, pending_choice: 'server' }]);
+  assert.equal(body.querySelector('.empty-state').hidden, true);
+  assert.equal(body.querySelector('[data-pending-choice="server"]').hidden, false);
+  assert.equal(body.querySelectorAll('[data-resolve]:not([hidden])').length, 0);
+ } finally { dom.window.close(); }
+});
+
 test('pending mobile conflict shows the queued choice without offering a conflicting retry', () => {
  const renderReview = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
  for (const pending_choice of [undefined, 'local', 'server']) {
@@ -534,7 +568,7 @@ test('pending mobile conflict shows the queued choice without offering a conflic
 
 test('queueing a choice updates the open card and removes only that card after sync', async () => {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
- const update = source.slice(source.indexOf("  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')"), source.indexOf("  const draftPreview = "));
+ const update = source.slice(source.indexOf("  const reviewBody = document.querySelector<HTMLElement>('[data-review-conflicts]')"), source.indexOf("  const draftPreview = "));
  const renderReview = pug.compileFile(fileURLToPath(new URL('../views/ajax/review.pug', import.meta.url)));
  const conflicts = [{ _id: 'one', library: 'A', base_revision: 1 }, { _id: 'two', library: 'B', base_revision: 1 }];
  const dom = new JSDOM(renderReview({ mode: 'conflicts', title: 'Conflicts', items: conflicts }), { runScripts: 'outside-only' });
@@ -678,7 +712,7 @@ test('a native failure links to recovered edits and clears on the next resolved 
  const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
  const dom = new JSDOM(shell, { runScripts: 'outside-only' });
  try {
-  const update = source.slice(source.indexOf("  MobileApp.$('sync-failure').hidden"), source.indexOf("  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')"));
+  const update = source.slice(source.indexOf("  MobileApp.$('sync-failure').hidden"), source.indexOf("  const reviewBody = document.querySelector<HTMLElement>('[data-review-conflicts]')"));
   const bind = source.split('\n').find(line => line.includes("$('sync-failure').onclick"));
   let opened;
   dom.window.MobileApp = { $: id => dom.window.document.getElementById(id), showReview: async mode => { opened = mode; } };
@@ -835,6 +869,26 @@ test('discard and delete clear the draft after queued writes and suppress late c
    assert.deepEqual(writes, ['first', 'second', null]); assert.equal(app.editing, null); assert.equal(app.editorDirty, false);
   } finally { dom.window.close(); }
  }
+});
+
+test('editor image cache shares requests, evicts removed images and ignores replies after close', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const methods = source.slice(source.indexOf(' static async hydrateImages('), source.indexOf(' static scheduleDraft')) + source.slice(source.indexOf(' static async finishEditorClose('), source.indexOf(' static restoreLoginServer('));
+ const dom = new JSDOM('<div id="rich-editor"><img data-asset="first"><img data-asset="first"></div>', { runScripts: 'outside-only' });
+ try {
+  const pending = Promise.withResolvers(); const calls = [];
+  dom.window.Native = { call: async (action, { id }) => { calls.push(id); return id === 'first' ? { url: 'data:image/png;base64,YQ==' } : pending.promise; } };
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static assetURLs = new Map(); static $(id) { return document.getElementById(id); } ' + methods + '}'));
+  const app = dom.window.MobileApp; const [first, other] = dom.window.document.querySelectorAll('img');
+  await Promise.all([app.hydrateImages(), app.hydrateImages()]);
+  assert.deepEqual(calls, ['first']); assert.equal(first.src, other.src); assert.ok(first.src);
+  first.remove(); other.dataset.asset = 'later'; other.removeAttribute('src');
+  const hydrate = app.hydrateImages();
+  assert.deepEqual([...app.assetURLs.keys()], ['later']);
+  await app.finishEditorClose();
+  pending.resolve({ url: 'data:image/png;base64,Yg==' }); await hydrate;
+  assert.equal(app.assetURLs.size, 0); assert.equal(other.src, '');
+ } finally { dom.window.close(); }
 });
 
 test('the mobile Image dialog preserves the editor on insert and cancellation', async () => {

@@ -48,12 +48,13 @@ impl std::error::Error for StaleKeyboardSnapshot {}
 impl Mobile {
     fn text<'a>(request: &'a Value, key: &str) -> Result<&'a str> { request[key].as_str().with_context(|| format!("Missing {key}")) }
     fn receipt_time() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as i64).unwrap_or(i64::MAX) }
-    /// Receipts keep save/delete/trash idempotency for 30 days. Legacy receipts predate the timestamp, so they are stamped on first sight and expire 30 days later instead of dropping idempotency for in-flight operations on open.
+    /// Keep receipts for 30 days from creation or first sight, and longer while a saved draft can retry the operation.
     fn prune_receipts(db: &Database) -> Result<()> {
         let now = Self::receipt_time();
         let cutoff = now - 30 * 24 * 60 * 60;
         db.connection.execute("UPDATE meta SET value=json_set(value,'$.at',?1) WHERE (key LIKE 'mobile-save-%' OR key LIKE 'mobile-delete-%' OR key LIKE 'mobile-trash-%') AND json_type(value)='object' AND json_extract(value,'$.at') IS NULL", [now])?;
-        db.connection.execute("DELETE FROM meta WHERE (key LIKE 'mobile-save-%' OR key LIKE 'mobile-delete-%' OR key LIKE 'mobile-trash-%') AND CAST(json_extract(value,'$.at') AS INTEGER) < ?1", [cutoff])?;
+        db.connection.execute("DELETE FROM meta WHERE (key LIKE 'mobile-save-%' OR key LIKE 'mobile-delete-%' OR key LIKE 'mobile-trash-%') AND CAST(json_extract(value,'$.at') AS INTEGER) < ?1
+            AND key IS NOT (SELECT 'mobile-save-' || json_extract(value,'$.editing.operation_id') FROM meta WHERE key='mobile_draft')", [cutoff])?;
         Ok(())
     }
     fn signed_out_snapshot() -> Value { json!({"generation":"signed-out","libraries":[]}) }

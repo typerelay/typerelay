@@ -1,0 +1,13 @@
+article.settings-section.review-card(data-review-conflict=item._id data-library=item.library data-revision=item.base_revision)
+	if item.library_name
+		h3= item.library_name
+	each label, key in {local: 'My version', server: 'Server version'}
+		- var version = item[key]
+		span.eyebrow= label
+		h3= version ? (version.title || version.trigger || 'Untitled snippet') : 'Deleted snippet'
+		pre.review-content= version && version.content && (version.content.markdown || version.content.text) || ''
+	p(data-review-stale hidden) This library changed. Reopen Conflicts to review the latest version.
+	p(data-pending-choice="local" hidden=item.pending_choice !== 'local') Waiting to sync your version.
+	p(data-pending-choice="server" hidden=item.pending_choice !== 'server') Waiting to sync the server version.
+	button.secondary-button(type="button" data-resolve=item._id data-choice="server" hidden=!!item.pending_choice) Keep server
+	button.primary-button(type="button" data-resolve=item._id data-choice="local" hidden=!!item.pending_choice) Keep my version

@@ -1856,11 +1856,23 @@ impl Database {
     }
     fn apply_snapshot(&self, response: &Value, ack: Option<(i64, &Value)>) -> Result<()> {
 		let mut merged_source=None;
-        if let Some(rows)=response["personal_abbreviations"].as_array() {
-            let mut stored=self.meta("personal_abbreviations")?.and_then(|value|value.as_array().cloned()).unwrap_or_default();
-            for row in rows { let purged:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM snippets WHERE id=?1 AND json_extract(data,'$.state')='purged')",[row["snippet"].as_str().unwrap_or("")],|row|row.get(0))?; if purged { continue; }
-            if let Some(old)=stored.iter_mut().find(|old|old["snippet"]==row["snippet"]) { if old["revision"].as_i64().unwrap_or(0)<=row["revision"].as_i64().unwrap_or(0) { *old=row.clone(); } } else { stored.push(row.clone()); } }
-            self.set_meta("personal_abbreviations", &json!(stored))?;
+        if let Some(rows) = response["personal_abbreviations"].as_array().filter(|rows| !rows.is_empty()) {
+            let mut stored = match self.meta("personal_abbreviations")? { Some(Value::Array(rows)) => rows, _ => Vec::new() };
+            let mut positions = stored.iter().enumerate().filter_map(|(index, row)| row["snippet"].as_str().map(|id| (id.to_owned(), index))).collect::<std::collections::HashMap<_, _>>();
+            let ids = rows.iter().filter_map(|row| row["snippet"].as_str()).collect::<Vec<_>>();
+            let mut query = self.connection.prepare("SELECT id FROM snippets WHERE id IN (SELECT value FROM json_each(?1)) AND json_extract(data,'$.state')='purged'")?;
+            let purged = query.query_map([serde_json::to_string(&ids)?], |row| row.get(0))?.collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+            for row in rows {
+                let id = row["snippet"].as_str().context("Missing personal abbreviation snippet")?;
+                if purged.contains(id) { continue; }
+                if let Some(&index) = positions.get(id) {
+                    if stored[index]["revision"].as_i64().unwrap_or(0) <= row["revision"].as_i64().unwrap_or(0) { stored[index] = row.clone(); }
+                } else {
+                    positions.insert(id.to_owned(), stored.len());
+                    stored.push(row.clone());
+                }
+            }
+            self.set_meta("personal_abbreviations", &Value::Array(stored))?;
         }
         if response["capabilities"]["personal_abbreviations"]==1 { self.set_meta("personal_capability", &json!(1))?; }
         let mut blocked = std::collections::BTreeSet::new();
@@ -1995,7 +2007,12 @@ impl Database {
                 let content = value["content"].clone();
                 let record = json!({"id":snippet_id,"trigger":value["trigger"],"title":entry.title,"content":content,"position":position,"state":"active","revision":previous.map(|record| record["revision"].clone()).unwrap_or(json!(1))});
                 self.put_record(&id, &record)?;
-                if managed.is_some() && previous.is_none_or(|record| record["replace"] != entry.replace) { changes.push(json!({"id":snippet_id,"base_revision":previous.map(|record|record["revision"].clone()),"base":previous,"value":value})); }
+                // The legacy server stored editable fields alongside IDs and revisions. Apply the same defaults and normalization as the YAML reader.
+                let unchanged = previous.is_some_and(|record| {
+                    let fields = ["trigger","replace","title","type","language","variables"].into_iter().filter_map(|key| record.get(key).filter(|field| !field.is_null()).map(|field| (key.to_owned(), field.clone()))).collect();
+                    serde_json::from_value::<Match>(Value::Object(fields)).is_ok_and(|old| old.value() == value)
+                });
+                if managed.is_some() && !unchanged { changes.push(json!({"id":snippet_id,"base_revision":previous.map(|record|record["revision"].clone()),"base":previous,"value":value})); }
             }
             for previous in &baseline {
                 if !document.matches.iter().any(|entry| previous["trigger"] == entry.trigger) {
@@ -2261,6 +2278,21 @@ mod tests {
         db.edit(&file, Some(0), Some(fixed)).unwrap();
         assert_eq!(db.snapshot().unwrap().len(), 2);
     }
+    #[test]
+    fn personal_abbreviation_batch_preserves_order_revisions_and_purge_markers() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.put_record("library", &json!({"id":"purged","state":"purged","revision":1})).unwrap();
+        let row = |snippet: &str, revision: i64, trigger: &str| json!({"snippet":snippet,"revision":revision,"trigger":trigger});
+        let original = json!([row("a", 4, "first"), row("b", 2, "second")]);
+        db.set_meta("personal_abbreviations", &original).unwrap();
+        let batch = json!({"personal_abbreviations":[row("b", 3, "latest"), row("c", 1, "third"), row("purged", 3, "gone"), row("a", 3, "old"), row("c", 1, "corrected"), row("b", 2, "stale")]});
+        for _ in 0..2 {
+            db.apply(&batch, None).unwrap();
+            assert_eq!(db.meta("personal_abbreviations").unwrap().unwrap(), json!([original[0],row("b", 3, "latest"),row("c", 1, "corrected")]));
+        }
+    }
+
     #[test]
     fn personal_abbreviations_are_offline_overlays_with_independent_revisions() {
         let fixture=Fixture::new(); let db=fixture.db();
@@ -2584,6 +2616,48 @@ mod tests {
         db.trash_action(&target, "restore").unwrap();
         assert_eq!(db.editor("Destination").unwrap().entries[0], activated);
     }
+    #[test]
+    fn managed_yaml_metadata_survives_migration_and_the_first_pull() {
+        let fixture = Fixture::new();
+        let sync = fixture.directory.parent().unwrap().join("sync");
+        fs::create_dir_all(&sync).unwrap();
+        let source = r#"matches:
+- {trigger: named, title: Greeting, replace: Hello}
+- {trigger: styled, type: rich_text, replace: Hello}
+- {trigger: lang, type: code, language: rust, replace: Hello}
+- {trigger: field, type: template, replace: 'Hello {{name}}', variables: {name: {default: Friend}}}
+- {trigger: same, replace: "One\nTwo"}
+"#;
+        fs::write(fixture.directory.join("mine.yml"), source).unwrap();
+        let snippets = json!([
+            {"id":"a","revision":3,"trigger":"named","replace":"Hello"},
+            {"id":"b","revision":3,"trigger":"styled","replace":"Hello"},
+            {"id":"c","revision":3,"trigger":"lang","replace":"Hello","type":"code","language":"go"},
+            {"id":"d","revision":3,"trigger":"field","replace":"Hello {{name}}","type":"template","variables":{"name":{"default":"Guest"}}},
+            {"id":"e","revision":3,"trigger":"same","replace":"One\r\nTwo","title":null}
+        ]);
+        let mut library = json!({"_id":"remote","name":"mine.yml","revision":5,"permissions":{"read":true,"edit":true},"snippets":snippets});
+        fs::write(sync.join("state.json"), json!({"files":{"remote":{"filename":"mine.yml","library":library}}}).to_string()).unwrap();
+        let db = fixture.db();
+        let pending = db.pending().unwrap();
+        let changes = pending[0].1["body"]["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 4);
+        let document: Document = serde_saphyr::from_str(source).unwrap();
+        for (index, change) in changes.iter().enumerate() {
+            assert_eq!(change["id"], snippets[index]["id"]);
+            assert_eq!(change["base_revision"], 3);
+            assert_eq!(change["value"], document.matches[index].value());
+        }
+        library["state"] = json!("active");
+        library["records"] = Value::Array(snippets.as_array().unwrap().iter().map(|entry| json!({"id":entry["id"],"state":"active","revision":3,"trigger":entry["trigger"],"content":{"version":1,"type":"plain_text","text":entry["replace"]}})).collect());
+        db.apply(&json!({"protocol":6,"libraries":[library],"accessible":["remote"]}), None).unwrap();
+        for change in changes {
+            let stored = db.record("remote", change["id"].as_str().unwrap()).unwrap().unwrap();
+            assert_eq!(stored["title"], change["value"]["title"]);
+            assert_eq!(stored["content"], change["value"]["content"]);
+        }
+    }
+
     #[test]
     fn migration_rejects_new_duplicates_across_yaml_files() {
         let fixture = Fixture::new();
