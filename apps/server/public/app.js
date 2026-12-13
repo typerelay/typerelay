@@ -38,7 +38,7 @@ class TypeRelay {
 		this.avatarPicker();
 		document.addEventListener('error', event => { if (event.target.matches?.('.avatar-image')) event.target.hidden = true; }, true);
 		this.ai = new AiClient({ local: false, request: (path, method, body, signal) => this.request('ai' + path, method, body, false, signal), identity: () => location.origin + ':' + this.account + ':' + document.querySelector('#workspace')?.dataset.user, notify: (message, icon) => this.toast(message, icon), manage: () => { bootstrap.Modal.getOrCreateInstance(document.querySelector('#settings')).show(); this.settingsTab('ai'); } });
-		this.ai.bindSearch(document.querySelector('[data-ai-search]'), async () => ({}), async result => { await this.open(result.library); const snippet = this.libraries.get(result.library)?.snippets.find(item => item.id === result.id); if (!snippet || snippet.revision !== result.revision) throw Error('This snippet changed. Search again.'); bootstrap.Modal.getOrCreateInstance(document.querySelector('#search-modal')).hide(); const node = document.querySelector('#snippets [data-snippet="' + CSS.escape(result.id) + '"]'); node?.focus(); node?.scrollIntoView({ block: 'center' }); });
+		this.ai.bindSearch(document.querySelector('[data-ai-search]'), async () => ({}), result => this.openSearchResult(result.library, result.id, result.revision));
 		this.statistics = new Statistics(this);
 		this.templateEditor = new TemplateEditor(this); this.templateFill = new TemplateFill(this);
 		this.trialCountdown = new TrialCountdown(this);
@@ -61,6 +61,7 @@ class TypeRelay {
 		settings?.addEventListener('hidden.bs.modal', () => { this.settingsVersion++; for (const secret of settings.querySelectorAll('[data-secret-value]')) secret.value = ''; settings.querySelector('#access-token-secret')?.replaceChildren(); settings.querySelector('#oauth-client-secret')?.replaceChildren(); });
 		document.addEventListener('click', event => this.onClick(event).catch(error => this.toast(error.message, 'error')));
 		document.querySelector('#search')?.addEventListener('input', () => {
+			this.searchSelection = null;
 			this.searchVersion++;
 			this.searchAbort?.abort();
 			document.querySelector('#search-results').replaceChildren();
@@ -72,6 +73,7 @@ class TypeRelay {
 			document.querySelector('#search').focus();
 			this.filter().catch(error => this.toast(error.message, 'error'));
 		});
+		document.querySelector('#search-modal')?.addEventListener('hide.bs.modal', () => { if (!this.searchClosing) this.searchSelection = null; });
 		document.querySelector('#search-modal')?.addEventListener('hidden.bs.modal', () => { this.searchVersion++; clearTimeout(this.searchTimer); this.searchAbort?.abort(); this.searchFocus?.focus?.({ preventScroll: true }); if (this.searchFocus?.matches?.('[data-snippet]')) this.searchFocus.scrollIntoView({ block: 'center' }); });
 		const shortcut = document.querySelector('#search-shortcut');
 		if (shortcut && /Mac|iPhone|iPad/.test(navigator.platform)) shortcut.textContent = '⌘ K';
@@ -88,7 +90,6 @@ class TypeRelay {
 				const preview = document.querySelector('#preview'), save = document.querySelector('#record-form button[type=submit]');
 				document.querySelector('#preview-result').textContent = '';
 				preview.disabled = save.disabled = !!file;
-				yaml.value = '';
 				yaml.readOnly = !!file;
 				if (!file) return;
 				try { const source = await file.text(); if (current()) yaml.value = source; }
@@ -209,14 +210,17 @@ class TypeRelay {
 			if (trigger) counts.set(trigger, (counts.get(trigger) || 0) + 1);
 			changes.push({ library, snippet, current, trigger });
 		}
+		let changed = false;
 		for (const { library, snippet, current, trigger } of changes) {
 			const collision = counts.get(trigger) > 1;
 			if (snippet.personal === current && (snippet.effective_trigger ?? snippet.trigger) === trigger && !!snippet.abbreviation_collision === collision) continue;
+			changed = true;
 			Object.assign(snippet, { personal: current, effective_trigger: trigger, abbreviation_collision: collision });
 			if (this.selected !== library._id) continue;
 			const node = document.querySelector('#snippets [data-snippet="' + snippet.id + '"]');
 			if (node) this.updateAbbreviation(node, snippet);
 		}
+		return changed;
 	}
 	keepNewerOverrides(previous, library) {
 		if (!previous?.shared || !library.shared) return;
@@ -241,14 +245,17 @@ class TypeRelay {
 		node.querySelector('[data-personal-conflict]').hidden = !snippet.personal?.conflicts?.length;
 	}
 	async apply(result, accessConfirmed = false) {
-		if (result.personal_abbreviations) this.applyPersonal(result.personal_abbreviations, result.personal_sequence);
+		const personalChanged = result.personal_abbreviations && this.applyPersonal(result.personal_abbreviations, result.personal_sequence);
 		if (result.purged) for (const id of result.purged) {
 			const previous = this.libraries.get(id);
 			if (previous) await this.apply({ library: { ...previous, deleted: true } });
 		}
 		const removed = result.access_removed;
 		const library = removed ? { _id: removed.id, revision: removed.revision, deleted: true } : result.library;
-		if (!library) return;
+		if (!library) {
+			if (personalChanged && document.querySelector('#search-modal')?.classList.contains('show')) await this.filter();
+			return;
+		}
 		const prior = this.libraries.get(library._id);
 		// Trash and restore both bump the revision, so order every update, deletions included, by revision.
 		if (prior && prior.revision > library.revision) return;
@@ -321,8 +328,13 @@ class TypeRelay {
 		let html;
 		try { html = await this.request('search?q=' + encodeURIComponent(query), 'GET', null, true, abort.signal); } catch (error) { if (error.name === 'AbortError') return; throw error; }
 		if (version !== this.searchVersion || query !== input.value) return;
-		// Search queries are explicit navigation, never a mutation refresh.
-		document.querySelector('#search-results').replaceChildren(this.fragment(html));
+		const results = document.querySelector('#search-results');
+		const focused = results.contains(document.activeElement) && document.activeElement.dataset;
+		results.replaceChildren(this.fragment(html));
+		if (focused?.searchLibrary) {
+			const replacement = [...results.querySelectorAll('[data-search-library]')].find(row => row.dataset.searchLibrary === focused.searchLibrary && row.dataset.searchSnippet === focused.searchSnippet);
+			(replacement || input).focus({ preventScroll: true });
+		}
 		return version;
 	}
 	openSearch() {
@@ -330,6 +342,34 @@ class TypeRelay {
 		if (!document.querySelector('#search-modal').classList.contains('show')) this.searchFocus = document.activeElement;
 		bootstrap.Modal.getOrCreateInstance(document.querySelector('#search-modal')).show();
 		document.querySelector('#search').focus();
+	}
+	checkSearchSnippet(library, id, revision) {
+		const snippet = library?.state === 'active' && library.snippets.find(entry => entry.id === id);
+		if (!snippet || (revision !== undefined && snippet.revision !== revision)) throw new Error('This snippet changed. Search again.');
+	}
+	async openSearchResult(id, snippet, revision) {
+		const modal = document.querySelector('#search-modal');
+		if (!modal.classList.contains('show')) return;
+		const selection = this.searchSelection = {};
+		const current = () => this.searchSelection === selection;
+		const opening = this.open(id, { snippet, revision, current });
+		const version = this.openVersion;
+		if (!await opening || !current() || version !== this.openVersion) return;
+		this.searchFocus = snippet ? null : document.querySelector('[data-id="' + id + '"]');
+		await new Promise(resolve => {
+			modal.addEventListener('hidden.bs.modal', resolve, { once: true });
+			this.searchClosing = true;
+			try { bootstrap.Modal.getInstance(modal).hide(); } finally { this.searchClosing = false; }
+		});
+		if (!snippet || !current() || version !== this.openVersion) return;
+		const library = this.libraries.get(id);
+		this.checkSearchSnippet(library, snippet, revision);
+		if (revision === undefined) await this.editSnippet(library, snippet);
+		else {
+			const node = document.querySelector('#snippets [data-snippet="' + CSS.escape(snippet) + '"]');
+			node?.focus();
+			node?.scrollIntoView?.({ block: 'center' });
+		}
 	}
 	settingsTab(id, focus = false) {
 		const tab = document.querySelector('[data-settings-tab="' + id + '"]');
@@ -416,15 +456,33 @@ class TypeRelay {
 		const trackFocus = event => { if (event.target !== button && event.target !== document.body) restoreFocus = false; };
 		if (restoreFocus) document.addEventListener('focusin', trackFocus);
 		if (button) button.disabled = true;
-		try { const result = await this.request(path, method, body); this.applyWhiteLabel(result, path === 'white-label/domain' && method === 'PUT' ? body.hostname : undefined); return result; }
-		catch (error) { this.applyWhiteLabel(error); throw error; }
+		try { return await this.loadWhiteLabel(() => this.request(path, method, body), method !== 'GET', path === 'white-label/domain' && method === 'PUT' ? body.hostname : undefined); }
 		finally { if (button) button.disabled = false; document.removeEventListener('focusin', trackFocus); if (restoreFocus && document.activeElement === document.body) document.getElementById(button.id)?.focus({ preventScroll: true }); }
+	}
+	async loadWhiteLabel(load, write, savedHostname) {
+		if (!write && this.whiteLabelPending) return;
+		const version = this.whiteLabelVersion = (this.whiteLabelVersion || 0) + 1;
+		if (write) this.whiteLabelPending = (this.whiteLabelPending || 0) + 1;
+		try {
+			const result = await load();
+			if (version === this.whiteLabelVersion) this.applyWhiteLabel(result, savedHostname);
+			else if (write) this.whiteLabelRecheck = true;
+			return result;
+		} catch (error) {
+			if (version === this.whiteLabelVersion) this.applyWhiteLabel(error);
+			if (write || version === this.whiteLabelVersion) throw error;
+		} finally {
+			if (write) this.whiteLabelPending--;
+			if (write && !this.whiteLabelPending && this.whiteLabelRecheck) {
+				this.whiteLabelRecheck = false;
+				void this.refreshWhiteLabel().catch(() => this.toast('Could not refresh branding settings.', 'warning'));
+			}
+		}
 	}
 	async refreshWhiteLabel() { await this.whiteLabelRequest('white-label'); }
 	async whiteLabelUpload(input) {
-		const button = input;
-		button.disabled = true;
-		try { const data = new FormData(); data.append('file', input.files[0]); data.append('url', input.dataset.url); this.applyWhiteLabel(await this.upload('white-label/assets/' + input.dataset.whiteLabelFile, data)); this.toast('Brand asset saved'); } finally { button.disabled = false; }
+		input.disabled = true;
+		try { const data = new FormData(); data.append('file', input.files[0]); data.append('url', input.dataset.url); await this.loadWhiteLabel(() => this.upload('white-label/assets/' + input.dataset.whiteLabelFile, data), true); this.toast('Brand asset saved'); } finally { input.disabled = false; }
 	}
 	async tokens() {
 		await this.rows('access-tokens', 'data-access-token', '#access-tokens', 'tokensVersion');
@@ -495,19 +553,22 @@ class TypeRelay {
 	samePermissions(a, b) {
 		return a.permissions?.edit === b.permissions?.edit && a.permissions?.manage === b.permissions?.manage;
 	}
-	async open(id) {
+	async open(id, { snippet, revision, current: wanted = () => true } = {}) {
 		const version = ++this.openVersion;
 		const initial = this.libraries.get(id);
-		const result = await this.request('editor/' + id + '?format=json');
-		const html = result.html;
-		if (version !== this.openVersion) return;
+		const currentRequest = () => version === this.openVersion && wanted();
+		let result;
+		try { result = await this.request('editor/' + id + '?format=json'); }
+		catch (error) { if (currentRequest()) throw error; return; }
+		if (!currentRequest()) return;
 		const current = this.libraries.get(id);
 		if (this.revoked?.has(id) || this.tombstones.get(id) >= result.library.revision || current?.revision > result.library.revision || (current !== initial && current?.revision === result.library.revision && !this.samePermissions(current, result.library))) throw new Error('Library changed. Open it again.');
+		if (snippet) this.checkSearchSnippet(result.library, snippet, revision);
 		if (this.selected !== id) { this.selectedSnippets.clear(); this.selectionAnchor = null; }
 		this.selected = id;
 		this.libraries.set(id, result.library);
 		this.update('[data-id="' + id + '"]', '#libraries', result.card);
-		document.querySelector('#editor').replaceChildren(this.fragment(html));
+		document.querySelector('#editor').replaceChildren(this.fragment(result.html));
 		this.keepNewerOverrides(current, result.library);
 		this.syncSelection();
 		this.updateScrollTop();
@@ -515,7 +576,7 @@ class TypeRelay {
 			node.classList.toggle('active-library', node.dataset.id === id);
 			node.setAttribute('aria-pressed', String(node.dataset.id === id));
 		});
-
+		return result.library;
 	}
 	async snippetValue(fields) {
 		const text = fields.get('replace');
@@ -680,13 +741,14 @@ class TypeRelay {
 		if (form.id === 'profile-form' && this.profileSaving) return;
 		if (form.id === 'profile-form') this.profileSaving = true;
 		const addingMember = form.id === 'team-member-form';
-		if (addingMember && form.inert) return;
+		if ((addingMember || groupForm) && form.inert) return;
+		if (groupForm) { form.inert = true; this.settingsPending = (this.settingsPending || 0) + 1; }
 		const record = form.id === 'record-form';
 		if (record && (this.submitting || !this.submit || form.querySelector('#yaml')?.readOnly)) return;
 		const modal = record && document.querySelector('#form-modal');
 		const version = record && (this.formVersion = (this.formVersion || 0) + 1);
 		if (record) { this.submitting = true; modal.inert = true; }
-		const button = event.submitter || (addingMember && form.querySelector('button[type=submit]'));
+		const button = event.submitter || ((addingMember || groupForm) && form.querySelector('button[type=submit]'));
 		let restoreSubmitFocus = button === document.activeElement;
 		const trackSubmitFocus = event => { if (event.target !== button && event.target !== document.body) restoreSubmitFocus = false; };
 		if (restoreSubmitFocus) document.addEventListener('focusin', trackSubmitFocus);
@@ -739,8 +801,14 @@ class TypeRelay {
 			}
 			if (groupForm) {
 				const id = form.dataset.groupId;
-				const result = await this.request('team/groups' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', { name: data.get('name'), users: data.getAll('users'), ...(id ? { base_revision: Number(form.closest('[data-group]').dataset.revision) } : {}) });
+				const body = { name: data.get('name'), users: data.getAll('users'), ...(id ? { base_revision: Number(form.closest('[data-group]').dataset.revision) } : {}) };
+				const fingerprint = JSON.stringify(body);
+				const operations = this.groupOperations ??= new WeakMap();
+				let operation = operations.get(form);
+				if (operation?.fingerprint !== fingerprint) operations.set(form, operation = { fingerprint, id: crypto.randomUUID() });
+				const result = await this.request('team/groups' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', { ...body, operation_id: operation.id });
 				this.update('[data-group="' + result.group._id + '"]', '#groups', result.html);
+				operations.delete(form);
 				if (!id) { form.reset(); form.classList.add('d-none'); }
 				this.toast('Group saved');
 			}
@@ -751,7 +819,7 @@ class TypeRelay {
 				if (outcome?.warning) this.toast(outcome.warning, 'warning'); else this.toast('Saved');
 			}
 		} catch (error) { const warning = form.querySelector('#import-error'); if (warning) { warning.textContent = error.message; warning.hidden = false; warning.scrollIntoView?.({ block: 'nearest' }); } this.toast(error.message, 'error'); }
-		finally { if (record) { this.submitting = false; modal.inert = false; } if (credentialForm) this.settingsPending--; if (form.id === 'profile-form') this.profileSaving = false; if (addingMember) form.inert = false; if (button) button.disabled = addingMember && !form.elements.password.value; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
+		finally { if (record) { this.submitting = false; modal.inert = false; } if (credentialForm || groupForm) this.settingsPending--; if (form.id === 'profile-form') this.profileSaving = false; if (addingMember || groupForm) form.inert = false; if (button) button.disabled = addingMember && !form.elements.password.value; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
 	}
 	removeInvitation(id) {
 		document.querySelector('[data-invitation="' + id + '"]')?.remove();
@@ -879,16 +947,20 @@ class TypeRelay {
 		if (button.hasAttribute('data-restore-trash')) {
 			const target = JSON.parse(button.closest('[data-trash-id]').dataset.target);
 			const result = await this.request('trash/action', 'POST', { target, action: 'restore' });
-			await this.apply(result);
-			await this.loadTrash();
+			this.removeTrashItems(result.affected);
 			this.toast('Restored');
+			await this.apply(result).catch(() => this.toast('Could not refresh the restored library.', 'warning'));
+			await this.loadTrash().catch(() => this.toast('Could not refresh Trash.', 'warning'));
 			return;
 		}
 		if (button.id === 'empty-trash') {
 			const targets = this.trashItems.filter(item => item.can_purge);
 			if (!targets.length || !await this.confirm('Permanently remove ' + targets.length + ' eligible Trash items? This cannot be undone.')) return;
-			await this.request('trash/empty', 'POST', { targets });
-			await this.loadTrash(); this.toast('Trash emptied'); return;
+			const result = await this.request('trash/empty', 'POST', { targets });
+			this.removeTrashItems(result.affected);
+			this.toast('Trash emptied');
+			await this.loadTrash().catch(() => this.toast('Could not refresh Trash.', 'warning'));
+			return;
 		}
 		if (button.id === 'scroll-top') { window.scrollTo({ top: 0, behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); return; }
 		if (button.id === 'search-trigger') return this.openSearch();
@@ -900,23 +972,7 @@ class TypeRelay {
 		if (button.dataset.deleteToken && await this.confirm('Delete Token? This token will stop working immediately.')) { button.disabled = true; ++this.tokensVersion; try { await this.request('access-tokens/' + button.dataset.deleteToken, 'DELETE'); ++this.tokensVersion; document.querySelector('[data-access-token="' + button.dataset.deleteToken + '"]')?.remove(); document.querySelector('[data-token-secret="' + button.dataset.deleteToken + '"]')?.remove(); this.toast('Token deleted'); } finally { button.disabled = false; } return; }
 		if (button.dataset.revokeConsent && await this.confirm('Revoke app access? This app will need a new OAuth approval before it can connect again.')) { button.disabled = true; ++this.oauthConsentsVersion; try { await this.request('oauth/consents/' + button.dataset.revokeConsent, 'DELETE'); ++this.oauthConsentsVersion; document.querySelector('[data-oauth-consent="' + button.dataset.revokeConsent + '"]')?.remove(); this.toast('Authorized app revoked'); } finally { button.disabled = false; } return; }
 		if (button.dataset.deleteOauthClient && await this.confirm('Delete OAuth client? This client will stop working immediately and its grants will be revoked.')) { button.disabled = true; ++this.oauthClientsVersion; ++this.oauthConsentsVersion; try { await this.request('oauth/clients/' + button.dataset.deleteOauthClient, 'DELETE'); ++this.oauthClientsVersion; document.querySelector('[data-oauth-client="' + button.dataset.deleteOauthClient + '"]')?.remove(); await this.rows('oauth/consents', 'data-oauth-consent', '#oauth-consents', 'oauthConsentsVersion'); this.toast('OAuth client deleted'); } finally { button.disabled = false; } return; }
-		if (button.dataset.searchLibrary) {
-			const id = button.dataset.searchLibrary;
-			const snippet = button.dataset.searchSnippet;
-			let library;
-			if (snippet) {
-				const detail = await this.request('library-view/' + id);
-				library = detail.library;
-				if (library.state !== 'active' || !library.snippets.some(entry => entry.id === snippet)) throw new Error('This snippet is no longer available. Search again.');
-				await this.apply(detail);
-			}
-			await this.open(id);
-			this.searchFocus = snippet ? null : document.querySelector('[data-id="' + id + '"]');
-			const modal = document.querySelector('#search-modal');
-			if (modal.classList.contains('show')) await new Promise(resolve => { modal.addEventListener('hidden.bs.modal', resolve, { once: true }); bootstrap.Modal.getInstance(modal).hide(); });
-			if (snippet) await this.editSnippet(library, snippet);
-			return;
-		}
+		if (button.dataset.searchLibrary) return this.openSearchResult(button.dataset.searchLibrary, button.dataset.searchSnippet);
 		const data = button.dataset;
 		const library = this.libraries.get(this.selected);
 		if (button.dataset.copySnippet) {
@@ -1005,9 +1061,10 @@ class TypeRelay {
 		if (data.role || data.removeMember) {
 			if (data.removeMember && !await this.confirm('Remove team access?')) return;
 			const id = data.role || data.removeMember;
+			const selector = '[data-member="' + id + '"]';
 			const { removed } = await this.request('team/members/' + id, 'PATCH', data.role ? { role: data.next } : {});
 			if (data.removeMember) {
-				document.querySelector('[data-member="' + id + '"]')?.remove();
+				document.querySelector(selector)?.remove();
 				if (removed) {
 					for (const option of document.querySelectorAll('[data-group-form] select[name="users"] option[value="' + removed.user + '"]')) option.remove();
 					for (const group of removed.groups) {
@@ -1015,12 +1072,18 @@ class TypeRelay {
 						if (row && Number(row.dataset.revision) === group.revision - 1) row.dataset.revision = group.revision;
 					}
 				}
-			} else this.update('[data-member="' + id + '"]', '#members', await this.request('fragments/member/' + id, 'GET', null, true));
+			} else if (document.querySelector(selector)) {
+				try {
+					const html = await this.request('fragments/member/' + id, 'GET', null, true);
+					const member = document.querySelector(selector);
+					if (member) this.update(member, '#members', html);
+				} catch (error) { if (document.querySelector(selector)) throw error; }
+			}
 			await this.refreshBilling();
 		}
 		if (button.id === 'new-group') { const form = document.querySelector('#group-create-form'); form.classList.remove('d-none'); form.elements.name.focus(); return; }
 		if ('editGroup' in data) { const row = button.closest('[data-group]'); row.querySelector('.group-display').hidden = true; const form = row.querySelector('[data-group-form]'); form.classList.remove('d-none'); form.elements.name.focus(); return; }
-		if ('cancelGroup' in data) { const form = button.closest('[data-group-form]'); form.reset(); form.classList.add('d-none'); form.closest('[data-group]')?.querySelector('.group-display').removeAttribute('hidden'); return; }
+		if ('cancelGroup' in data) { const form = button.closest('[data-group-form]'); if (form.inert) return; form.reset(); form.classList.add('d-none'); form.closest('[data-group]')?.querySelector('.group-display').removeAttribute('hidden'); return; }
 		if (data.deleteGroup && await this.confirm('Delete this group and its grants?')) {
 			await this.request('team/groups/' + data.deleteGroup, 'PATCH', { deleted: true, base_revision: Number(button.closest('[data-group]').dataset.revision) });
 			document.querySelector('[data-group="' + data.deleteGroup + '"]').remove();
@@ -1060,8 +1123,9 @@ class TypeRelay {
 			if (!this.revoked?.has(conflict.library)) this.update(selector, '#conflicts', html);
 		}
 		if (document.querySelector('#trash')?.classList.contains('show')) await this.loadTrash();
-		if (result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence)) this.applyPersonal(result.personal_abbreviations, result.cursor);
+		const personalChanged = result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence) && this.applyPersonal(result.personal_abbreviations, result.cursor);
 		this.cursor = result.cursor;
+		if (personalChanged && document.querySelector('#search-modal')?.classList.contains('show')) await this.filter();
 		} finally { this.polling = false; }
 		// A view changed during this request. Check once more before treating it as a new grant.
 		if (uncertain && recheck) await this.poll(false);
@@ -1079,10 +1143,22 @@ class TypeRelay {
 			else if (previous.dataset.target !== node.dataset.target) previous.replaceWith(node);
 		}
 		this.trashItems = result.items;
-		const count = result.items.filter(item => item.can_purge).length;
+		this.updateTrashSummary();
+	}
+	removeTrashItems(items) {
+		this.trashVersion = (this.trashVersion || 0) + 1;
+		const revisions = new Map(items.map(item => [item.type + '-' + item.id, item.revision]));
+		this.trashItems = this.trashItems.filter(item => item.revision > (revisions.get(item.type + '-' + item.id) ?? -1));
+		for (const node of document.querySelectorAll('[data-trash-id]')) {
+			if (JSON.parse(node.dataset.target).revision <= revisions.get(node.dataset.trashId)) node.remove();
+		}
+		this.updateTrashSummary();
+	}
+	updateTrashSummary() {
+		const count = this.trashItems.filter(item => item.can_purge).length;
 		document.querySelector('#empty-trash').disabled = count === 0;
 		document.querySelector('#empty-trash').textContent = 'Empty Trash (' + count + ')';
-		document.querySelector('#trash-empty').hidden = result.items.length !== 0;
+		document.querySelector('#trash-empty').hidden = this.trashItems.length !== 0;
 	}
 	async devices() {
 		await this.rows('devices?format=rows', 'data-device', '#devices', 'devicesVersion');
