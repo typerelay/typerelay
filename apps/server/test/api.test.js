@@ -27,7 +27,7 @@ class ApiFixture {
 }
 before(async () => {
 	process.env.JWT_SECRET = Support.token();
-	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_api_test'));
+	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_api_test', { majority: true }));
 	await TestDatabase.drop(mongoose.connection, 'typerelay_api_test'); await Promise.all(Object.values(mongoose.models).map(model => model.init()));
 	const account = await Account.create({ name: 'API test' });
 	ApiFixture.owner = await ApiFixture.user(account._id);

@@ -23,7 +23,7 @@ class Fixture {
 }
 
 before(async () => {
-	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_personal_test'));
+	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_personal_test', { majority: true }));
 	await TestDatabase.drop(mongoose.connection, 'typerelay_personal_test');
 	await Promise.all(Object.values(mongoose.models).map(model => model.init()));
 });

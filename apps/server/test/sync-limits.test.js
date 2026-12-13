@@ -31,7 +31,7 @@ class Fixture {
 	static rich(...sources) { return { version: 2, type: 'rich_text', markdown: sources.map(source => `![](${source})`).join('\n\n'), variables: {} }; }
 }
 before(async () => {
-	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_sync_limits_test'));
+	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, 'typerelay_sync_limits_test', { majority: true }));
 	await TestDatabase.drop(mongoose.connection, 'typerelay_sync_limits_test');
 	await Promise.all(Object.values(mongoose.models).map(model => model.init()));
 });
