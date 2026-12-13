@@ -1228,3 +1228,85 @@ test('opening during the closing animation waits for the previous editor to fini
  assert.ok(drawer.classList.contains('show'));
  assert.equal(app.editing.library, library._id);
 });
+
+test('only a matching purge closes the editor and cancels pending and queued autosaves', async t => {
+ const { app, window, library, snippet, drawer } = await mobileEditorFixture(t);
+ await app.openEditor(library, snippet);
+ const editing = app.editing;
+ const calls = []; const gate = Promise.withResolvers();
+ app.draftJob = gate.promise;
+ window.Native.call = async (action, request) => {
+  calls.push(action);
+  assert.equal(action, 'sync');
+  assert.equal(request.editing.operation_id, editing.operation_id);
+  return { ...app.state, purged_operation: editing.operation_id, draft: null };
+ };
+ app.$('replace').value = 'Pending';
+ app.scheduleDraft(); const queued = app.persistDraft(); app.scheduleDraft();
+ const draft = { editing: { operation_id: 'another' } };
+ app.applyState({ ...app.state, mobile_bridge_version: 3, purged_operation: 'another', draft }, 1, ++app.stateRequest);
+ assert.equal(app.editing, editing);
+ assert.equal(app.$('replace').value, 'Pending');
+ await app.sync();
+ gate.resolve(); await queued; await app.editorCloseJob;
+ assert.deepEqual(calls, ['sync']);
+ assert.equal(app.editing, null);
+ assert.equal(app.editorDirty, false);
+ assert.equal(app.$('replace'), null);
+ assert.equal(drawer.classList.contains('show'), false);
+});
+
+for (const failure of ['publish', 'clear']) test('an edited retry rebases on the saved ID after failed ' + failure, async t => {
+ const { app, window, library, drawer, close } = await mobileEditorFixture(t);
+ app.sync = async () => {};
+ const saves = []; let draft; let fail = true;
+ const baseline = { library: library._id, id: 'committed', revision: 2, record_revision: 1, record_key: 'reviewed-key' };
+ window.Native.call = async (action, request) => {
+  if (action === 'draft') {
+   if (!request.draft && failure === 'clear' && fail) { fail = false; throw Error('Clear failed'); }
+   draft = structuredClone(request.draft); return;
+  }
+  assert.equal(action, 'save');
+  saves.push(structuredClone(request));
+  assert.equal(draft.editing.operation_id, request.operation_id);
+  if (saves.length === 1 && failure === 'publish') throw Error('Publish failed');
+  if (saves.length === 2) {
+   assert.equal(request.resume, true);
+   assert.equal(request.operation_id, saves[0].operation_id);
+   return { rebase: baseline };
+  }
+  return { id: baseline.id, library: library._id };
+ };
+ await app.openEditor(library);
+ app.$('replace').value = 'First version'; app.scheduleDraft();
+ await assert.rejects(app.save(), /failed/);
+ assert.ok(drawer.classList.contains('show'));
+ if (failure === 'publish') {
+  close(); await app.editorCloseJob; app.state.draft = draft;
+  await app.resumeDraft();
+ }
+ app.$('replace').value = 'Second version'; app.scheduleDraft();
+ await app.save(); await app.editorCloseJob;
+ assert.equal(saves.length, 3);
+ const last = saves[2];
+ assert.notEqual(last.operation_id, saves[0].operation_id);
+ assert.equal(last.id, baseline.id);
+ assert.equal(last.record_key, baseline.record_key);
+ assert.equal(last.record_revision, baseline.record_revision);
+ assert.equal(last.entry.replace, 'Second version');
+ assert.equal(draft, null);
+});
+
+test('the mobile statistics link preserves its view across web login', async t => {
+ const { app, window } = await mobileEditorFixture(t);
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ window.Auth.server = 'https://example.test';
+ window.Auth.tokens.account = 'account / 1';
+ let opened;
+ window.Browser = { open: async ({ url }) => { opened = new URL(url); } };
+ window.eval(source.split('\n').find(line => line.includes("$('statistics-link').onclick")));
+ app.$('statistics-link').click();
+ assert.equal(opened.searchParams.get('account'), window.Auth.tokens.account);
+ assert.equal(opened.searchParams.get('view'), 'statistics');
+ assert.equal(opened.hash, '#statistics');
+});

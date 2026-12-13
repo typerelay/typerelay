@@ -93,6 +93,31 @@ impl Mobile {
         let identity = db.meta("mobile_identity")?.or(db.meta("statistics_identity")?).unwrap_or_default();
         Ok(record["state"] == "active" && record["revision"] == request["record_revision"] && request["record_key"] == Self::record_key(&identity, &db.library(library)?, &record)?)
     }
+    fn import_usage(db: &Database, shared: &Path) -> Result<()> {
+        let path = shared.join("usage");
+        if !path.try_exists()? { return Ok(()); }
+        for file in fs::read_dir(path)? {
+            let file = file?;
+            if !file.file_type()?.is_file() || file.file_name().to_string_lossy().contains('.') { continue; }
+            let bytes = fs::read(file.path())?;
+            let value = serde_json::from_slice::<Value>(&bytes).ok().filter(|value| {
+                let event = &value["event"];
+                ["account","server","user"].iter().all(|key| value["identity"][key].as_str().is_some_and(|text| !text.is_empty()))
+                    && event["event_id"].as_str().is_some_and(|id| (16..=80).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                    && ["library","snippet","occurred_at"].iter().all(|key| event[key].as_str().is_some_and(|text| !text.is_empty()))
+                    && matches!(event["action"].as_str(), Some("copy" | "insert")) && matches!(event["client"].as_str(), Some("mobile" | "ios" | "android"))
+                    && event["characters"].is_u64()
+            });
+            let Some(value) = value else {
+                // Even if quarantine fails, a malformed event must never block sync.
+                let _ = fs::rename(file.path(), file.path().with_extension("invalid"));
+                continue;
+            };
+            db.queue_usage(&value["identity"], &value["event"])?;
+            fs::remove_file(file.path())?;
+        }
+        Ok(())
+    }
     pub fn dispatch(directory: &Path, shared: &Path, request: &Value) -> Result<Value> {
         let action = Self::text(request, "action")?;
         // Extensions use only these read-only operations, without opening the SQLite database.
@@ -160,8 +185,9 @@ impl Mobile {
         }
         let db = Database::open(directory)?;
         let _ = Self::prune_receipts(&db);
+        let publish_state = || Self::state(&db, shared, &request["editing"]);
         let result = match action {
-            "state" => Self::state(&db)?,
+            "state" => publish_state()?,
             "bind" | "check_binding" => {
                 let user = Self::text(request, "user")?;
                 ensure!(!user.is_empty(), "Missing user");
@@ -219,18 +245,33 @@ impl Mobile {
                 transaction.commit()?;
                 json!({"completed":true,"items":db.trash()?})
             }
-            "suspend" => { db.set_meta("keyboard_blocked", &json!(true))?; Self::publish(&db, shared, &Self::state(&db)?)?; json!({}) },
+            "suspend" => { db.set_meta("keyboard_blocked", &json!(true))?; publish_state()?; json!({}) },
             "save" => {
                 let operation = Self::text(request, "operation_id")?;
                 ensure!((16..=128).contains(&operation.len()) && operation.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'), "Invalid operation ID");
                 let key = format!("mobile-save-{operation}");
-                let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
-                if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This save already completed with different content. Reopen the snippet."); Self::publish(&db, shared, &Self::state(&db)?)?; return Ok(receipt["result"].clone()); }
+                // Exclude the retry capability so older exact-match receipts still replay.
+                let mut fields = request.as_object().unwrap().iter().map(|(key, value)| (key.as_str(), value)).collect::<BTreeMap<_, _>>();
+                fields.remove("resume");
+                let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(&fields)?));
+                fields.remove("entry");
+                let target = format!("{:x}", Sha256::digest(serde_json::to_vec(&fields)?));
                 let transaction = db.connection.unchecked_transaction()?;
+                ensure!(!db.mobile_draft_purged(request)?, "This draft was permanently deleted.");
                 if let Some(source) = request["source_library"].as_str() {
                     ensure!(request["id"].is_null(), "A draft copy must create a new snippet.");
                     let source = db.library(source).context("The draft library is no longer readable.")?;
                     ensure!(source["state"] == "active" && source["permissions"]["read"] == true, "The draft library is no longer readable.");
+                }
+                if let Some(receipt) = db.meta(&key)? {
+                    if receipt["signature"] != signature {
+                        // Hand back the committed baseline, never a newer version that wasn't reviewed.
+                        ensure!(request["resume"] == true && receipt["target"] == target && receipt["baseline"].is_object(), "This save already completed with different content. Reopen the snippet.");
+                        return Ok(json!({"rebase":receipt["baseline"]}));
+                    }
+                    transaction.commit()?;
+                    publish_state()?;
+                    return Ok(receipt["result"].clone());
                 }
                 let file = db.editor_id(Self::text(request, "library")?)?;
                 ensure!(request["destination_audience"] == Database::audience(&db.library(&file.id)?), "Library sharing changed. Your draft is kept. Reopen it to review the destination.");
@@ -239,7 +280,10 @@ impl Mobile {
                 let entry: Match = serde_json::from_value(request["entry"].clone())?;
                 let saved = db.edit(&file, index, Some(entry))?;
                 let result = json!({"library": saved.id, "id": index.map(|index| saved.ids[index].clone()).unwrap_or_else(|| saved.ids.last().unwrap().clone())});
-                db.set_meta(&key, &json!({"signature":signature,"result":result,"at":Self::receipt_time()}))?;
+                let record = db.record(&saved.id, Self::text(&result, "id")?)?.context("Saved snippet unavailable")?;
+                let identity = db.meta("mobile_identity")?.or(db.meta("statistics_identity")?).unwrap_or_default();
+                let baseline = json!({"id":result["id"],"library":saved.id,"revision":saved.revision,"record_revision":record["revision"],"record_key":Self::record_key(&identity, &db.library(&saved.id)?, &record)?});
+                db.set_meta(&key, &json!({"signature":signature,"target":target,"baseline":baseline,"result":result,"at":Self::receipt_time()}))?;
                 transaction.commit()?;
                 result
             }
@@ -248,7 +292,7 @@ impl Mobile {
                 ensure!((16..=128).contains(&operation.len()) && operation.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'), "Invalid operation ID");
                 let key = format!("mobile-delete-{operation}");
                 let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
-                if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This delete already completed for another snippet."); Self::publish(&db, shared, &Self::state(&db)?)?; return Ok(receipt["result"].clone()); }
+                if let Some(receipt) = db.meta(&key)? { ensure!(receipt["signature"] == signature, "This delete already completed for another snippet."); publish_state()?; return Ok(receipt["result"].clone()); }
                 let transaction = db.connection.unchecked_transaction()?;
                 let file = db.editor_id(Self::text(request, "library")?)?;
                 let id = Self::text(request, "id")?;
@@ -261,17 +305,14 @@ impl Mobile {
                 result
             }
             "sync" => {
-                if shared.join("usage").exists() {
-                    for file in fs::read_dir(shared.join("usage"))? { let file = file?; if !file.file_type()?.is_file() || file.file_name().to_string_lossy().contains('.') { continue; } let value: Value = serde_json::from_slice(&fs::read(file.path())?)?; db.queue_usage(&value["identity"], &value["event"])?; fs::remove_file(file.path())?; }
-                }
+                Self::import_usage(&db, shared)?;
                 let server = Self::text(request, "server")?;
                 let mut credentials = Credentials { server: server.into(), access_token: Self::text(request, "access_token")?.into(), refresh_token: String::new(), account:None, device:None, user:None };
                 let sync = Sync::new(directory.to_owned(), directory.to_owned())?;
                 let result = sync.cycle_authenticated(&mut credentials);
                 // A partially completed cycle may have removed access or applied acknowledged writes.
                 if result.is_ok() { db.set_meta("keyboard_blocked", &json!(false))?; }
-                let state = Self::state(&db)?;
-                Self::publish(&db, shared, &state)?;
+                let state = publish_state()?;
                 result?;
                 state
             }
@@ -298,11 +339,17 @@ impl Mobile {
             }
             "recovery" => json!(db.recovery()?),
             "dismiss_recovery" => { db.dismiss_recovery(Self::text(request, "id")?)?; json!({}) }
-            "draft" => { db.set_meta("mobile_draft", request.get("draft").unwrap_or(&Value::Null))?; json!({}) }
+            "draft" => {
+                let transaction = db.connection.unchecked_transaction()?;
+                let draft = &request["draft"];
+                ensure!(!db.mobile_draft_purged(&draft["editing"])?, "This draft was permanently deleted.");
+                db.set_meta("mobile_draft", draft)?;
+                transaction.commit()?;
+                json!({})
+            }
             _ => anyhow::bail!("Unknown mobile action"),
         };
-        if action == "state" { Self::publish(&db, shared, &result)?; }
-        if matches!(action, "save" | "delete" | "trash_action") { Self::publish(&db, shared, &Self::state(&db)?)?; }
+        if matches!(action, "save" | "delete" | "trash_action") { publish_state()?; }
         Ok(result)
     }
     fn keyboard_matches(snapshot: &Value, request: &Value) -> Result<Value> {
@@ -370,19 +417,24 @@ impl Mobile {
             Ok(serde_json::to_value(RichText::render(RichRequest { markdown: Self::text(content, "markdown")?.into(), variables: serde_json::from_value(content.get("variables").cloned().unwrap_or(json!({})))?, values, preview: request["preview"] == true, assets, now_ms: clock.0, offset_minutes: clock.1 }).map_err(anyhow::Error::msg)?)?)
         } else { Ok(serde_json::to_value(Templates::render_at(content, values, request["preview"] == true, clock)?)?) }
     }
-    fn state(db: &Database) -> Result<Value> {
+    fn state(db: &Database, shared: &Path, editing: &Value) -> Result<Value> {
         let transaction = db.connection.unchecked_transaction()?;
         let mut libraries = Vec::new();
-        let identity = db.meta("mobile_identity")?.or(db.meta("statistics_identity")?).unwrap_or_default();
+        let mut revisions = Vec::new();
+        let statistics_identity = db.meta("statistics_identity")?;
+        let identity = db.meta("mobile_identity")?.or_else(|| statistics_identity.clone()).unwrap_or_default();
         for (mut library, mut records) in db.editor_libraries()? {
             for record in &mut records {
                 record["record_key"] = json!(Self::record_key(&identity, &library, record)?);
             }
             library["records"] = Value::Array(records);
             library["audience"] = json!(Database::audience(&library));
+            revisions.push(library.as_object_mut().unwrap().remove("editor_revision").context("Missing editor revision")?);
             libraries.push(library);
         }
-        let snapshot_libraries = libraries.iter().cloned().map(|mut library| { library.as_object_mut().unwrap().remove("editor_revision"); library }).collect::<Vec<_>>();
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &(&statistics_identity, &libraries))?;
+        let generation = format!("{:x}", hash.finalize());
         let mut conflicts = db.review_conflicts()?;
         if !conflicts.is_empty() {
             let mut statement = db.connection.prepare("SELECT json_extract(operation,'$.conflict'), json_extract(operation,'$.body.choice') FROM outbox WHERE json_extract(operation,'$.kind')='resolve'")?;
@@ -392,15 +444,24 @@ impl Mobile {
             }
         }
         let (recovery, failure, _) = db.latest_recovery_failure()?;
-        let result = json!({"mobile_bridge_version":3,"generation": format!("{:x}", Sha256::digest(serde_json::to_vec(&(db.meta("statistics_identity")?, snapshot_libraries))?)), "libraries": libraries, "pending": db.pending_count()?, "conflicts":conflicts, "draft": db.meta("mobile_draft")?, "last_failure": failure.or(recovery)});
+        let mut result = json!({"mobile_bridge_version":3,"generation":generation,"pending":db.pending_count()?,"conflicts":conflicts,"draft":db.meta("mobile_draft")?,"last_failure":failure.or(recovery)});
+        if db.mobile_draft_purged(editing)? { result["purged_operation"] = editing["operation_id"].clone(); }
+        let blocked = db.meta("keyboard_blocked")? == Some(json!(true));
         transaction.commit()?;
+        // Publish the same tree used for the hash, then restore app-only revision counters.
+        let mut snapshot = json!({"generation":generation,"statistics_identity":statistics_identity});
+        snapshot["libraries"] = Value::Array(libraries);
+        if blocked {
+            Self::publish(db, shared, &json!({"generation":"suspended","libraries":[],"statistics_identity":statistics_identity}))?;
+        } else {
+            Self::publish(db, shared, &snapshot)?;
+        }
+        for (library, revision) in snapshot["libraries"].as_array_mut().unwrap().iter_mut().zip(revisions) { library["editor_revision"] = revision; }
+        result["libraries"] = snapshot["libraries"].take();
         Ok(result)
     }
-    fn publish(db: &Database, shared: &Path, state: &Value) -> Result<()> {
-        let blocked = db.meta("keyboard_blocked")? == Some(json!(true));
-        let empty = json!([]);
-        let suspended = json!("suspended");
-        let (libraries, generation) = if blocked { (&empty, &suspended) } else { (&state["libraries"], &state["generation"]) };
+    fn publish(db: &Database, shared: &Path, snapshot: &Value) -> Result<()> {
+        let libraries = &snapshot["libraries"];
         let mut referenced = BTreeSet::new();
         fs::create_dir_all(shared.join("assets"))?;
         for library in libraries.as_array().unwrap() {
@@ -412,17 +473,15 @@ impl Mobile {
                 }
             }
         }
-        let mut snapshot = json!({"generation":generation,"libraries":libraries,"statistics_identity":db.meta("statistics_identity")?});
-        for library in snapshot["libraries"].as_array_mut().unwrap() { library.as_object_mut().unwrap().remove("editor_revision"); }
-        if !Self::keyboard_snapshot(shared).is_ok_and(|current| *current == snapshot) {
-            Paths::atomic_write(&shared.join("keyboard.json"), &serde_json::to_vec(&snapshot)?, false)?;
+        if !Self::keyboard_snapshot(shared).is_ok_and(|current| current.as_ref() == snapshot) {
+            Paths::atomic_write(&shared.join("keyboard.json"), &serde_json::to_vec(snapshot)?, false)?;
         }
         for file in fs::read_dir(shared.join("assets"))? { let file = file?; if !referenced.contains(&file.file_name().to_string_lossy().to_string()) && file.file_type()?.is_file() { fs::remove_file(file.path())?; } }
         Ok(())
     }
     pub fn call(directory: &str, shared: &str, request: &str) -> String {
         let result = std::panic::catch_unwind(|| -> Result<Value> { ensure!(request.len() <= 12 * 1048576, "Request too large"); Self::dispatch(Path::new(directory), Path::new(shared), &serde_json::from_str(request)?) });
-        match result { Ok(Ok(value)) => json!({"data":value}), Ok(Err(error)) => json!({"error":error.to_string(),"status":if error.is::<StaleKeyboardSnapshot>() { Some(409) } else { error.downcast_ref::<ServerError>().map(|error|error.status) }}), Err(_) => json!({"error":"Native operation failed"}) }.to_string()
+        match result { Ok(Ok(value)) => { let mut response = json!({}); response["data"] = value; response }, Ok(Err(error)) => json!({"error":error.to_string(),"status":if error.is::<StaleKeyboardSnapshot>() { Some(409) } else { error.downcast_ref::<ServerError>().map(|error|error.status) }}), Err(_) => json!({"error":"Native operation failed"}) }.to_string()
     }
     /// # Safety
     /// Pointers must be valid NUL-terminated UTF-8 strings, owned by the caller for this call.
