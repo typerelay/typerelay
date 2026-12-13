@@ -6,6 +6,7 @@ export class AdminUI {
 	static deleted = new Set();
 	static polling = false;
 	static formVersion = 0;
+	static accountsVersion = 0;
 	static selectPanel(tab, updateHash = true) {
 		const group = tab.closest('[data-admin-panels]');
 		for (const item of group.querySelectorAll('[data-admin-panel]')) { const selected = item === tab; item.classList.toggle('active', selected); item.setAttribute('aria-selected', String(selected)); item.tabIndex = selected ? 0 : -1; }
@@ -31,8 +32,8 @@ export class AdminUI {
 		for (const key of ['subject', 'text', 'html']) { form.elements[key].defaultValue = template[key] || ''; if (reset) form.elements[key].value = template[key] || ''; }
 		if (reset) { form.querySelector('[data-template-preview-output]').textContent = ''; const frame = form.querySelector('[data-template-preview-frame]'); frame.removeAttribute('srcdoc'); frame.hidden = true; }
 	}
-	static async request(path, method = 'GET', body) {
-		const response = await fetch(path, { method, headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]').content }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+	static async request(path, method = 'GET', body, signal) {
+		const response = await fetch(path, { method, headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]').content }, signal, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 		if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error.error || 'Request failed'); }
 		return response.headers.get('content-type')?.includes('application/json') ? response.json() : response.text();
 	}
@@ -70,6 +71,42 @@ export class AdminUI {
 		}
 		const empty = document.getElementById('account-empty'); if (empty) empty.hidden = !!document.querySelector('#admin-accounts tr');
 	}
+	static async reconcileAccounts() {
+		const container = document.getElementById('admin-accounts');
+		if (!container) return;
+		const search = location.search;
+		const version = ++AdminUI.accountsVersion;
+		const query = new URLSearchParams(search);
+		query.set('format', 'fragments');
+		const { rows, total, pager_html } = await AdminUI.request('/admin/api/accounts?' + query);
+		if (version !== AdminUI.accountsVersion || search !== location.search) return;
+		const range = document.createRange(); range.selectNodeContents(container);
+		const focused = document.activeElement;
+		const focusedRow = focused.closest('tr[data-account-id]');
+		const focusedIndex = focusedRow ? [...focusedRow.querySelectorAll('button')].indexOf(focused) : -1;
+		const visible = rows.filter(row => !AdminUI.deleted.has(row.id) && (row.revision >= (AdminUI.versions.get(row.id) ?? -1) || document.getElementById('account-' + row.id)));
+		const ids = new Set(visible.map(row => row.id));
+		for (const row of [...container.children]) { if (!ids.has(row.dataset.accountId)) row.remove(); }
+		let last = null;
+		for (const result of visible) {
+			const previous = document.getElementById('account-' + result.id);
+			const row = previous && Number(previous.dataset.revision) >= result.revision ? previous : range.createContextualFragment(result.html).firstElementChild;
+			if (row !== previous) previous?.replaceWith(row);
+			const next = last ? last.nextElementSibling : container.firstElementChild;
+			if (next !== row) container.insertBefore(row, next);
+			last = row;
+		}
+		if (focusedIndex >= 0 && document.activeElement !== focused) document.getElementById(focusedRow.id)?.querySelectorAll('button')[focusedIndex]?.focus({ preventScroll: true });
+		document.getElementById('account-total').textContent = total;
+		document.getElementById('account-empty').hidden = !!container.firstElementChild;
+		const pager = document.getElementById('account-pager');
+		const nextPager = new DOMParser().parseFromString(pager_html, 'text/html').body.firstElementChild;
+		if (!pager.isEqualNode(nextPager)) {
+			const link = pager.contains(focused) && focused.getAttribute('href');
+			pager.replaceWith(nextPager);
+			if (link) [...nextPager.querySelectorAll('a')].find(node => node.getAttribute('href') === link)?.focus({ preventScroll: true });
+		}
+	}
 	static async poll() {
 		if (AdminUI.polling) return;
 		AdminUI.polling = true;
@@ -91,10 +128,14 @@ export class AdminUI {
 				if (id) { body.revision = Number(body.revision); body.is_active = body.is_active === 'true'; body.override = { plan: body.override_plan || null, limits: Object.fromEntries(['people', 'snippets', 'libraries', 'machines'].map(key => [key, body['limit_' + key] === '' ? null : Number(body['limit_' + key])])) }; }
 				else body.send_signup_email = body.send_signup_email === 'on';
 				const result = await AdminUI.request('/admin/api/accounts' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', body);
-				AdminUI.update(result);
+				if (id) AdminUI.update(result);
 				if (version === AdminUI.formVersion && form.isConnected) AdminUI.modal().hide();
-				if (!id && AdminUI.matches(result.account)) { const total = document.getElementById('account-total'); if (total) total.textContent = Number(total.textContent) + 1; }
-				if (result.warnings?.length) await Swal.fire({ icon: 'warning', title: 'Account created', text: result.warnings.join(' ') }); else AdminUI.toast('Account saved');
+				const warnings = result.warnings || [];
+				if (!id) {
+					try { await AdminUI.reconcileAccounts(); }
+					catch { warnings.push('The account list could not be updated. Use Search / refresh to try again.'); }
+				}
+				if (warnings.length) await Swal.fire({ icon: 'warning', title: 'Account created', text: warnings.join(' ') }); else AdminUI.toast('Account saved');
 			} else if (form.hasAttribute('data-admin-template')) {
 				const result = await AdminUI.request('/admin/api/email-templates/' + form.dataset.adminTemplate, 'PUT', body);
 				AdminUI.templateSaved(form, result.template || body);
@@ -146,4 +187,4 @@ export class AdminUI {
 	}
 }
 AdminUI.start();
-if (document.querySelector('[data-ai-settings]')) { AdminUI.ai = new AiClient({ admin: true, request: (path, method, body) => AdminUI.request('/admin/api/ai' + path, method, body), identity: () => 'installation:' + location.origin, notify: (message, icon = 'success') => Swal.fire({ toast: true, icon, title: message, timer: 4000, showConfirmButton: false }), manage: () => {} }); AdminUI.ai.loadSettings(document.querySelector('[data-ai-settings]')).catch(error => AdminUI.toast(error.message)); }
+if (document.querySelector('[data-ai-settings]')) { AdminUI.ai = new AiClient({ admin: true, request: (path, method, body, signal) => AdminUI.request('/admin/api/ai' + path, method, body, signal), identity: () => 'installation:' + location.origin, notify: (message, icon = 'success') => Swal.fire({ toast: true, icon, title: message, timer: 4000, showConfirmButton: false }), manage: () => {} }); AdminUI.ai.loadSettings(document.querySelector('[data-ai-settings]')).catch(error => AdminUI.toast(error.message)); }

@@ -148,10 +148,68 @@ test('late form loads and saves leave a newer admin draft open', async () => {
 		await AdminUI.click({ target: create });
 		const newer = document.querySelector('[data-admin-account]');
 		newer.elements.name.value = 'Keep';
-		save.resolve(Fixture.result('two', 1, 'Unsaved'));
+		const result = Fixture.result('two', 1, 'Unsaved');
+		AdminUI.request = async () => ({ rows: [result, Fixture.result('one', 1)], total: 2, pager_html: pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 1, query: {} }) });
+		save.resolve(result);
 		await saving;
 		assert.ok(document.getElementById('account-two'));
 		assert.equal(hides, 0);
 		assert.equal(newer.elements.name.value, 'Keep');
+	} finally { dom.window.close(); }
+});
+
+for (const page of [1, 2]) test(`creating an account reconciles filtered page ${page} without replacing retained rows`, async () => {
+	const query = { q: 'Account', status: 'active', plan: 'free', page };
+	const rows = Array.from({ length: 50 }, (_, index) => Fixture.result('existing-' + index, 1));
+	const dom = await Fixture.browser('accounts', { accounts: rows.map(row => row.account), page, pages: 2, query, total: 100 }, '?' + new URLSearchParams(query));
+	const { document, AdminUI } = dom.window;
+	try {
+		const table = document.getElementById('admin-accounts');
+		const retained = table.children[5];
+		const focused = retained.querySelector('button');
+		const search = document.getElementById('q');
+		search.value = 'Unsaved filter';
+		focused.focus();
+		const created = Fixture.result('newest', 1, 'New account');
+		const first = page === 1 ? created : Fixture.result('from-first-page', 1);
+		const calls = [];
+		AdminUI.request = async (path, method) => {
+			calls.push([path, method]);
+			return method === 'POST' ? created : { rows: [first, ...rows.slice(0, 49)], total: 101, pager_html: pug.renderFile('./views/ajax/admin-account-pager.pug', { page, pages: 3, query }) };
+		};
+		document.getElementById('admin-modal-body').innerHTML = pug.renderFile('./views/ajax/admin-account-form.pug', { account: null, password: 'password' });
+		const form = document.querySelector('[data-admin-account]');
+		await AdminUI.submit({ target: form, submitter: form.querySelector('[type="submit"]'), preventDefault() {} });
+		assert.deepEqual(calls, [['/admin/api/accounts', 'POST'], ['/admin/api/accounts?' + new URLSearchParams({ ...query, format: 'fragments' }), undefined]]);
+		assert.equal(document.getElementById('admin-accounts'), table);
+		assert.equal(table.rows.length, 50);
+		assert.equal(table.rows[0].dataset.accountId, first.id);
+		assert.equal(table.rows[6], retained);
+		assert.equal(document.activeElement, focused);
+		assert.equal(search.value, 'Unsaved filter');
+		assert.equal(document.getElementById('account-total').textContent, '101');
+		assert.equal(document.querySelector('#account-pager span').textContent, `Page ${page} of 3`);
+		const next = new URL(document.querySelector('#account-pager a:last-child').href);
+		assert.deepEqual(Object.fromEntries(next.searchParams), { ...query, page: String(page + 1) });
+		assert.equal(dom.window.location.search, '?' + new URLSearchParams(query));
+	} finally { dom.window.close(); }
+});
+
+test('admin AI model discovery forwards the abort signal', async () => {
+	const dom = await Fixture.browser('settings', { managani: {}, customCode: { js: '', css: '', origins: [] }, status: { smtp: true } });
+	try {
+		const { AdminUI } = dom.window;
+		const controller = new dom.window.AbortController();
+		const observed = Promise.withResolvers();
+		dom.window.fetch = (path, options) => {
+			observed.resolve({ path, signal: options.signal });
+			return new Promise((_, reject) => options.signal?.addEventListener('abort', () => reject(options.signal.reason), { once: true }));
+		};
+		const request = AdminUI.ai.request('/models', 'POST', { connection: 'provider' }, controller.signal);
+		const result = await observed.promise;
+		assert.equal(result.path, '/admin/api/ai/models');
+		assert.equal(result.signal, controller.signal);
+		controller.abort();
+		await assert.rejects(request, { name: 'AbortError' });
 	} finally { dom.window.close(); }
 });

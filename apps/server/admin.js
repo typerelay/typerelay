@@ -51,7 +51,12 @@ export class Admin {
 		router.post('/logout', async (req, res) => { await new Promise((resolve, reject) => req.session.destroy(error => error ? reject(error) : resolve())); res.json({ redirect: '/admin/login' }); });
 		Ai.mountAdmin(router);
 		router.get('/', async (req, res) => res.render('admin/accounts', await AdminAccounts.list(req.query)));
-		router.get('/api/accounts', async (req, res) => res.json(await AdminAccounts.list(req.query)));
+		router.get('/api/accounts', async (req, res) => {
+			const { format, ...query } = req.query;
+			if (format !== 'fragments') return res.json(await AdminAccounts.list(req.query));
+			const result = await AdminAccounts.list(query);
+			res.json({ rows: result.accounts.map(Admin.fragment), total: result.total, pager_html: Support.render('./views/ajax/admin-account-pager.pug', result) });
+		});
 		router.get('/api/accounts/new/form', (req, res) => res.render('ajax/admin-account-form', { account: null, password: Security.generatedPassword() }));
 		router.get('/api/accounts/:id/form', async (req, res) => res.render('ajax/admin-account-form', { account: await AdminAccounts.get(req.params.id) }));
 		router.get('/api/accounts/:id', async (req, res) => res.json(Admin.fragment(await AdminAccounts.get(req.params.id))));

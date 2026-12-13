@@ -33,7 +33,7 @@ class TypeRelay {
 	constructor() {
 		this.avatarPicker();
 		document.addEventListener('error', event => { if (event.target.matches?.('.avatar-image')) event.target.hidden = true; }, true);
-		this.ai = new AiClient({ local: false, request: (path, method, body) => this.request('ai' + path, method, body), identity: () => location.origin + ':' + this.account + ':' + document.querySelector('#workspace')?.dataset.user, notify: (message, icon) => this.toast(message, icon), manage: () => { bootstrap.Modal.getOrCreateInstance(document.querySelector('#settings')).show(); this.settingsTab('ai'); } });
+		this.ai = new AiClient({ local: false, request: (path, method, body, signal) => this.request('ai' + path, method, body, false, signal), identity: () => location.origin + ':' + this.account + ':' + document.querySelector('#workspace')?.dataset.user, notify: (message, icon) => this.toast(message, icon), manage: () => { bootstrap.Modal.getOrCreateInstance(document.querySelector('#settings')).show(); this.settingsTab('ai'); } });
 		this.ai.bindSearch(document.querySelector('[data-ai-search]'), async () => ({}), async result => { await this.open(result.library); const snippet = this.libraries.get(result.library)?.snippets.find(item => item.id === result.id); if (!snippet || snippet.revision !== result.revision) throw Error('This snippet changed. Search again.'); bootstrap.Modal.getOrCreateInstance(document.querySelector('#search-modal')).hide(); const node = document.querySelector('#snippets [data-snippet="' + CSS.escape(result.id) + '"]'); node?.focus(); node?.scrollIntoView({ block: 'center' }); });
 		this.statistics = new Statistics(this);
 		this.templateEditor = new TemplateEditor(this); this.templateFill = new TemplateFill(this);
@@ -56,6 +56,8 @@ class TypeRelay {
 		document.addEventListener('click', event => this.onClick(event).catch(error => this.toast(error.message, 'error')));
 		document.querySelector('#search')?.addEventListener('input', () => {
 			this.searchVersion++;
+			this.searchAbort?.abort();
+			document.querySelector('#search-results').replaceChildren();
 			clearTimeout(this.searchTimer);
 			this.searchTimer = setTimeout(() => this.filter().catch(error => this.toast(error.message, 'error')), 150);
 		});
@@ -64,7 +66,7 @@ class TypeRelay {
 			document.querySelector('#search').focus();
 			this.filter().catch(error => this.toast(error.message, 'error'));
 		});
-		document.querySelector('#search-modal')?.addEventListener('hidden.bs.modal', () => { this.searchVersion++; this.searchFocus?.focus?.({ preventScroll: true }); if (this.searchFocus?.matches?.('[data-snippet]')) this.searchFocus.scrollIntoView({ block: 'center' }); });
+		document.querySelector('#search-modal')?.addEventListener('hidden.bs.modal', () => { this.searchVersion++; clearTimeout(this.searchTimer); this.searchAbort?.abort(); this.searchFocus?.focus?.({ preventScroll: true }); if (this.searchFocus?.matches?.('[data-snippet]')) this.searchFocus.scrollIntoView({ block: 'center' }); });
 		const shortcut = document.querySelector('#search-shortcut');
 		if (shortcut && /Mac|iPhone|iPad/.test(navigator.platform)) shortcut.textContent = '⌘ K';
 		document.querySelector('#account-switch')?.addEventListener('change', event => { location.href = '/?account=' + event.target.value; });
@@ -306,6 +308,7 @@ class TypeRelay {
 		const input = document.querySelector('#search');
 		if (!input) return;
 		const query = input.value;
+		clearTimeout(this.searchTimer);
 		const version = ++this.searchVersion;
 		this.searchAbort?.abort();
 		const abort = this.searchAbort = new AbortController();
@@ -314,6 +317,7 @@ class TypeRelay {
 		if (version !== this.searchVersion || query !== input.value) return;
 		// Search queries are explicit navigation, never a mutation refresh.
 		document.querySelector('#search-results').replaceChildren(this.fragment(html));
+		return version;
 	}
 	openSearch() {
 		if (!this.account || document.querySelector('.modal.show:not(#search-modal)')) return;
@@ -358,11 +362,17 @@ class TypeRelay {
 		if (Object.hasOwn(result, 'oauth_client_form_html')) { if (result.oauth_client_form_html && !document.querySelector('#oauth-client-form')) document.querySelector('#oauth-client-form-container')?.replaceChildren(this.fragment(result.oauth_client_form_html)); else if (!result.oauth_client_form_html) document.querySelector('#oauth-client-form')?.remove(); }
 	}
 	async refreshBilling() { if (document.querySelector('#settings-pane-subscription')) this.applyBilling(await this.request('billing/fragments')); }
-	applyWhiteLabel(result) {
+	applyWhiteLabel(result, savedHostname) {
+		const hostname = document.querySelector('#white-label-hostname');
+		const draft = hostname && hostname.value !== (savedHostname ?? hostname.defaultValue) ? hostname.value : null;
 		const focused = document.querySelector('#white-label-content')?.contains(document.activeElement) ? document.activeElement : null;
 		const focusSelector = focused?.id ? '#' + CSS.escape(focused.id) : null;
 		const selection = focused?.selectionStart == null ? null : [focused.selectionStart, focused.selectionEnd, focused.selectionDirection];
-		if (result.html) this.update('#white-label-content', '#settings-pane-whiteLabel', result.html);
+		if (result.html) {
+			const content = this.update('#white-label-content', '#settings-pane-whiteLabel', result.html);
+			const next = content.querySelector('#white-label-hostname');
+			if (next && draft !== null) next.value = draft;
+		}
 		if (focusSelector) { const next = document.querySelector(focusSelector); next?.focus({ preventScroll: true }); if (selection && next?.setSelectionRange) next.setSelectionRange(...selection); }
 		if (result.brand_html) this.update('header .brand', '.brand-link', result.brand_html);
 		if (result.settings) document.querySelector('link[rel="icon"]').href = result.settings.favicon_url || '/assets/favicon.ico';
@@ -372,7 +382,7 @@ class TypeRelay {
 		const trackFocus = event => { if (event.target !== button && event.target !== document.body) restoreFocus = false; };
 		if (restoreFocus) document.addEventListener('focusin', trackFocus);
 		if (button) button.disabled = true;
-		try { const result = await this.request(path, method, body); this.applyWhiteLabel(result); return result; }
+		try { const result = await this.request(path, method, body); this.applyWhiteLabel(result, path === 'white-label/domain' && method === 'PUT' ? body.hostname : undefined); return result; }
 		catch (error) { this.applyWhiteLabel(error); throw error; }
 		finally { if (button) button.disabled = false; document.removeEventListener('focusin', trackFocus); if (restoreFocus && document.activeElement === document.body) document.getElementById(button.id)?.focus({ preventScroll: true }); }
 	}
@@ -426,7 +436,14 @@ class TypeRelay {
 			if (['ArrowDown', 'ArrowUp'].includes(event.key) && results.length) {
 				event.preventDefault();
 				results[index < 0 ? (event.key === 'ArrowDown' ? 0 : results.length - 1) : (index + (event.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length].focus();
-			} else if (event.key === 'Enter' && event.target.id === 'search' && results.length) { event.preventDefault(); results[0].click(); }
+			} else if (event.key === 'Enter' && event.target.id === 'search') {
+				event.preventDefault();
+				if (event.repeat) return;
+				if (results.length) results[0].click();
+				else this.filter().then(version => {
+					if (version === this.searchVersion && document.activeElement === event.target && document.querySelector('#search-modal').classList.contains('show')) document.querySelector('.search-result')?.click();
+				}).catch(error => this.toast(error.message, 'error'));
+			}
 			return;
 		}
 		if (event.target.matches?.('.snippet[data-snippet]') && ['Enter', ' '].includes(event.key)) {

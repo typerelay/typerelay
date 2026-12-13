@@ -278,3 +278,40 @@ test('removing a library clears its AI previews and invalidates an in-flight res
 	assert.deepEqual([...root.querySelectorAll('[data-ai-result]')].map(row => row.dataset.library), ['two']);
 	assert.deepEqual(client.results.get(root).map(row => row.library), ['two']);
 });
+
+test('settings requests shared by overlapping opens render one configuration per slot', async () => {
+	const pending = Promise.withResolvers();
+	const requests = [];
+	const fixture = BrowserFixture.create(path => { requests.push(path); return pending.promise; });
+	try {
+		const root = fixture.document.querySelector('[data-ai-settings]');
+		const first = fixture.client.loadSettings(root);
+		const second = fixture.client.loadSettings(root);
+		pending.resolve({ html: BrowserFixture.html(BrowserFixture.settings), status: BrowserFixture.status });
+		await Promise.all([first, second]);
+		assert.deepEqual(requests, ['/settings?scope=personal']);
+		assert.equal(root.querySelectorAll('[data-ai-configuration="personal"]').length, 1);
+		assert.equal(root.querySelectorAll('[data-ai-routes-form]').length, 1);
+	} finally { fixture.dom.window.close(); }
+});
+
+test('editing an ordinary field invalidates only the current AI binding on the persistent form', async () => {
+	const fixture = BrowserFixture.create(async () => ({ status: BrowserFixture.status }));
+	try {
+		const { form, root } = await BrowserFixture.editor(fixture);
+		const original = fixture.client.bindings.get(root);
+		const aborts = [];
+		original.job = { abort: () => aborts.push('old') };
+		const next = root.cloneNode(true);
+		root.replaceWith(next);
+		fixture.client.bindAuthor(next, () => {}, () => {});
+		const binding = fixture.client.bindings.get(next);
+		binding.job = { abort: () => aborts.push('current') };
+		binding.proposal = {};
+		next.querySelector('[data-ai-proposal]').hidden = false;
+		form.querySelector('#replace').dispatchEvent(new fixture.window.Event('input', { bubbles: true }));
+		assert.deepEqual(aborts, ['current']);
+		assert.equal(binding.proposal, null);
+		assert.equal(next.querySelector('[data-ai-proposal]').hidden, true);
+	} finally { fixture.dom.window.close(); }
+});

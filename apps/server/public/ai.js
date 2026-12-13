@@ -1,6 +1,6 @@
 export class AiClient {
 	constructor({ request, identity, notify, manage, admin = false, local = true }) {
-		this.request = request; this.identity = identity; this.notify = notify; this.manage = manage; this.admin = admin; this.local = local; this.jobs = new Set(); this.modelJobs = new Set(); this.models = new WeakMap(); this.bindings = new WeakMap(); this.results = new WeakMap(); this.status = null;
+		this.request = request; this.identity = identity; this.notify = notify; this.manage = manage; this.admin = admin; this.local = local; this.jobs = new Set(); this.modelJobs = new Set(); this.models = new WeakMap(); this.settingsLoads = new WeakMap(); this.authorForms = new WeakSet(); this.bindings = new WeakMap(); this.results = new WeakMap(); this.status = null;
 		document.addEventListener('change', event => this.change(event).catch(error => this.notify(error.message, 'error')));
 		document.addEventListener('click', event => this.click(event).catch(error => this.notify(error.message, 'error')));
 		document.addEventListener('submit', event => { const form = event.target; if (form.matches('[data-ai-routes-form],[data-ai-connection-form],[data-ai-endpoints-form]')) { event.preventDefault(); event.stopImmediatePropagation(); void this.busy(event.submitter, () => this.submit(form)); } });
@@ -88,9 +88,16 @@ export class AiClient {
 	async loadSettings(root) {
 		for (const slot of root.querySelectorAll('[data-ai-configuration-slot]')) {
 			if (slot.firstElementChild) continue;
-			const scope = slot.dataset.aiConfigurationSlot; const result = await this.request(this.admin ? '/settings' : '/settings?scope=' + scope);
-			slot.append(this.fragment(result.html));
-			this.acceptStatus(result.status);
+			if (!this.settingsLoads.has(slot)) {
+				const scope = slot.dataset.aiConfigurationSlot;
+				const load = this.request(this.admin ? '/settings' : '/settings?scope=' + scope).then(result => {
+					if (!slot.isConnected || slot.firstElementChild) return;
+					slot.append(this.fragment(result.html));
+					this.acceptStatus(result.status);
+				}).finally(() => this.settingsLoads.delete(slot));
+				this.settingsLoads.set(slot, load);
+			}
+			await this.settingsLoads.get(slot);
 		}
 		this.routeControls(root);
 		this.update();
@@ -207,10 +214,20 @@ export class AiClient {
 	async confirm(message, label = 'Remove') { if (globalThis.Swal) return (await globalThis.Swal.fire({ title: message, showCancelButton: true, reverseButtons: true, confirmButtonText: label })).isConfirmed; return globalThis.confirm(message); }
 	bindAuthor(root, read, apply) {
 		if (!root) return;
-		const binding = { read, apply }; this.bindings.set(root, binding);
-		const parent = root.closest('form');
-		parent?.addEventListener('input', event => { if (!root.contains(event.target)) { binding.job?.abort(); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; } });
-		parent?.addEventListener('change', event => { if (!root.contains(event.target)) { binding.job?.abort(); binding.proposal = null; root.querySelector('[data-ai-proposal]').hidden = true; } });
+		this.bindings.get(root)?.job?.abort();
+		this.bindings.set(root, { read, apply });
+		const form = root.closest('form');
+		if (form && !this.authorForms.has(form)) {
+			this.authorForms.add(form);
+			const invalidate = event => {
+				const author = event.currentTarget.querySelector('[data-ai-author]');
+				const binding = this.bindings.get(author);
+				if (!binding || author.contains(event.target)) return;
+				binding.job?.abort(); binding.proposal = null; author.querySelector('[data-ai-proposal]').hidden = true;
+			};
+			form.addEventListener('input', invalidate);
+			form.addEventListener('change', invalidate);
+		}
 		this.update();
 	}
 	removeLibrary(id) {

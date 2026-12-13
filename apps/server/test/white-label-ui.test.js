@@ -90,3 +90,48 @@ for (const existing of [false, true]) test(`domain and asset updates submit the 
 		assert.equal(url, existing ? '/old.png' : '');
 	} finally { dom.window.close(); }
 });
+
+test('refresh and logo upload preserve the hostname draft and its selection', async () => {
+	const { dom, client, document } = await Fixture.open('saved.example.test');
+	try {
+		const settings = { ...Fixture.settings('saved.example.test'), logo: { url: '/new.png' } };
+		const result = { settings, html: Fixture.render(settings) };
+		const hostname = document.querySelector('#white-label-hostname');
+		hostname.value = 'draft.example.test';
+		hostname.focus();
+		hostname.setSelectionRange(0, 5);
+		client.request = async () => result;
+		await client.refreshWhiteLabel();
+		const input = document.querySelector('#white-label-logo');
+		Object.defineProperty(input, 'files', { value: [new dom.window.File(['logo'], 'logo.png')] });
+		client.upload = async () => result;
+		await client.whiteLabelUpload(input);
+		assert.equal(document.activeElement.id, 'white-label-hostname');
+		assert.equal(document.activeElement.value, 'draft.example.test');
+		assert.equal(document.activeElement.defaultValue, 'saved.example.test');
+		assert.equal(document.activeElement.selectionEnd, 5);
+		assert.equal(document.querySelector('img.white-label-preview').getAttribute('src'), '/new.png');
+	} finally { dom.window.close(); }
+});
+
+test('domain saves update the saved value while preserving edits made during the request', async () => {
+	const { dom, client, document } = await Fixture.open('old.example.test');
+	try {
+		const save = hostname => client.whiteLabelRequest('white-label/domain', 'PUT', { hostname });
+		const pending = Promise.withResolvers();
+		client.request = () => pending.promise;
+		document.querySelector('#white-label-hostname').value = 'saved.example.test';
+		const saving = save('saved.example.test');
+		document.querySelector('#white-label-hostname').value = 'newer.example.test';
+		const settings = Fixture.settings('saved.example.test');
+		pending.resolve({ settings, html: Fixture.render(settings) });
+		await saving;
+		assert.equal(document.querySelector('#white-label-hostname').value, 'newer.example.test');
+		assert.equal(document.querySelector('#white-label-hostname').defaultValue, 'saved.example.test');
+		const normalized = Fixture.settings('newer.example.test');
+		document.querySelector('#white-label-hostname').value = 'NEWER.example.test';
+		client.request = async () => ({ settings: normalized, html: Fixture.render(normalized) });
+		await save('NEWER.example.test');
+		assert.equal(document.querySelector('#white-label-hostname').value, normalized.hostname);
+	} finally { dom.window.close(); }
+});

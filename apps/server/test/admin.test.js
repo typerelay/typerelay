@@ -78,6 +78,9 @@ test('account creation, shared users, counts, search, CSV and revisions', async 
 	assert.equal(changed.related[0].id, second.id); assert.equal(changed.related[0].account.owner.name, 'Changed shared name');
 	await Fixture.json('/admin/api/accounts/' + id, 'PUT', { revision: detail.revision, name: 'Stale' }, 409);
 	const list = await Fixture.json('/admin/api/accounts?q=owner%40example.test'); assert.equal(list.total, 2);
+	const fragments = await Fixture.json('/admin/api/accounts?q=owner%40example.test&format=fragments');
+	assert.equal(fragments.total, list.total); assert.deepEqual(fragments.rows.map(row => row.id), list.accounts.map(account => account.id));
+	assert.ok(fragments.rows.every(row => row.html.includes('id="account-' + row.id + '"'))); assert.match(fragments.pager_html, /Page 1 of 1/);
 	const csv = await (await Fixture.request('/admin/api/users.csv')).text(); assert.ok(csv.includes('"\'=Formula"'));
 	const page = await (await Fixture.request('/admin')).text(); assert.ok(page.includes('account-' + id)); assert.ok(page.includes('Snippets'));
 	const form = await Fixture.request('/admin/api/accounts/' + id + '/form'); assert.equal(form.status, 200); assert.match(await form.text(), /affects every account/);
