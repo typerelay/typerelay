@@ -15,6 +15,8 @@ class Fixture {
 		const source = (await readFile('./public/app.js', 'utf8')).replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;');
 		dom.window.eval(source);
 		const client = Object.create(dom.window.TypeRelay.prototype);
+		client.billingPending = 0;
+		client.billingVersion = 0;
 		const calls = [];
 		client.request = async (...args) => { calls.push(args); return { scheduled_change: { plan, seat_quantity: quantity } }; };
 		client.applyBilling = () => {};
@@ -171,4 +173,63 @@ test('billing change reports cancellation and pending status without announcing 
 		}
 		assert.deepEqual(messages, ['Change canceled', 'Change pending', 'Change scheduled']);
 	} finally { dom.window.close(); }
+});
+
+test('a late billing refresh cannot overwrite the trial or clear an open checkout draft', async () => {
+	const { dom, client, document } = await Fixture.open();
+	try {
+		const old = document.querySelector('#subscription-content');
+		const staleHtml = old.outerHTML;
+		const trial = old.cloneNode(true);
+		trial.querySelector('[data-start-trial]').remove();
+		trial.querySelector('.alert').textContent = 'Your Pro trial is active.';
+		old.insertAdjacentHTML('beforebegin', '<section id="settings-pane-subscription"></section>');
+		document.querySelector('#settings-pane-subscription').append(old);
+		delete client.applyBilling;
+		client.trialCountdown = { refresh() {} };
+		const fragments = Promise.withResolvers();
+		const startTrial = Promise.withResolvers();
+		const calls = [];
+		client.request = path => { calls.push(path); return path === 'billing/fragments' ? fragments.promise : startTrial.promise; };
+		const staleRefresh = client.refreshBilling();
+		await client.onClick({ target: document.querySelector('[data-checkout-plan="team"]') });
+		document.querySelector('#checkout-team-seats').value = '4';
+		const starting = client.onClick({ target: document.querySelector('[data-start-trial]') });
+		await client.refreshBilling();
+		assert.deepEqual(calls, ['billing/fragments', 'billing/trial']);
+		startTrial.resolve({ subscription_html: trial.outerHTML });
+		await starting;
+		fragments.resolve({ subscription_html: staleHtml });
+		await staleRefresh;
+		assert.match(document.querySelector('#subscription-content .alert').textContent, /Pro trial is active/);
+		assert.equal(document.querySelector('#checkout-team-form').hidden, false);
+		assert.equal(document.activeElement, document.querySelector('#checkout-team-seats'));
+		assert.equal(document.activeElement.value, '4');
+	} finally { dom.window.close(); }
+});
+
+test('a current billing refresh applies new seat defaults and preserves a draft entered during the request', async () => {
+	const { dom, client, document } = await Fixture.open('pro', 2);
+	const next = await Fixture.open('pro', 3);
+	try {
+		const old = document.querySelector('#subscription-content');
+		old.insertAdjacentHTML('beforebegin', '<section id="settings-pane-subscription"></section>');
+		document.querySelector('#settings-pane-subscription').append(old);
+		delete client.applyBilling;
+		client.trialCountdown = { refresh() {} };
+		const response = Promise.withResolvers();
+		client.request = () => response.promise;
+		const refresh = client.refreshBilling();
+		const seats = document.querySelector('#subscription-seats');
+		seats.focus();
+		seats.value = '5';
+		response.resolve({ subscription_html: next.document.querySelector('#subscription-content').outerHTML });
+		await refresh;
+		const form = document.querySelector('#subscription-seats-form');
+		assert.equal(form.dataset.version, next.document.querySelector('#subscription-seats-form').dataset.version);
+		assert.equal(document.activeElement, form.elements.seats);
+		assert.equal(form.elements.seats.value, '5');
+		form.reset();
+		assert.equal(form.elements.seats.value, '3');
+	} finally { dom.window.close(); next.dom.window.close(); }
 });

@@ -12,7 +12,16 @@ import Paragraph from '@tiptap/extension-paragraph';
 import Heading from '@tiptap/extension-heading';
 
 const escapeHtml = value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-const inlineHtml = nodes => (nodes || []).map(node => { if (node.type === 'hardBreak') return '<br>'; let value = escapeHtml(node.text || ''); for (const mark of node.marks || []) { if (mark.type === 'bold') value = `<strong>${value}</strong>`; else if (mark.type === 'italic') value = `<em>${value}</em>`; else if (mark.type === 'underline') value = `<u>${value}</u>`; else if (mark.type === 'strike') value = `<s>${value}</s>`; else if (mark.type === 'code') value = `<code>${value}</code>`; else if (mark.type === 'link') value = `<a href="${escapeHtml(mark.attrs?.href || '')}" title="${escapeHtml(mark.attrs?.title || '')}">${value}</a>`; } return value; }).join('');
+const inlineHtml = nodes => (nodes || []).map(node => {
+	if (node.type === 'hardBreak') return '<br>';
+	let value = escapeHtml(node.text || '');
+	if (node.type === 'image') {
+		const attrs = ['src', 'alt', 'title', 'width', 'height'].filter(name => node.attrs?.[name] != null);
+		value = `<img${attrs.map(name => ` ${name}="${escapeHtml(node.attrs[name])}"`).join('')}>`;
+	}
+	for (const mark of node.marks || []) { if (mark.type === 'bold') value = `<strong>${value}</strong>`; else if (mark.type === 'italic') value = `<em>${value}</em>`; else if (mark.type === 'underline') value = `<u>${value}</u>`; else if (mark.type === 'strike') value = `<s>${value}</s>`; else if (mark.type === 'code') value = `<code>${value}</code>`; else if (mark.type === 'link') value = `<a href="${escapeHtml(mark.attrs?.href || '')}" title="${escapeHtml(mark.attrs?.title || '')}">${value}</a>`; }
+	return value;
+}).join('');
 const AlignedParagraph = Paragraph.extend({ renderMarkdown: (node, helpers) => node.attrs?.textAlign && node.attrs.textAlign !== 'left' ? `<p style="text-align:${node.attrs.textAlign}">${inlineHtml(node.content)}</p>` : helpers.renderChildren(node.content || []) });
 const AlignedHeading = Heading.extend({ renderMarkdown: (node, helpers) => node.attrs?.textAlign && node.attrs.textAlign !== 'left' ? `<h${node.attrs.level} style="text-align:${node.attrs.textAlign}">${inlineHtml(node.content)}</h${node.attrs.level}>` : `${'#'.repeat(Number(node.attrs?.level) || 1)} ${helpers.renderChildren(node.content || [])}` });
 const encodeRaw = value => { let binary = ''; for (const byte of new TextEncoder().encode(value)) binary += String.fromCharCode(byte); return window.btoa(binary); };
@@ -138,7 +147,24 @@ export class RichEditor {
 		if (!result) { this.editor.commands.focus(); return; }
 		const source = `typerelay-asset:${result.asset.id}`; if (result.placement === 'inline' && result.width === 640) this.editor.chain().focus().setImage({ src: source, alt: result.alt, title: result.title }).run(); else { const image = document.querySelector('#rich-image-html-template').content.firstElementChild.cloneNode(); image.src = source; image.alt = result.alt; image.title = result.title; image.width = result.width; image.dataset.placement = result.placement; this.editor.chain().focus().insertContent({ type: 'rawHtml', attrs: { html: image.outerHTML } }).run(); }
 	}
-	async refreshImage() { const source = String(this.editor.getAttributes('image').src || ''); if (!source.startsWith('typerelay-asset:')) throw new Error('Select a cached remote image first'); const asset = await this.options.refresh(source.slice(16)); this.editor.chain().focus().updateAttributes('image', { src: `typerelay-asset:${asset.id}` }).run(); }
+	async refreshImage() {
+		const { editor } = this;
+		const { node, from } = editor.state.selection;
+		const source = String(node?.attrs.src || '');
+		if (node?.type.name !== 'image' || !source.startsWith('typerelay-asset:')) throw new Error('Select a cached remote image first');
+		let position = from;
+		const mapPosition = ({ transaction }) => {
+			if (position === null) return;
+			const mapped = transaction.mapping.mapResult(position, 1);
+			position = mapped.deleted ? null : mapped.pos;
+		};
+		editor.on('transaction', mapPosition);
+		try {
+			const asset = await this.options.refresh(source.slice(16));
+			if (editor.isDestroyed || !editor.isEditable || this.source || position === null || editor.state.doc.nodeAt(position) !== node) return;
+			editor.view.dispatch(editor.state.tr.setNodeAttribute(position, 'src', `typerelay-asset:${asset.id}`));
+		} finally { editor.off('transaction', mapPosition); }
+	}
 	async html() { const previous = this.editor.isActive('rawHtml') ? this.editor.getAttributes('rawHtml').html : ''; const result = await Swal.fire({ title: previous ? 'Edit raw HTML' : 'Insert raw HTML', input: 'textarea', inputLabel: 'HTML is preserved and sanitized when rendered', inputValue: previous, showCancelButton: true, confirmButtonText: 'Apply', target: document.querySelector('#form-modal'), preConfirm: async value => { try { await RichTextRuntime.render({ markdown: String(value || '') }, {}, true); return String(value || ''); } catch (error) { Swal.showValidationMessage(error.message); return false; } } }); if (!result.isConfirmed) return; if (previous) this.editor.chain().focus().updateAttributes('rawHtml', { html: String(result.value || '') }).run(); else this.editor.chain().focus().insertContent({ type: 'rawHtml', attrs: { html: String(result.value || '') } }).run(); }
 	prepareMarkdown(source) {
 		// Keep Markdown from consuming key-action escapes when TipTap parses them as text.

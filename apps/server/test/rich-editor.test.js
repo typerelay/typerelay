@@ -104,6 +104,38 @@ test('TipTap rich editor round-trips GFM, raw HTML, asset images and source mode
 		finishUpload({ id: 'b'.repeat(64) });
 		await Promise.all(editor.pending);
 		assert.match(editor.content(), new RegExp('typerelay-asset:' + 'b'.repeat(64)));
+		const first = 'a'.repeat(64), second = 'b'.repeat(64), refreshed = 'c'.repeat(64);
+		const paragraph = `<p style="text-align:center">One <img src="typerelay-asset:${first}" alt="&lt;A&gt;" title="&quot;quoted&quot;" width="128"> end</p>`;
+		const heading = `<h2 style="text-align:right">Two <img src="typerelay-asset:${second}" alt="B"> end</h2>`;
+		editor.toggleSource(); field.value = `${paragraph}\n\n${heading}`; editor.toggleSource();
+		assert.equal(editor.content().trimEnd(), `${paragraph}\n\n${heading}`);
+		editor.toggleSource(); editor.toggleSource();
+		assert.deepEqual([...editor.host.querySelectorAll('p img, h2 img')].map(image => image.dataset.asset), [first, second]);
+
+		const images = () => {
+			const found = [];
+			editor.editor.state.doc.descendants((node, position) => { if (node.type.name === 'image') found.push({ node, position }); });
+			return found;
+		};
+		const pendingRefresh = Promise.withResolvers();
+		editor.options.refresh = id => { assert.equal(id, first); return pendingRefresh.promise; };
+		editor.editor.commands.setNodeSelection(images()[0].position);
+		const refreshing = editor.refreshImage();
+		editor.editor.view.dispatch(editor.editor.state.tr.insertText('Earlier ', 1));
+		editor.editor.commands.setNodeSelection(images()[1].position);
+		pendingRefresh.resolve({ id: refreshed });
+		await refreshing;
+		assert.deepEqual(images().map(({ node }) => node.attrs.src), [`typerelay-asset:${refreshed}`, `typerelay-asset:${second}`]);
+		assert.equal(editor.editor.state.selection.node.attrs.src, `typerelay-asset:${second}`);
+
+		const removedRefresh = Promise.withResolvers();
+		editor.options.refresh = () => removedRefresh.promise;
+		editor.editor.commands.setNodeSelection(images()[0].position);
+		const refreshingRemoved = editor.refreshImage();
+		editor.editor.commands.insertContent({ type: 'image', attrs: { src: `typerelay-asset:${refreshed}` } });
+		removedRefresh.resolve({ id: first });
+		await refreshingRemoved;
+		assert.deepEqual(images().map(({ node }) => node.attrs.src), [`typerelay-asset:${refreshed}`, `typerelay-asset:${second}`]);
 		editor.setReadonly(true); assert.equal(editor.editor.isEditable, false);
 	} finally { editor.destroy(); assert.equal(field.parentNode, originalParent); dom.window.close(); }
 });

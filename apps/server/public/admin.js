@@ -52,24 +52,29 @@ export class AdminUI {
 	}
 	static matches(account) {
 		const query = new URLSearchParams(location.search);
-		const q = (query.get('q') || '').toLowerCase();
+		const q = (query.get('q') || '').trim().slice(0, 200).toLowerCase();
 		return (!query.get('status') || account.status === query.get('status')) && (!query.get('plan') || account.plan === query.get('plan')) && (!q || account.name.toLowerCase().includes(q) || account.id === q || account.owner?.email?.toLowerCase().includes(q));
 	}
 	static update(result) {
-		for (const related of result.related || []) if (document.getElementById('account-' + related.id)) AdminUI.update(related);
+		let membershipChanged = false;
+		for (const related of result.related || []) {
+			if (document.getElementById('account-' + related.id)) membershipChanged = AdminUI.update(related) || membershipChanged;
+			else if (new URLSearchParams(location.search).get('q') && AdminUI.matches(related.account)) membershipChanged = true;
+		}
 		const id = result.deleted || result.id;
 		if (result.deleted) { const old = document.getElementById('account-' + id); if (old) { old.remove(); const total = document.getElementById('account-total'); if (total) total.textContent = Math.max(0, Number(total.textContent) - 1); } AdminUI.deleted.add(id); }
 		else {
-			if (AdminUI.deleted.has(id)) return;
+			if (AdminUI.deleted.has(id)) return membershipChanged;
 			const old = document.getElementById('account-' + id);
 			const previous = Math.max(AdminUI.versions.get(id) ?? -1, Number(old?.dataset.revision ?? -1));
-			if (result.revision < previous) return;
+			if (result.revision < previous) return membershipChanged;
 			AdminUI.versions.set(id, result.revision);
 			const container = document.getElementById('admin-accounts');
 			if (container && AdminUI.matches(result.account)) AdminUI.replace('account-' + id, result.html, container);
-			else if (old) { old.remove(); const total = document.getElementById('account-total'); if (total) total.textContent = Math.max(0, Number(total.textContent) - 1); }
+			else if (old) { old.remove(); const total = document.getElementById('account-total'); if (total) total.textContent = Math.max(0, Number(total.textContent) - 1); membershipChanged = true; }
 		}
 		const empty = document.getElementById('account-empty'); if (empty) empty.hidden = !!document.querySelector('#admin-accounts tr');
+		return membershipChanged;
 	}
 	static async reconcileAccounts() {
 		const container = document.getElementById('admin-accounts');
@@ -122,7 +127,7 @@ export class AdminUI {
 				if (result.deleted) {
 					AdminUI.update(result);
 					await AdminUI.reconcileAccounts();
-				} else if (row.isConnected) AdminUI.update(result);
+				} else if (row.isConnected && AdminUI.update(result)) await AdminUI.reconcileAccounts();
 			}
 		}
 		catch { /* A transient polling error must not replace the current UI. */ }
@@ -142,14 +147,14 @@ export class AdminUI {
 				if (id) { body.revision = Number(body.revision); body.is_active = body.is_active === 'true'; body.override = { plan: body.override_plan || null, limits: Object.fromEntries(['people', 'snippets', 'libraries', 'machines'].map(key => [key, body['limit_' + key] === '' ? null : Number(body['limit_' + key])])) }; }
 				else body.send_signup_email = body.send_signup_email === 'on';
 				const result = await AdminUI.request('/admin/api/accounts' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', body);
-				if (id) AdminUI.update(result);
+				const reconcile = id ? AdminUI.update(result) : true;
 				if (version === AdminUI.formVersion && form.isConnected) AdminUI.modal().hide();
 				const warnings = result.warnings || [];
-				if (!id) {
+				if (reconcile) {
 					try { await AdminUI.reconcileAccounts(); }
 					catch { warnings.push('The account list could not be updated. Use Search / refresh to try again.'); }
 				}
-				if (warnings.length) await Swal.fire({ icon: 'warning', title: 'Account created', text: warnings.join(' ') }); else AdminUI.toast('Account saved');
+				if (warnings.length) await Swal.fire({ icon: 'warning', title: id ? 'Account saved' : 'Account created', text: warnings.join(' ') }); else AdminUI.toast('Account saved');
 			} else if (form.hasAttribute('data-admin-template')) {
 				const result = await AdminUI.request('/admin/api/email-templates/' + form.dataset.adminTemplate, 'PUT', body);
 				AdminUI.templateSaved(form, result.template || body);
@@ -183,14 +188,14 @@ export class AdminUI {
 		else if (button.dataset.adminDelete) await AdminUI.busy(button, async () => {
 			const id = button.dataset.adminDelete; const { account } = await AdminUI.request('/admin/api/accounts/' + id);
 			const confirmation = await Swal.fire({ title: 'Permanently purge account?', text: `${account.name}: ${account.usage.users} users, ${account.usage.snippets} active snippets, ${account.usage.trash_snippets} trashed snippets, ${account.usage.libraries} active libraries. Subscriptions, domain (${account.domain.hostname || 'none'}), files, credentials, and orphan users will be removed. Type account ID: ${id}`, input: 'text', inputLabel: 'Account ID', showCancelButton: true, confirmButtonText: 'Purge account', reverseButtons: true, inputValidator: value => value === id ? undefined : 'Enter the exact account ID' });
-			if (confirmation.isConfirmed) { AdminUI.update(await AdminUI.request('/admin/api/accounts/' + id, 'DELETE', { confirmation: confirmation.value })); AdminUI.toast('Purge queued'); }
+			if (confirmation.isConfirmed) { if (AdminUI.update(await AdminUI.request('/admin/api/accounts/' + id, 'DELETE', { confirmation: confirmation.value }))) await AdminUI.reconcileAccounts(); AdminUI.toast('Purge queued'); }
 		});
 		else if (button.dataset.deletionReview) await AdminUI.busy(button, async () => {
 			const id = button.dataset.deletionReview;
 			const answer = await Swal.fire({ title: 'Confirm personal-data review?', text: 'Only continue after removing this person’s contributions and personal data from the listed teams, including historical copies. Type the user ID: ' + id, input: 'text', inputLabel: 'User ID', showCancelButton: true, reverseButtons: true, inputValidator: value => value === id ? undefined : 'Enter the exact user ID' });
 			if (answer.isConfirmed) { const result = await AdminUI.request('/admin/api/account-deletions/' + id + '/review', 'POST', { confirmation: answer.value }); AdminUI.replace('deletion-' + id, result.html); AdminUI.toast('Review recorded; cleanup queued'); }
 		});
-		else if (button.dataset.adminRetry) await AdminUI.busy(button, async () => { AdminUI.update(await AdminUI.request('/admin/api/accounts/' + button.dataset.adminRetry + '/deletion/retry', 'POST', {})); AdminUI.toast('Purge retry queued'); });
+		else if (button.dataset.adminRetry) await AdminUI.busy(button, async () => { if (AdminUI.update(await AdminUI.request('/admin/api/accounts/' + button.dataset.adminRetry + '/deletion/retry', 'POST', {}))) await AdminUI.reconcileAccounts(); AdminUI.toast('Purge retry queued'); });
 		else if (button.dataset.templateReset) await AdminUI.busy(button, async () => { const choice = await Swal.fire({ title: 'Restore default template?', icon: 'question', showCancelButton: true, reverseButtons: true }); if (choice.isConfirmed) { const result = await AdminUI.request('/admin/api/email-templates/' + button.dataset.templateReset + '/reset', 'POST', {}); AdminUI.templateSaved(button.form, result.template, true); AdminUI.toast('Template reset'); } });
 		else if (button.dataset.templatePreview) await AdminUI.busy(button, async () => { const result = await AdminUI.request('/admin/api/email-templates/' + button.dataset.templatePreview + '/preview', 'POST', Object.fromEntries(new FormData(button.form))); const frame = button.form.querySelector('[data-template-preview-frame]'); frame.srcdoc = result.preview_html; frame.hidden = false; button.form.querySelector('[data-template-preview-output]').textContent = result.subject + '\n\n' + result.text; });
 		else if (button.dataset.templateTest) await AdminUI.busy(button, async () => { await AdminUI.request('/admin/api/email-templates/' + button.dataset.templateTest + '/test', 'POST', { email: button.form.elements.test_email.value }); AdminUI.toast('Test email sent'); });
