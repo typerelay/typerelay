@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
-use typerelay_client::{database::Database, editor::Paths, settings::{EU_SERVER, US_SERVER}, sync::Sync};
+use typerelay_client::{database::Database, settings::{EU_SERVER, US_SERVER}, sync::Sync};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action { Connect, Disconnect, Enroll, ImportYaml, ImportBundle, ImportEspanso, Export, Drafts, Recovery, Conflicts, Personal, Language, Indent, Validate, MigrateCheck, Migrate, Help, SaveAsNew, Review, DraftExport, DraftDestination, MergeConflict }
@@ -132,13 +132,7 @@ impl App {
         self.sync_details = super::SyncDetails::load(&db)?;
         view.rows=rows.into_iter().rev().map(|mut row|{row["label"]=json!(format!("{} · {}",row["library_name"].as_str().unwrap_or("Unavailable library"),row["reason"].as_str().unwrap_or("Rejected edit")));row}).collect();self.workflow=Some(view);Ok(())
     }
-    pub(super) fn recovered_entry(row: &Value) -> Result<Match> {
-        let data=&row["data"];
-        let value=[&data["value"],&data["item"]["value"],&data["record"],data].into_iter().find(|value|value["content"].is_object()).context("This recovery contains an operation; export it before dismissal")?;
-        Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?.into_iter().next().context("No recoverable snippet")
-    }
     pub(super) fn current_library(&self) -> Result<(String,String)> { if self.screen==Screen::Files {self.file_state.selected().and_then(|i|i.checked_sub(1)).and_then(|i|self.files.get(i)).map(|file|(file.id.clone(),file.name.clone()))}else{self.file.as_ref().map(|file|(file.id.clone(),file.name.clone()))}.context("Select a library first") }
-    fn recovery_has_assets(row: &Value) -> bool { Self::recovered_entry(row).is_ok_and(|entry|entry.value()["content"]["assets"].as_array().is_some_and(|assets|!assets.is_empty())) }
     pub(super) fn cancel_operation(&mut self) { if let Some((cancelled,_))=&self.operation { cancelled.store(true,std::sync::atomic::Ordering::SeqCst); } }
     pub(super) fn operation_tick(&mut self) -> bool {
         let result=self.operation.as_ref().and_then(|(_,receiver)|receiver.try_recv().ok());
@@ -225,7 +219,7 @@ impl App {
             Action::Export=>{db.export_library(context["id"].as_str().context("Library required")?,std::path::Path::new(first))?;},
             Action::DraftExport=>{
                 if !context["draft"].is_null() {let draft:Draft=serde_json::from_value(context["draft"].clone())?;self.verify_draft(&draft)?;db.export_entries(&draft.file.name,&[draft.entry],std::path::Path::new(first))?;}
-                else {anyhow::ensure!(db.recovery()?.iter().any(|row|row["id"]==context["recovery"]["id"]),"Recovery removed; reopen Recovery");if Self::recovery_has_assets(&context["recovery"]) {anyhow::ensure!(first.ends_with(".typerelay.zip"),"Export a .typerelay.zip bundle to preserve images");db.export_entries(context["recovery"]["library_name"].as_str().unwrap_or("Recovery"),&[Self::recovered_entry(&context["recovery"])?],std::path::Path::new(first))?;}else{Paths::atomic_write(std::path::Path::new(first),serde_json::to_string_pretty(&context["recovery"])?.as_bytes(),true)?;}let id=context["recovery"]["id"].as_str().context("Recovery ID missing")?;db.set_meta(&format!("tui_recovery_preserved:{id}"),&json!(true))?;}
+                else {db.export_recovery(context["recovery"]["id"].as_str().context("Recovery ID missing")?,std::path::Path::new(first))?;}
             },
             Action::DraftDestination=>{
                 let destination=db.editor(first)?;db.editable(&destination.id)?;
@@ -318,10 +312,10 @@ impl App {
                         }
                     },
                     Mode::Recovery=>{anyhow::ensure!(Database::open(&self.store.directory)?.recovery()?.iter().any(|current|current["id"]==row["id"]),"Recovery removed; reopen Recovery");match code.unwrap() {
-                        KeyCode::Char('c')=>{typerelay_client::clipboard::PasteJob::copy_text(serde_json::to_string_pretty(&row["data"])?)?;if Self::recovery_has_assets(&row) {self.message("Recovery copied without images; export a .typerelay.zip bundle to preserve them",true);}else{Database::open(&self.store.directory)?.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.message("Recovery copied; d explicitly dismisses",false);}},
-                        KeyCode::Char('e')=>{let label=if Self::recovery_has_assets(&row) {"New .typerelay.zip path (preserves images)"}else{"New JSON export path"};self.workflow=Some(Workflow::form(Action::DraftExport,&[(label,String::new())],json!({"recovery":row})));},
+                        KeyCode::Char('c')=>{typerelay_client::clipboard::PasteJob::copy_text(serde_json::to_string_pretty(&row["data"])?)?;if Database::recovery_has_assets(&row) {self.message("Recovery copied without images; export a .typerelay.zip bundle to preserve them",true);}else{Database::open(&self.store.directory)?.set_meta(&format!("tui_recovery_preserved:{}",row["id"].as_str().context("Missing ID")?),&json!(true))?;self.message("Recovery copied; d explicitly dismisses",false);}},
+                        KeyCode::Char('e')=>{let label=if Database::recovery_has_assets(&row) {"New .typerelay.zip path (preserves images)"}else{"New JSON export path"};self.workflow=Some(Workflow::form(Action::DraftExport,&[(label,String::new())],json!({"recovery":row})));},
                         KeyCode::Char('r')|KeyCode::Enter=>{
-                            self.ensure_idle()?;let entry=Self::recovered_entry(&row)?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(&self.current_library()?.0)?;let mut draft=Draft::new(&file,None,entry,None);draft.origin_library=row["library"].as_str().unwrap_or(&file.id).into();draft.origin_snippet=row["snippet"].as_str().map(str::to_owned);draft.recovery_id=Some(row["id"].as_str().context("Missing ID")?.to_owned());db.put_draft(&self.identity,&draft,None)?;self.draft_gate=true;self.resume_draft(draft)?;
+                            self.ensure_idle()?;let entry=Database::recovered_entry(&row)?;let db=Database::open(&self.store.directory)?;let file=db.editor_id(&self.current_library()?.0)?;let mut draft=Draft::new(&file,None,entry,None);draft.origin_library=row["library"].as_str().unwrap_or(&file.id).into();draft.origin_snippet=row["snippet"].as_str().map(str::to_owned);draft.recovery_id=Some(row["id"].as_str().context("Missing ID")?.to_owned());db.put_draft(&self.identity,&draft,None)?;self.draft_gate=true;self.resume_draft(draft)?;
                         },
                         KeyCode::Char('d')=>{let mut view=Workflow::new(Mode::Confirm,"Dismiss preserved recovery? y confirms · esc cancels");view.context=json!({"recovery":row["id"]});self.workflow=Some(view);},_=>(),
                     }
@@ -331,7 +325,7 @@ impl App {
                         KeyCode::Char('m') => {
                             self.ensure_idle()?;
                             let value = ["local","server","base"].iter().find_map(|key| row.get(*key).filter(|value| value["content"].is_object())).context("Conflict has no remaining version to merge")?;
-                            let entry = Self::recovered_entry(&json!({"data":value}))?;
+                            let entry = Database::recovered_entry(&json!({"data":value}))?;
                             let db = Database::open(&self.store.directory)?;
                             let file = db.editor_id(row["library"].as_str().context("Conflict library unavailable")?)?;
                             let snippet = row["snippet"].as_str().context("Conflict snippet unavailable")?;
@@ -376,7 +370,7 @@ impl App {
             let items=view.rows.iter().map(|row|ListItem::new(row["label"].as_str().unwrap_or("Item"))).collect::<Vec<_>>();frame.render_stateful_widget(List::new(items).block(Self::border("Select · ↑/↓",true)).highlight_style(Style::default().bg(Color::DarkGray)),parts[0],&mut view.state);
             let detail=view.selected().ok().map(|row|match view.mode {
                 Mode::Drafts=>serde_json::from_value::<Draft>(row["draft"].clone()).map(|draft|format!("{} · {}\n{}\n{}",draft.entry.kind,draft.entry.language,draft.entry.trigger,draft.entry.replace)).unwrap_or_default(),
-                Mode::Recovery=>Self::recovered_entry(&row).map(|entry|format!("{}\n{}\n{}",row["reason"].as_str().unwrap_or(""),entry.label(),entry.replace)).unwrap_or_else(|_|format!("{}\nOperation record: copy or export the complete record before dismissal",row["reason"].as_str().unwrap_or(""))),
+                Mode::Recovery=>Database::recovered_entry(&row).map(|entry|format!("{}\n{}\n{}",row["reason"].as_str().unwrap_or(""),entry.label(),entry.replace)).unwrap_or_else(|_|format!("{}\nOperation record: copy or export the complete record before dismissal",row["reason"].as_str().unwrap_or(""))),
                 Mode::Conflicts=>["base","local","server"].iter().map(|key|{let value=&row[*key];format!("{}: {}\n{}",key,value["title"].as_str().unwrap_or(""),value["content"]["text"].as_str().or(value["content"]["markdown"].as_str()).unwrap_or("(deleted or unavailable)"))}).collect::<Vec<_>>().join("\n"),
                 _=>"Enter chooses · Esc cancels · Ctrl+Q quits".into(),
             }).unwrap_or_else(||"No items".into());frame.render_widget(Paragraph::new(detail).scroll((view.scroll,0)).wrap(Wrap{trim:false}),parts[1]);
@@ -406,11 +400,11 @@ mod tests {
     fn rejected_move_recovers_edited_content_and_images_before_original() {
         let entry = Match { kind:"rich_text".into(), replace:format!(r#"<img src="typerelay-asset:{}" alt="Edited">"#,"a".repeat(64)), ..Default::default() };
         let mut row = json!({"data":{"item":{"value":entry.value()},"record":{"content":{"version":1,"type":"plain_text","text":"Original"}}}});
-        assert_eq!(App::recovered_entry(&row).unwrap().replace,entry.replace);
-        assert!(App::recovery_has_assets(&row));
+        assert_eq!(Database::recovered_entry(&row).unwrap().replace,entry.replace);
+        assert!(Database::recovery_has_assets(&row));
         row["data"]["item"]["value"] = Value::Null;
-        assert_eq!(App::recovered_entry(&row).unwrap().replace,"Original");
-        assert!(!App::recovery_has_assets(&row));
+        assert_eq!(Database::recovered_entry(&row).unwrap().replace,"Original");
+        assert!(!Database::recovery_has_assets(&row));
     }
     #[test]
     fn restart_gates_navigation_and_quit_preserves_until_save() {
@@ -675,10 +669,22 @@ mod tests {
         let root=tempfile::tempdir().unwrap();let mut app=app(root.path());let db=Database::open(&app.store.directory).unwrap();let png=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();let id=format!("{:x}",sha2::Sha256::digest(&png));
         db.put_asset(&json!({"id":id.clone(),"mime_type":"image/png","size":png.len(),"width":1,"height":1,"animated":false,"source_urls":[]}),&png,false).unwrap();
         db.recover("library",Some("snippet"),&json!({"record":{"content":{"version":1,"type":"plain_text","text":"Original"}},"item":{"value":{"trigger":"img","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{id})"),"assets":[id.clone()]}}}}),"Access revoked").unwrap();
+        use typerelay_client::panel::Panel;
+        let recovery = Panel::recovery(&app.store.directory).unwrap();
+        let recovery_id = recovery[0]["id"].as_str().unwrap();
+        assert_eq!(recovery[0]["has_images"], true);
+        assert_eq!(recovery[0]["preserved"], false);
+        assert!(Panel::dismiss_recovery(&app.store.directory, recovery_id).is_err());
+        let existing = root.path().join("existing.typerelay.zip");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert!(db.export_recovery(recovery_id, &existing).is_err());
+        assert_eq!(std::fs::read(existing).unwrap(), b"keep");
+        assert!(Panel::dismiss_recovery(&app.store.directory, recovery_id).is_err());
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('c'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert!(app.error);assert_eq!(db.recovery().unwrap().len(),1);key(&mut app,KeyCode::Esc,KeyModifiers::NONE);
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('e'),KeyModifiers::NONE);let json_path=root.path().join("recovery.json");app.handle(Event::Paste(json_path.to_string_lossy().into()));key(&mut app,KeyCode::Enter,KeyModifiers::NONE);assert!(app.error);assert!(!json_path.exists());key(&mut app,KeyCode::Esc,KeyModifiers::NONE);
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert_eq!(db.recovery().unwrap().len(),1);key(&mut app,KeyCode::Esc,KeyModifiers::NONE);
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('e'),KeyModifiers::NONE);let bundle=root.path().join("recovery.typerelay.zip");app.handle(Event::Paste(bundle.to_string_lossy().into()));key(&mut app,KeyCode::Enter,KeyModifiers::NONE);assert!(bundle.exists());
+        assert_eq!(Panel::recovery(&app.store.directory).unwrap()[0]["preserved"], true);
         let target=tempfile::tempdir().unwrap();assert!(Database::open(target.path()).unwrap().import_bundle("Restored",&bundle).unwrap().entries.len()==1);assert!(Database::open(target.path()).unwrap().asset(&id).unwrap().is_some());
         app.show_recovery().unwrap();key(&mut app,KeyCode::Char('d'),KeyModifiers::NONE);key(&mut app,KeyCode::Char('y'),KeyModifiers::NONE);assert!(db.recovery().unwrap().is_empty());
     }

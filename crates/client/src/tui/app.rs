@@ -1971,6 +1971,30 @@ mod tests {
         assert_eq!(app.screen, Screen::NewFile);
     }
     #[test]
+    fn batch_confirmation_rejects_same_revision_peer_replacements() {
+        for moving in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut app = Fixture::app(temp.path());
+            let peer = Database::open(&app.store.directory).unwrap();
+            let source = peer.import("Source", "matches: [{trigger: a, replace: Alpha}, {trigger: b, replace: Beta}]").unwrap();
+            peer.create("Destination").unwrap();
+            app.file = Some(source.clone());
+            app.screen = Screen::Browse;
+            app.selected_ids.extend(source.ids.clone());
+            if moving { app.request_move().unwrap(); app.choose_move().unwrap(); }
+            else { app.request_delete().unwrap(); }
+            assert_eq!(app.screen, Screen::Confirm);
+            peer.connection.execute("UPDATE snippets SET data=json_set(data,'$.content.text','Peer replacement') WHERE id=?1", [&source.ids[1]]).unwrap();
+            assert!(app.confirm(0).unwrap_err().to_string().contains("changed"));
+            assert!(app.selected_items().is_err());
+            let retained = peer.editor("Source").unwrap();
+            assert_eq!(retained.ids, source.ids);
+            assert_eq!(retained.entries[1].replace, "Peer replacement");
+            assert!(peer.editor("Destination").unwrap().entries.is_empty());
+            assert!(peer.pending().unwrap().is_empty());
+        }
+    }
+    #[test]
     fn selection_range_filtered_all_move_and_edit_destination() {
         let temp = tempfile::tempdir().unwrap(); let mut app = Fixture::app(temp.path());
         let db = typerelay_client::database::Database::open(&app.store.directory).unwrap();

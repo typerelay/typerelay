@@ -658,3 +658,84 @@ test('cancel during opening cannot start stale prompt and newer prompt is not bl
   assert.equal(f.calls.some(call=>call.name==='insert'&&call.args.hit.id==='old'),false);
  } finally { f.dom.window.close(); }
 });
+
+test('sync reruns the current query, removes revoked hits and preserves the selected row',async()=>{
+ const f=await Fixture.create();try{
+  const {panel,callbacks,pending}=f;
+  panel.query.value='example';panel.query.focus();
+  panel.rows=[Fixture.hit('revoked'),Fixture.hit('retained')];panel.index=1;panel.render();panel.list.scrollTop=14;
+  const selected=panel.list.children[1];
+  const refresh=callbacks['sync-notice']({payload:{running:false}});
+  assert.equal(pending[0].query,'example');
+  assert.equal(panel.list.style.visibility,'');
+  pending[0].resolve([{...Fixture.hit('retained'),preview:'New content'},Fixture.hit('new')]);
+  await refresh;
+  assert.equal(panel.list.children[0],selected);
+  assert.equal(panel.index,0);
+  assert.equal(panel.list.scrollTop,14);
+  assert.equal(f.dom.window.document.activeElement,panel.query);
+  assert.equal(selected.querySelector('.result-preview').textContent,'New content');
+  assert.equal(panel.list.querySelector('[data-key="one:revoked"]'),null);
+  const second=callbacks['sync-notice']({payload:{running:false}});
+  panel.query.value='replacement';panel.query.dispatchEvent(new f.dom.window.Event('input'));
+  pending[1].resolve([Fixture.hit('stale')]);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(pending[2].query,'replacement');
+  pending[2].resolve([]);await second;
+  assert.equal(panel.rows.length,0);
+  assert.equal(panel.list.children.length,0);
+ }finally{f.dom.window.close();}
+});
+
+test('refresh during a pending copy cannot substitute a different search result',async()=>{
+ const f=await Fixture.create();try{
+  const {panel,callbacks,pending,calls}=f;
+  panel.query.value='example';panel.rows=[Fixture.hit('old')];panel.render();
+  const refresh=callbacks['sync-notice']({payload:{running:false}});
+  panel.copy();
+  pending[0].resolve([Fixture.hit('different')]);
+  await refresh;
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(calls.find(call=>call.name==='prepare_template').args.hit.id,'old');
+  assert.equal(calls.find(call=>call.name==='copy_snippet').args.hit.id,'old');
+ }finally{f.dom.window.close();}
+});
+
+test('copy, cancellation and failed exports keep image Recovery protected until the bundle is saved',async()=>{
+ const f=await Fixture.create();try{
+  const item={id:'recovered',has_images:true,preserved:false,data:{item:{value:{content:{markdown:'![Image](typerelay-asset:abc)',assets:['abc']}}}}};
+  const {document,navigator}=f.dom.window;
+  let copied;
+  Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
+  const original=f.panel.invoke;
+  const outcomes=[false,Error('Unable to write'),true];
+  f.panel.invoke=async(name,args)=>{
+   if(name==='recovery')return [structuredClone(item)];
+   if(name==='export_recovery'){
+    assert.equal(args.id,item.id);
+    const result=outcomes.shift();
+    if(result instanceof Error)throw result;
+    return result;
+   }
+   return original(name,args);
+  };
+  await f.panel.refreshRecovery();
+  const node=document.querySelector('#sync-recovery article');
+  const dismiss=node.querySelector('.recovery-dismiss');
+  const save=node.querySelector('.recovery-export');
+  assert.equal(node.querySelector('.recovery-warning').hidden,false);
+  assert.equal(dismiss.disabled,true);
+  assert.equal(save.hidden,false);
+  await node.querySelector('.recovery-copy').onclick();
+  assert.equal(copied,item.data.item.value.content.markdown);
+  assert.equal(dismiss.disabled,true);
+  await save.onclick();assert.equal(dismiss.disabled,true);
+  await save.onclick();assert.equal(dismiss.disabled,true);assert.equal(save.disabled,false);
+  assert.equal(f.calls.some(call=>call.name==='dismiss_recovery'),false);
+  await save.onclick();assert.equal(dismiss.disabled,false);
+  item.preserved=true;
+  await f.panel.refreshRecovery();assert.equal(dismiss.disabled,false);
+  await dismiss.onclick();assert.equal(node.isConnected,false);
+  assert.equal(f.calls.findLast(call=>call.name==='dismiss_recovery').args.id,item.id);
+ }finally{f.dom.window.close();}
+});

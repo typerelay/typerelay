@@ -282,9 +282,11 @@ html(lang="en")
 				div.recovery-title
 				div.recovery-reason.settings-description
 				pre.recovery-content
+				div.recovery-warning.settings-description(hidden) Copy saves text only. Export a .typerelay.zip file to keep the images.
 				.form-actions
 					button.recovery-dismiss.secondary.btn-sm(type="button") Dismiss
 					button.recovery-copy.primary.btn-sm(type="button") Copy
+					button.recovery-export.primary.btn-sm(type="button" hidden) Export with images
 		template#fill-field
 			div
 				label

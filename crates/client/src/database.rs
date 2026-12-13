@@ -512,6 +512,11 @@ impl Database {
         let _ = backup.keep();
         Ok(())
 	}
+    pub(crate) fn fingerprint(record: &Value) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&(&record["trigger"], &record["title"], &record["content"]))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
     pub fn entries(records: &[Value]) -> Result<Vec<Match>> {
         records.iter().filter(|entry| entry["state"] == "active").map(|entry| {
             let content = &entry["content"];
@@ -557,7 +562,7 @@ impl Database {
                     ensure!(exists, "Rich text image is not available locally");
                 }
                 snapshot.identify(record["effective_trigger"].as_str().unwrap_or_default(), typerelay_core::Identity {
-                    id: record["id"].as_str().context("Missing ID")?.into(), library: library.clone(), revision: record["revision"].as_i64().context("Missing revision")?,
+                    id: record["id"].as_str().context("Missing ID")?.into(), library: library.clone(), revision: record["revision"].as_i64().context("Missing revision")?, fingerprint: Self::fingerprint(record)?,
                 });
             }
         }
@@ -753,11 +758,14 @@ impl Database {
         Ok(self.libraries()?.into_iter().filter(|library| library["_id"] != source && library["state"] == "active" && library["permissions"]["edit"] == true && self.synced(library["_id"].as_str().unwrap()).ok() == Some(synced)).collect())
     }
     pub fn batch_items(&self, file: &OpenFile, ids: &[String]) -> Result<Vec<Value>> {
-        ensure!(self.editor_id(&file.id)?.revision == file.revision, "Library changed; review your selection");
-        let records = self.records(&file.id)?;
+        let current = self.editor_id(&file.id)?;
+        ensure!(current.revision == file.revision, "Library changed; review your selection");
+        let indices: std::collections::HashMap<_, _> = file.ids.iter().enumerate().map(|(index, id)| (id, index)).collect();
         ids.iter().map(|id| {
-            let record = records.iter().find(|record| record["id"] == *id && record["state"] == "active").context("Selection changed")?;
-            Ok(json!({"id":id,"base_revision":record["revision"]}))
+            let &index = indices.get(id).context("Selection changed")?;
+            let entry = file.entries.get(index).context("Selection changed")?;
+            ensure!(current.ids.get(index) == Some(id) && current.entries.get(index) == Some(entry) && current.revisions.get(index) == file.revisions.get(index), "Selected snippet changed; review it again");
+            Ok(json!({"id":id,"base_revision":current.revisions[index],"reviewed":entry}))
         }).collect()
     }
     pub fn batch(&self, source: &str, destination: Option<&str>, items: &[Value]) -> Result<()> {
@@ -823,22 +831,26 @@ impl Database {
             Some(library)
         } else { None };
         let records = self.records(source)?;
-        let ids: std::collections::BTreeSet<_> = items.iter().filter_map(|item|item["id"].as_str()).collect();
-        ensure!(ids.len() == items.len(), "Invalid or repeated selection");
-        let selected: Vec<_> = records.iter().filter(|record|record["state"] == "active" && record["id"].as_str().is_some_and(|id|ids.contains(id))).cloned().collect();
+        let by_id: std::collections::HashMap<_, _> = items.iter().filter_map(|item|item["id"].as_str().map(|id|(id,item))).collect();
+        ensure!(by_id.len() == items.len(), "Invalid or repeated selection");
+        let selected: Vec<_> = records.iter().filter(|record|record["state"] == "active" && record["id"].as_str().is_some_and(|id|by_id.contains_key(id))).collect();
         ensure!(selected.len() == items.len(), "Selection changed; review it again");
-        for record in &selected {
-            let item = items.iter().find(|item|item["id"] == record["id"]).unwrap();
+        for &record in &selected {
+            let item = by_id[record["id"].as_str().unwrap()];
             ensure!(item["base_revision"] == record["revision"], "Selected snippet changed; review it again");
+            if let Some(reviewed) = item.get("reviewed") {
+                let entry = Self::entries(std::slice::from_ref(record))?.pop().context("Selection changed")?;
+                ensure!(serde_json::to_value(entry)? == *reviewed, "Selected snippet changed; review it again");
+            }
             ensure!(item.get("value").is_none() || (items.len() == 1 && destination.is_some()), "Edits require a single-snippet move");
         }
         let mut position = if let Some(id) = destination { self.records(id)?.iter().filter_map(|record|record["position"].as_i64()).max().unwrap_or(-1)+1 } else { 0 };
-        for record in &selected {
+        for &record in &selected {
             let mut next = record.clone();
             next["revision"] = json!(record["revision"].as_i64().context("Missing revision")? + 1);
             if let Some(id) = destination {
                 next["library"] = json!(id); next["position"] = json!(position); position += 1;
-                if let Some(value) = items.iter().find(|item|item["id"] == record["id"]).and_then(|item|item.get("value")) {
+                if let Some(value) = by_id[record["id"].as_str().unwrap()].get("value") {
                     if value["trigger"] != record["trigger"] {
                         self.validate_new_abbreviations([(value["trigger"].as_str().unwrap_or_default(),record["id"].as_str().unwrap())])?;
                     }
@@ -860,6 +872,8 @@ impl Database {
         }
         if enqueue && synced {
             let mut body = json!({"operation_id":Uuid::new_v4().to_string(),"action":if destination.is_some() {"move"} else {"trash"},"source_library":source,"destination_library":destination,"items":items});
+            // The reviewed entry is a local precondition, never part of the wire format.
+            for item in body["items"].as_array_mut().unwrap() { item.as_object_mut().unwrap().remove("reviewed"); }
             if let Some(library) = destination_library { body["destination_audience"] = json!(Self::audience(&library)); }
             self.queue(&json!({"kind":"batch","library":source,"records":selected,"body":body}))?;
         }
@@ -1169,6 +1183,35 @@ impl Database {
                 (SELECT message FROM failure),
                 EXISTS(SELECT 1 FROM failure, json_each(failure.provenance,'$.recovery_ids') ids JOIN newest ON newest.id=ids.value)"), [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?)
     }
+    fn recovered_value(row: &Value) -> Option<&Value> {
+        let data = &row["data"];
+        [&data["value"], &data["item"]["value"], &data["record"], data].into_iter().find(|value| value["content"].is_object())
+    }
+    pub fn recovered_entry(row: &Value) -> Result<Match> {
+        let value = Self::recovered_value(row).context("This recovery contains an operation; export it before dismissal")?;
+        Database::entries(&[json!({"state":"active","trigger":value["trigger"],"title":value["title"],"content":value["content"]})])?.into_iter().next().context("No recoverable snippet")
+    }
+    pub fn recovery_has_assets(row: &Value) -> bool {
+        let Some(value) = Self::recovered_value(row) else { return false; };
+        value["content"]["assets"].as_array().is_some_and(|assets| !assets.is_empty()) ||
+            (value["content"]["type"] == "rich_text" && Self::recovered_entry(row).is_ok_and(|entry| entry.value()["content"]["assets"].as_array().is_some_and(|assets| !assets.is_empty())))
+    }
+    pub fn export_recovery(&self, id: &str, destination: &Path) -> Result<()> {
+        let row = self.recovery()?.into_iter().find(|row| row["id"] == id).context("Recovery removed; reopen Recovery")?;
+        if Self::recovery_has_assets(&row) {
+            ensure!(destination.to_string_lossy().ends_with(".typerelay.zip"), "Export a .typerelay.zip bundle to preserve images");
+            let entry = Self::recovered_entry(&row)?;
+            let content = entry.value();
+            let included = content["content"]["assets"].as_array().context("Unable to preserve recovered images")?;
+            let declared = Self::recovered_value(&row).and_then(|value| value["content"]["assets"].as_array());
+            ensure!(declared.into_iter().flatten().all(|id| included.contains(id)), "Unable to preserve all recovered images");
+            self.export_entries(row["library_name"].as_str().unwrap_or("Recovery"), &[entry], destination)?;
+        } else {
+            ensure!(!destination.to_string_lossy().ends_with(".typerelay.zip"), "Use a JSON file for this recovery record");
+            Paths::atomic_write(destination, serde_json::to_string_pretty(&row)?.as_bytes(), true)?;
+        }
+        self.set_meta(&format!("tui_recovery_preserved:{id}"), &json!(true))
+    }
     pub fn dismiss_recovery(&self, id: &str) -> Result<()> {
         self.connection.execute("DELETE FROM recovery WHERE id=?1", [id])?;
         Ok(())
@@ -1328,9 +1371,10 @@ impl Database {
         let library = operation["library"].as_str().unwrap_or("");
         if operation["kind"]=="personal" { self.set_meta(&format!("personal_rejected:{}", operation["snippet"].as_str().unwrap_or("")), &operation["body"])?; return Ok(recovery_ids); }
         if operation["kind"] == "batch" {
+            let records: std::collections::HashMap<_, _> = operation["records"].as_array().into_iter().flatten().filter_map(|row|row["id"].as_str().map(|id|(id,row))).collect();
             if let Some(items) = operation["body"]["items"].as_array() { for item in items {
                 let purged: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM snippets WHERE id=?1 AND json_extract(data,'$.state')='purged')", [item["id"].as_str().unwrap_or("")], |row|row.get(0))?;
-                if !purged { recovery_ids.push(self.recover(library, item["id"].as_str(), &json!({"action":operation["body"]["action"],"item":item,"record":operation["records"].as_array().and_then(|rows|rows.iter().find(|row|row["id"] == item["id"]))}), reason)?); }
+                if !purged { recovery_ids.push(self.recover(library, item["id"].as_str(), &json!({"action":operation["body"]["action"],"item":item,"record":item["id"].as_str().and_then(|id|records.get(id))}), reason)?); }
             } }
         } else if let Some(changes) = operation["body"]["changes"].as_array() {
             for change in changes { recovery_ids.push(self.recover(library, change["id"].as_str(), change, reason)?); }
@@ -1981,8 +2025,12 @@ impl DatabaseSnapshot {
     pub fn open(directory: &Path) -> Result<Self> {
         let database = Database::open(directory)?;
         database.cleanup()?;
-        let snapshot = database.snapshot()?;
+        Self::initial(database, Database::snapshot)
+    }
+    fn initial(database: Database, read: impl FnOnce(&Database) -> Result<Snapshot>) -> Result<Self> {
+        // A peer commit during the initial read must still trigger the first reload.
         let generation = database.generation()?;
+        let snapshot = read(&database)?;
         Ok(Self { snapshot, database, generation })
     }
     pub fn reload(&mut self) -> Result<Option<Snapshot>> {
@@ -2443,6 +2491,29 @@ mod tests {
         let before = db.library("restored").unwrap(); let records = db.records("restored").unwrap(); let pending = db.pending().unwrap();
         assert!(db.trash_action(&target(4), "restore").is_err());
         assert_eq!(db.library("restored").unwrap(), before); assert_eq!(db.records("restored").unwrap(), records); assert_eq!(db.pending().unwrap(), pending);
+    }
+    #[test]
+    fn malformed_recovery_cannot_claim_to_export_missing_images() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let id = db.recover("library", Some("snippet"), &json!({"content":{"version":2,"type":"rich_text","markdown":"No image","assets":["missing"]}}), "Rejected").unwrap();
+        let path = fixture.directory.join("Recovery.typerelay.zip");
+        assert!(db.export_recovery(&id, &path).is_err());
+        assert!(!path.exists());
+        assert!(crate::panel::Panel::dismiss_recovery(&fixture.directory, &id).is_err());
+    }
+    #[test]
+    fn first_reload_observes_a_commit_during_startup() {
+        let fixture = Fixture::new();
+        let peer = fixture.db();
+        let mut startup = DatabaseSnapshot::initial(fixture.db(), |db| {
+            let initial = db.snapshot()?;
+            peer.import("Updated", "matches: [{trigger: hello, replace: Hello}]")?;
+            Ok(initial)
+        }).unwrap();
+        assert!(startup.snapshot.is_empty());
+        assert_eq!(startup.reload().unwrap().unwrap().len(), 1);
+        assert!(startup.reload().unwrap().is_none());
     }
     #[test]
     fn watcher_publishes_changed_snapshots_off_thread() {
@@ -3491,6 +3562,27 @@ mod tests {
         assert_eq!(db.snapshot().unwrap().len(), 0);
         assert!(db.pending().unwrap().is_empty());
         assert_eq!(db.connection.query_row("SELECT count(*) FROM recovery", [], |row|row.get::<_,i64>(0)).unwrap(), 1);
+    }
+    #[test]
+    fn bulk_move_indexes_reversed_ids_and_queues_only_the_wire_fields() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let entries = (0..1000).map(|index|json!({"trigger":format!("row{index}"),"replace":"Value"})).collect::<Vec<_>>();
+        let source = db.import("Source", &json!({"matches":entries}).to_string()).unwrap();
+        let destination = db.create("Destination").unwrap();
+        db.enroll("Source").unwrap();
+        db.enroll("Destination").unwrap();
+        let ids = source.ids.iter().rev().cloned().collect::<Vec<_>>();
+        let items = db.batch_items(&source, &ids).unwrap();
+        assert!(db.batch(&source.id, None, &[items[0].clone(), items[0].clone()]).is_err());
+        db.batch(&source.id, Some(&destination.id), &items).unwrap();
+        assert_eq!(db.editor("Destination").unwrap().ids, source.ids);
+        let pending = db.pending().unwrap();
+        let queued = pending.last().unwrap().1["body"]["items"].as_array().unwrap();
+        assert_eq!(queued.len(), ids.len());
+        for (item, id) in queued.iter().zip(ids) {
+            assert_eq!(item, &json!({"id":id,"base_revision":1}));
+        }
     }
     #[test]
     fn bulk_move_and_edit_keep_identity_order_and_rollback_collisions() {

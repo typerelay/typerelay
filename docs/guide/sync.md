@@ -76,7 +76,9 @@ On mobile, tap **Review recovered edits** above the snippet list. Read the reaso
 
 If a library becomes read-only while you have an unfinished draft, tap **Resume draft** to read it. Choose **Save as new** to copy the draft to a library you can edit. The original snippet stays unchanged.
 
-Open **Desktop Settings → Sync → Recovered edits** to read the saved content and rejection reason. Choose **Copy** before dismissing an item. Dismiss removes that recovery record from this device. Dismissing the last recovered edit linked to a sync error clears that error, even from an older desktop tool sharing the local database. Sync errors from other operations stay visible.
+Open **Desktop Settings → Sync → Recovered edits** to read the saved content and rejection reason. Choose **Copy** to save the text. For an edit with images, choose **Export with images** and save a new file ending in `.typerelay.zip`. The bundle includes the snippet and its images. Copying text alone leaves **Dismiss** disabled for these edits.
+
+**Dismiss** removes the recovery record from this device. Dismissing the last recovered edit linked to a sync error clears that error, even from an older desktop tool sharing the local database. Sync errors from other operations stay visible.
 
 When you open the updated client, TypeRelay also clears linked warnings for edits you already dismissed before upgrading.
 

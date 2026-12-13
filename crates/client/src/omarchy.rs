@@ -117,7 +117,7 @@ impl ContextWatch {
 
 impl Session {
     fn record_usage(usage: &Usage, expansion: &Expansion) {
-        if let Some(identity) = &expansion.identity { let hit=typerelay_client::panel::Hit{id:identity.id.clone(),library:identity.library.clone(),revision:identity.revision,library_name:String::new(),title:String::new(),abbreviation:String::new(),preview:String::new()};let _=usage.try_send((hit,"insert",expansion.text.chars().count().saturating_sub(expansion.erase))); }
+        if let Some(identity) = &expansion.identity { let hit=typerelay_client::panel::Hit{id:identity.id.clone(),library:identity.library.clone(),revision:identity.revision,fingerprint:identity.fingerprint.clone(),library_name:String::new(),title:String::new(),abbreviation:String::new(),preview:String::new()};let _=usage.try_send((hit,"insert",expansion.text.chars().count().saturating_sub(expansion.erase))); }
     }
 
     const MODIFIERS: [KeyCode; 8] = [KeyCode::KEY_LEFTSHIFT, KeyCode::KEY_RIGHTSHIFT, KeyCode::KEY_LEFTCTRL, KeyCode::KEY_RIGHTCTRL, KeyCode::KEY_LEFTALT, KeyCode::KEY_RIGHTALT, KeyCode::KEY_LEFTMETA, KeyCode::KEY_RIGHTMETA];
@@ -578,7 +578,7 @@ impl Session {
                             suppressed.insert((input.device,code.0));
                             if let Some(template) = &expansion.template {
                                 if let Some(identity) = &template.identity {
-                                    let hit = typerelay_client::panel::Hit { id: identity.id.clone(), library: identity.library.clone(), revision: identity.revision, library_name: String::new(), title: template.abbreviation.clone(), abbreviation: template.abbreviation.clone(), preview: String::new() };
+                                    let hit = typerelay_client::panel::Hit { id: identity.id.clone(), library: identity.library.clone(), revision: identity.revision, fingerprint: identity.fingerprint.clone(), library_name: String::new(), title: template.abbreviation.clone(), abbreviation: template.abbreviation.clone(), preview: String::new() };
                                     let accepted = if template.prompted { typerelay_client::panel_ipc::PanelIpc::prompt(typerelay_client::panel_ipc::Prompt { hit, target: destination, erase: expansion.erase, generation:*input_generation, created_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),confirm_enter:matched_enter }) } else {
                                         let tx=template_tx.clone(); let erase=expansion.erase; let generation=*input_generation; let started=Instant::now();
 											let (done,completion)=std::sync::mpsc::channel();template_wait=Some(TemplateWait{done:completion,target:destination.clone(),started:false,generation,deadline:Instant::now()+Duration::from_secs(5),restore_space:code==KeyCode::KEY_SPACE});
