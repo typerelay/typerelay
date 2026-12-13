@@ -6,7 +6,8 @@ const triggers = new Map();
 let prefix = ';';
 let ownedUntil = 0;
 const MAX_BEFORE = 128;
-let promptOpen = false;
+let promptCancel;
+let session = 0;
 const confirmingKeys = new Set();
 const expansionEditors = new Map();
 const googleDocs = [location.origin, ...Array.from(location.ancestorOrigins || [])].includes('https://docs.google.com');
@@ -80,7 +81,7 @@ async function notice(message) {
 	} catch { /* The page can still use its unchanged field when a notice cannot load. */ }
 }
 
-async function promptFields(rendered, editor, saved) {
+async function promptFields(rendered, editor, saved, version) {
 	const host = document.createElement('div');
 	host.style.position = 'fixed';
 	host.style.zIndex = '2147483647';
@@ -88,22 +89,23 @@ async function promptFields(rendered, editor, saved) {
 	const shadow = host.attachShadow({ mode: 'closed' });
 	const html = await fetch(chrome.runtime.getURL('prompt.html')).then(response => response.text());
 	const css = await fetch(chrome.runtime.getURL('prompt.css')).then(response => response.text());
-	promptOpen = true;
+	if (session !== version) return null;
 	const style = document.createElement('style');
 	style.textContent = css;
 	shadow.append(style);
 	const panel = document.createElement('div');
 	panel.innerHTML = html;
 	shadow.append(panel);
+	promptCancel = shadow.querySelector('[data-cancel]');
 	(editor.closest('dialog, [role="dialog"], [aria-modal="true"]') || document.documentElement).append(host);
 	try {
 		const { promptFields } = await import(chrome.runtime.getURL('prompt.js'));
-		if (document.activeElement !== editor || !document.hasFocus()) return null;
+		if (session !== version || document.activeElement !== editor || !document.hasFocus()) return null;
 		return await promptFields(shadow, rendered);
 	} finally {
 		const focused = document.activeElement === host && document.hasFocus();
 		host.remove();
-		promptOpen = false;
+		promptCancel = null;
 		if (focused && editor.isConnected) restore(editor, selectionFor(editor) || saved);
 	}
 }
@@ -153,19 +155,19 @@ function requireSupported(rendered) {
 	if (keys) throw new Error('Chrome cannot perform ' + keys + ' key actions. The field was left unchanged.');
 }
 
-async function expand(editor, saved, match, expected, erase) {
+async function expand(editor, saved, match, expected, erase, version) {
 	const unchanged = item => item?.id === match.id && item.library_id === match.library_id && item.revision === match.revision && item.trigger === match.trigger && !item.abbreviation_collision;
 	const prepare = async (values, preview) => {
 		const result = await send({ type: 'prepare', id: match.id, values, preview });
-		if (prefix !== expected[0] || !unchanged(result.item) || !unchanged(triggers.get(match.trigger))) throw new Error('Abbreviation changed');
+		if (session !== version || prefix !== expected[0] || !unchanged(result.item) || !unchanged(triggers.get(match.trigger))) throw new Error('Abbreviation changed');
 		return result;
 	};
 	const preview = await prepare({}, true);
 	requireSupported(preview.rendered);
 	if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 	const fields = preview.rendered.fields || [];
-	const values = fields.length ? await promptFields(preview.rendered, editor, saved) : {};
-	if (values === null) return;
+	const values = fields.length ? await promptFields(preview.rendered, editor, saved, version) : {};
+	if (values === null || session !== version) return;
 	const result = await prepare(values, false);
 	requireSupported(result.rendered);
 	if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
@@ -183,7 +185,7 @@ function updateTriggers(items) {
 
 async function claim() {
 	if (googleDocs || !triggers.size) { ownedUntil = 0; return; }
-	if (!document.hasFocus() || !editorFor(document.activeElement) || promptOpen) { ownedUntil = 0; return; }
+	if (!document.hasFocus() || !editorFor(document.activeElement) || promptCancel) { ownedUntil = 0; return; }
 	try { if ((await send({ type: 'claim' })).verified && triggers.size) ownedUntil = Date.now() + 650; else ownedUntil = 0; } catch { ownedUntil = 0; }
 }
 
@@ -191,6 +193,14 @@ let itemsChanged = false;
 let prefixChanged = false;
 chrome.storage.onChanged.addListener((changes, area) => {
 	if (area !== 'local') return;
+	const old = changes.tokens?.oldValue;
+	const next = changes.tokens?.newValue;
+	if (changes.server || changes.origin || (changes.tokens && (!old || !next || old.account !== next.account || old.device !== next.device || old.user !== next.user))) {
+		session++;
+		promptCancel?.click();
+		itemsChanged = true;
+		updateTriggers([]);
+	}
 	if (changes.items) { itemsChanged = true; updateTriggers(changes.items.newValue || []); }
 	if (changes.prefix) { prefixChanged = true; prefix = changes.prefix.newValue || ';'; }
 });
@@ -210,8 +220,8 @@ document.addEventListener('keydown', event => {
 	if (!event.isTrusted || ![' ', 'Enter'].includes(event.key)) return;
 	const editor = editorFor(event.target);
 	const pending = expansionEditors.get(editor);
-	if (confirmingKeys.has(event.code || event.key) || (pending && !promptOpen && !moved(pending, selectionFor(editor)))) { confirmingKeys.add(event.code || event.key); event.preventDefault(); event.stopImmediatePropagation(); return; }
-	if (pending || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || promptOpen || Date.now() > ownedUntil) return;
+	if (confirmingKeys.has(event.code || event.key) || (pending && !promptCancel && !moved(pending, selectionFor(editor)))) { confirmingKeys.add(event.code || event.key); event.preventDefault(); event.stopImmediatePropagation(); return; }
+	if (pending || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || promptCancel || Date.now() > ownedUntil) return;
 	if (!editor) return;
 	const before = beforeCaret(editor);
 	if (!before) return;
@@ -224,10 +234,12 @@ document.addEventListener('keydown', event => {
 	expansionEditors.set(editor, saved);
 	event.preventDefault();
 	event.stopImmediatePropagation();
+	const version = session;
 	void send({ type: 'match', before, prefix, triggers: [item.trigger] }).then(result => {
+		if (session !== version) return;
 		if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 		if (!result || result.trigger !== item.trigger || result.erase !== match[0].length) throw new Error('Abbreviation changed');
-		return expand(editor, saved, item, match[0], result.erase);
+		return expand(editor, saved, item, match[0], result.erase, version);
 	}).catch(error => { reinsertDelimiter(editor, saved, event.key, match[0]); notice(error.message); }).finally(() => { expansionEditors.delete(editor); });
 }, true);
 

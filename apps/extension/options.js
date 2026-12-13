@@ -28,7 +28,8 @@ async function refresh() {
 	const state = await send({ type: 'status' });
 	if (serial !== refreshSerial) return;
 	connected = state.connected;
-	$('#statistics-link').href = state.origin + '/#statistics';
+	const workspace = state.origin + '/' + (state.account ? '?account=' + encodeURIComponent(state.account) : '');
+	$('#statistics-link').href = workspace + '#statistics';
 	$('#account-state').textContent = state.connected ? `Signed in to ${state.origin}` : state.authPending ? 'Finish sign-in in the Chrome tab.' : '';
 	$('#auth-error').textContent = state.authError || '';
 	$('#auth-error').hidden = !state.authError;
@@ -41,7 +42,7 @@ async function refresh() {
 	$('#last-sync').textContent = state.lastSync ? `Last synced ${new Date(state.lastSync).toLocaleString()}` : '';
 	$('#prefix').value = state.prefix;
 	prefix = state.prefix;
-	$('#edit').href = `${state.origin}/`;
+	$('#edit').href = workspace;
 }
 
 $('#server-form').addEventListener('submit', async event => {

@@ -324,3 +324,18 @@ for (const action of ['cancel-connect', 'disconnect']) test(action + ' allows a 
 	assert.equal(fixture.data.tokens, undefined);
 	assert.equal(fixture.session.browserAuth.state, new URL(opened[0]).searchParams.get('state'));
 });
+
+test('manual sync repairs an evicted image without a new cursor or snippet changes', async () => {
+ const f = await Fixture.start();
+ const id = 'a'.repeat(64);
+ f.snapshot.libraries[0].snippets[0].content.assets = [id];
+ assert.equal((await f.send('sync')).ok, true);
+ assert.equal(f.cache.size, 1);
+ f.cache.clear();
+ f.snapshot.libraries = [];
+ assert.equal((await f.send('sync')).ok, true);
+ assert.equal(f.cache.size, 1);
+ assert.equal(f.requests.filter(url => url.endsWith('/' + id)).length, 2);
+ f.data.tokens.account = 'workspace';
+ assert.equal((await f.send('status')).value.account, 'workspace');
+});

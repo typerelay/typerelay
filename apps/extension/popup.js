@@ -158,7 +158,7 @@ async function refresh() {
 	const state = await send({ type: 'status' });
 	if (version !== session) return;
 	aiOrigin = state.origin;
-	$('#open-app').href = `${state.origin}/`;
+	$('#open-app').href = state.origin + '/' + (state.account ? '?account=' + encodeURIComponent(state.account) : '');
 	$('#open-app').hidden = !state.origin;
 	if (!state.connected) { $('#signed-out').hidden = false; $('#signed-in').hidden = true; status(state.authError || 'Sign in from options.'); await openSettings(); return; }
 	$('#signed-out').hidden = true;
@@ -193,6 +193,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 	items = changed ? [] : changes.items.newValue || [];
 	if (changed) {
 		session++;
+		$('#open-app').hidden = true;
 		ai.reset();
 		$('#signed-in').hidden = true;
 		$('#search').value = '';

@@ -192,7 +192,7 @@ async function finishConnect(tabId, callback, browserAuth, version) {
 	}
 }
 
-async function sync() {
+async function sync(checkAssets = false) {
 	if (syncJob) return syncJob;
 	const version = connection.version;
 	syncJob = (async () => {
@@ -204,7 +204,7 @@ async function sync() {
 		const cache = await connection.write(version, () => caches.open('typerelay-assets-v1'));
 		const items = mergeItems(Array.isArray(stored.items) ? stored.items : [], snapshot);
 		const statisticsIdentity = snapshot.statistics_identity ? { server: origin, account: snapshot.statistics_identity.account, user: snapshot.statistics_identity.user } : null;
-		const prune = cursor === 0 || snapshot.resync || snapshot.cursor !== stored.prunedAssetCursor || items.length !== stored.items?.length || snapshot.libraries.length > 0;
+		const prune = checkAssets || cursor === 0 || snapshot.resync || snapshot.cursor !== stored.prunedAssetCursor || items.length !== stored.items?.length || snapshot.libraries.length > 0;
 		await connection.write(version, async () => { await chrome.storage.local.set({ items, cursor: snapshot.cursor, lastSync: Date.now(), statisticsIdentity, ...(prune && { prunedAssetCursor: null }) }); await usage.retain(statisticsIdentity); });
 		if (prune) {
 			const referenced = new Set(items.flatMap(item => item.content?.assets || []));
@@ -289,7 +289,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 			}
 			case 'connect': { if (sender.url && new URL(sender.url).protocol !== 'chrome-extension:') throw new Error('Open extension settings to sign in.'); return connect(message.origin); }
 			case 'disconnect': return disconnect();
-			case 'sync': return sync();
+			case 'sync': return sync(true);
 			case 'status': {
 				let auth = await chrome.storage.session.get(['browserAuth', 'browserAuthError']);
 				if (auth.browserAuth) {
@@ -299,7 +299,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 				}
 				const data = await chrome.storage.local.get(['tokens', 'items', 'lastSync', 'prefix']);
 				const platform = await chrome.runtime.getPlatformInfo();
-				return { connected: !!data.tokens, count: data.items?.length || 0, lastSync: data.lastSync, bridgeVerified: platform.os === 'cros' || await claim(false), prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
+				return { connected: !!data.tokens, account: data.tokens?.account, count: data.items?.length || 0, lastSync: data.lastSync, bridgeVerified: platform.os === 'cros' || await claim(false), prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
 			}
 			case 'cancel-connect': { if (completionJob) { completionJob = null; await clear(); } else { connection.version++; refreshJob = null; syncJob = null; } await chrome.storage.session.remove(['browserAuth', 'browserAuthError']); return { cancelled: true }; }
 			case 'snapshot': { const data = await chrome.storage.local.get(['items', 'prefix']); return { items: data.items || [], prefix: data.prefix || ';' }; }
