@@ -56,3 +56,76 @@ test('web AI abort signals reach fetch', async t => {
 	controller.abort();
 	await assert.rejects(request, { name: 'AbortError' });
 });
+
+for (const outcome of ['second pick', 'dismissal']) test(`a late search selection cannot change the editor after ${outcome}`, async t => {
+	const { dom, client } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const { document, Event } = dom.window;
+	const modal = document.querySelector('#search-modal');
+	document.body.insertAdjacentHTML('beforeend', '<div id="libraries"></div><div id="editor">Starting editor</div>');
+	document.querySelector('#search-results').innerHTML = '<button data-search-library="first" data-search-snippet="one">One</button><button data-search-library="second" data-search-snippet="two">Two</button>';
+	const hide = () => { modal.dispatchEvent(new Event('hide.bs.modal')); modal.classList.remove('show'); modal.dispatchEvent(new Event('hidden.bs.modal')); };
+	dom.window.bootstrap = { Modal: { getInstance: () => ({ hide }) } };
+	const first = Promise.withResolvers(), second = Promise.withResolvers();
+	const paths = [];
+	client.request = path => { paths.push(path); return path === 'editor/first?format=json' ? first.promise : second.promise; };
+	const reply = (id, snippet, edit) => ({
+		library: { _id: id, state: 'active', revision: 1, permissions: { edit }, snippets: [{ id: snippet, revision: 3 }] },
+		html: '<div>' + id + '</div>', card: '<button class="library" data-id="' + id + '"></button>',
+	});
+	const edited = [];
+	client.editSnippet = async (library, id) => edited.push({ id, canEdit: library.permissions.edit });
+	const pick = id => client.onClick({ target: document.querySelector('[data-search-library="' + id + '"]') });
+	const slow = pick('first');
+	if (outcome === 'second pick') {
+		const latest = pick('second');
+		second.resolve(reply('second', 'two', false));
+		await latest;
+	} else hide();
+	first.resolve(reply('first', 'one', true));
+	await slow;
+	assert.deepEqual(paths, outcome === 'second pick' ? ['editor/first?format=json', 'editor/second?format=json'] : ['editor/first?format=json']);
+	assert.equal(document.querySelector('#editor').textContent, outcome === 'second pick' ? 'second' : 'Starting editor');
+	assert.deepEqual(edited, outcome === 'second pick' ? [{ id: 'two', canEdit: false }] : []);
+});
+
+test('a stale AI result leaves the current editor and search modal open', async t => {
+	const { dom, client } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const { document } = dom.window;
+	document.body.insertAdjacentHTML('beforeend', '<div id="editor">Starting editor</div>');
+	client.request = async path => {
+		assert.equal(path, 'editor/library?format=json');
+		return { library: { _id: 'library', revision: 1, state: 'active', snippets: [{ id: 'snippet', revision: 2 }] } };
+	};
+	await assert.rejects(client.openSearchResult('library', 'snippet', 1), /This snippet changed/);
+	assert.equal(document.querySelector('#editor').textContent, 'Starting editor');
+	assert.equal(document.querySelector('#search-modal').classList.contains('show'), true);
+});
+
+test('a personal abbreviation from polling updates open search and invalidates the old query response', async t => {
+	const { dom, client, search } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const stale = Promise.withResolvers();
+	const snippet = { id: 'snippet', trigger: 'shared', personal: { revision: 0 } };
+	client.libraries.set('library', { _id: 'library', shared: true, snippets: [snippet] });
+	const paths = [];
+	client.request = async path => {
+		paths.push(path);
+		if (path === 'sync?cursor=0') return { accessible: ['library'], libraries: [], conflicts: [], cursor: 1, personal_abbreviations: [{ snippet: 'snippet', trigger: 'mine', revision: 1 }] };
+		if (paths.length === 1) return stale.promise;
+		return '<div><button data-search-library="library" data-search-snippet="snippet">mine</button></div>';
+	};
+	search.value = 'mine';
+	dom.window.document.querySelector('#search-results').innerHTML = '<button data-search-library="library" data-search-snippet="snippet">Old preview</button>';
+	dom.window.document.querySelector('[data-search-snippet]').focus();
+	const searching = client.filter();
+	await client.poll();
+	assert.equal(snippet.effective_trigger, 'mine');
+	assert.equal(dom.window.document.querySelector('#search-results').textContent, 'mine');
+	assert.equal(dom.window.document.activeElement, dom.window.document.querySelector('[data-search-snippet]'));
+	stale.resolve('<div>No matches</div>');
+	await searching;
+	assert.equal(dom.window.document.querySelector('#search-results').textContent, 'mine');
+	assert.deepEqual(paths, ['search?q=mine', 'sync?cursor=0', 'search?q=mine']);
+});
