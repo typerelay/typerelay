@@ -11,6 +11,7 @@ test('test database selection replaces arbitrary database names and preserves Mo
 	}
 	assert.throws(() => TestDatabase.uri('mongodb://localhost/real', 'real'));
 	assert.match(TestDatabase.uri('mongodb://localhost/real', 'typerelay_e2e_test'), /typerelay_e2e_test$/);
+	assert.equal(TestDatabase.uri('mongodb://localhost/real?authSource=admin&w=1', 'typerelay_e2e_test', { majority: true }), 'mongodb://localhost/typerelay_e2e_test?authSource=admin&w=majority');
 	assert.throws(() => TestDatabase.uri(undefined, 'typerelay_isolation_test'));
 });
 

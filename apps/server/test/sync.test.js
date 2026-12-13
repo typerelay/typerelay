@@ -35,7 +35,7 @@ class Fixture {
 // Concurrent runs must never drop another run’s sync fixtures.
 const database = 'typerelay_sync_' + randomUUID().replaceAll('-', '') + '_test';
 before(async () => {
-	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, database));
+	await mongoose.connect(TestDatabase.uri(process.env.MONGO_URI, database, { majority: true }));
 	await TestDatabase.drop(mongoose.connection, database);
 	await Promise.all(Object.values(mongoose.models).map(model => model.init()));
 	const account = await Account.create({ name: 'One' });

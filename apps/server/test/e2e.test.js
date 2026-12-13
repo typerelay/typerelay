@@ -41,7 +41,7 @@ class Fixture {
 before(async () => {
 	process.env.NODE_ENV = 'test';
 	process.env.PORT = '3140';
-	process.env.MONGO_URI = TestDatabase.uri(process.env.MONGO_URI, 'typerelay_e2e_test');
+	process.env.MONGO_URI = TestDatabase.uri(process.env.MONGO_URI, 'typerelay_e2e_test', { majority: true });
 	Fixture.root = await mkdtemp(join(tmpdir(), 'typerelay-e2e-'));
 	process.env.SESSION_SECRET = Support.token();
 	process.env.JWT_SECRET = Support.token();
