@@ -5,7 +5,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, io::{ErrorKind, Read, Write}, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, sync::atomic::{AtomicBool,Ordering}, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::{ErrorKind, Read, Write}, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, sync::atomic::{AtomicBool,Ordering}, time::{Duration, Instant}};
 use uuid::Uuid;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials { pub server: String, pub access_token: String, pub refresh_token: String, #[serde(default)] pub account: Option<String>, #[serde(default)] pub device: Option<String>, #[serde(default)] pub user: Option<String> }
@@ -126,15 +126,20 @@ impl Sync {
         ensure!(format!("{:x}", Sha256::digest(&bytes)) == id, "Asset hash mismatch");
         db.put_asset(metadata, &bytes, true)
     }
-    fn download_assets(&self, credentials: &Credentials, db: &Database, response: &Value) -> Result<()> {
+    fn download_assets(&self, credentials: &Credentials, db: &Database, response: &Value) -> Result<Option<anyhow::Error>> {
         ensure!(response["protocol"] == 6, "Server upgrade required: sync protocol 6");
         for metadata in response["assets"].as_array().into_iter().flatten() {
             if let Err(error) = self.download_asset(credentials, db, metadata) {
                 db.apply_restrictions(response)?;
-                return Err(error);
+                // Only isolate a broken asset. Authentication, connection and storage failures stop the cycle.
+                if error.is::<reqwest::Error>() || error.is::<std::io::Error>() || error.is::<rusqlite::Error>()
+                    || error.downcast_ref::<ServerError>().is_some_and(|error| matches!(error.status, 401 | 403 | 426 | 429)) {
+                    return Err(error);
+                }
+                return Ok(Some(error));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn upload_assets(&self, credentials: &mut Credentials, db: &Database, ids: &[String]) -> Result<()> {
@@ -241,7 +246,7 @@ impl Sync {
         let refresh = (|| -> Result<()> {
             db.apply(&result, None)?;
             let fresh = self.request(&mut credentials, reqwest::Method::GET, "sync?cursor=0", None)?;
-            self.download_assets(&credentials, &db, &fresh)?;
+            if let Some(error) = self.download_assets(&credentials, &db, &fresh)? { return Err(error); }
             db.apply_pull(&fresh, &db.meta("statistics_identity")?.unwrap_or(Value::Null))
         })();
         Ok(refresh.err().map(|error| {
@@ -303,8 +308,8 @@ impl Sync {
         db.retain_usage(usage_identity.as_ref())?;
 
         let actor = usage_identity.as_ref().unwrap_or(&Value::Null);
-		self.download_assets(credentials,&db,&response)?;
-        if let Err(error) = db.apply_pull(&response, actor) {
+        let mut deferred = self.download_assets(credentials, &db, &response)?;
+        if deferred.is_none() && let Err(error) = db.apply_pull(&response, actor) {
             // A lost create reply can make a full download count the same library twice.
             // Only the head of the queue could have reached the server without an acknowledgement.
             if !error.is::<crate::database::SnapshotLimit>() { return Err(error); }
@@ -316,14 +321,30 @@ impl Sync {
             db.apply(&json!({"library":remote}), Some((seq, &operation)))?;
             db.apply_pull(&response, actor)?;
         }
-        db.set_meta("sync_protocol", &json!(6))?;
-        db.set_meta("audience_sync", &json!(true))?;
+        if deferred.is_none() {
+            db.set_meta("sync_protocol", &json!(6))?;
+            db.set_meta("audience_sync", &json!(true))?;
+        }
         // Operations queued during network I/O may reference assets that have not been staged.
         let last_seq = db.latest_pending_seq()?;
-        while let Some((seq, mut operation)) = db.next_pending()? && seq <= last_seq {
+        let mut previous = 0;
+        let mut blocked = BTreeSet::new();
+        while let Some((seq, mut operation)) = db.next_pending_after(previous)? && seq <= last_seq {
+            previous = seq;
+            let id = operation["library"].as_str().context("Missing library")?.to_owned();
+            let assets = db.pending_asset_ids(seq)?;
+            if deferred.is_some() {
+                // Library revisions are serial. A skipped move or merge blocks both sides and all later dependents.
+                let independent = operation["kind"] == "edit" && !blocked.contains(&id) && assets.is_empty()
+                    && operation["body"]["changes"].as_array().is_some_and(|rows| rows.iter().all(|row| row["value"]["content"].is_object()))
+                    && db.library(&id).is_ok_and(|library| library["state"] == "active" && library["permissions"]["read"] == true && library["permissions"]["edit"] == true);
+                if !independent {
+                    blocked.extend(Database::operation_libraries(&operation).map(str::to_owned));
+                    continue;
+                }
+            }
             let result = (|| -> Result<Value> {
-                let id = operation["library"].as_str().context("Missing library")?;
-                self.upload_assets(credentials, &db, &db.pending_asset_ids(seq)?)?;
+                self.upload_assets(credentials, &db, &assets)?;
                 if operation["kind"] == "merge_synced" {
                     if operation.get("trash_body").is_none() {
                         let moved = self.send_reviewed(credentials, "snippets/batch", &operation["move_body"])?;
@@ -355,7 +376,26 @@ impl Sync {
                 self.request(credentials, reqwest::Method::POST, &path, Some(&operation["body"]))
             })();
             match result {
-                Ok(result) => db.apply(&result, Some((seq, &operation)))?,
+                Ok(mut result) => {
+                    if deferred.is_some() {
+                        // Receipts include the current library. Replay the same operation later if that too needs the missing image.
+                        if let Some(fields) = result.as_object_mut() { fields.remove("cursor"); }
+                        let records = result["library"]["records"].as_array().map(Vec::as_slice).unwrap_or_default();
+                        for asset in Database::record_assets(records) {
+                            if db.asset(asset)?.is_none_or(|(_, bytes)| format!("{:x}", Sha256::digest(bytes)) != asset) {
+                                blocked.insert(id.clone());
+                                break;
+                            }
+                        }
+                        if blocked.contains(&id) { db.apply_restrictions(&result)?; continue; }
+                    }
+                    if let Err(error) = db.apply(&result, Some((seq, &operation))) {
+                        // Rebuilding other pending projections can expose a missing local image too.
+                        if deferred.is_none() || !error.is::<crate::database::MissingSnapshotImage>() { return Err(error); }
+                        db.apply_restrictions(&result)?;
+                        blocked.insert(id);
+                    }
+                }
                 Err(error) => {
                     let message = error.to_string();
                     if ServerError::rejected(&error) || error.is::<MissingPendingImage>() {
@@ -364,18 +404,20 @@ impl Sync {
                         db.set_meta("cursor", &json!(0))?; // Retry the rollback even if the next pull fails.
                         transaction.commit()?;
                         // Full refresh rolls back rejected optimistic moves on both sides.
-                        let fresh = self.request(credentials, reqwest::Method::GET, "sync?cursor=0", None)?;
-                        self.download_assets(credentials, &db, &fresh)?;
-                        db.apply_pull(&fresh, actor)?;
+                        if deferred.is_none() {
+                            let fresh = self.request(credentials, reqwest::Method::GET, "sync?cursor=0", None)?;
+                            deferred = self.download_assets(credentials, &db, &fresh)?;
+                            if deferred.is_none() { db.apply_pull(&fresh, actor)?; }
+                        }
                     } else { return Err(error); }
                 }
             }
         }
-        if last_seq > 0 {
+        if last_seq > 0 && deferred.is_none() {
             let cursor = if !db.has_pending()? && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
             let response = self.request(credentials, reqwest::Method::GET, &format!("sync?cursor={cursor}"), None)?;
-            self.download_assets(credentials, &db, &response)?;
-            db.apply_pull(&response, actor)?;
+            deferred = self.download_assets(credentials, &db, &response)?;
+            if deferred.is_none() { db.apply_pull(&response, actor)?; }
         }
         if let Some(identity) = usage_identity {
             loop {
@@ -386,6 +428,7 @@ impl Sync {
                 }
             }
         }
+        if let Some(error) = deferred { return Err(error); }
         let conflicts = db.meta("conflicts")?.and_then(|value|value.as_array().map(Vec::len)).unwrap_or(0);
         Paths::atomic_write(&self.path("status"), format!("Synced. {conflicts} conflicts. {} Resolve: {}/", db.meta("last_failure")?.and_then(|value|value.as_str().map(str::to_owned)).unwrap_or_default(), credentials.server).as_bytes(), false)?;
         Ok(())
@@ -1003,6 +1046,96 @@ mod tests {
             assert!(sync.resolve_conflict_as(None,"conflict",library,revision,"local",None).unwrap_err().to_string().contains("Library changed"));
         }
         assert_eq!(db.review_conflicts().unwrap().len(),1);
+    }
+
+    #[test]
+    fn failed_download_allows_independent_writes_and_usage_then_retries_in_order() {
+        for missing in [false, true] { verify_partial_sync(missing); }
+    }
+    fn verify_partial_sync(missing: bool) {
+        use crate::config::Match;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let sync = Sync::new(root.path().into(),directory.clone()).unwrap();
+        let db = Database::open(&directory).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let identity = json!({"server":server,"account":"team","user":"alice"});
+        let mut credentials = Credentials { server, account:Some("team".into()), user:Some("alice".into()), device:None, access_token:"test".into(), refresh_token:String::new() };
+        let event = Database::usage_event("text","text",false,"copy","mobile",5);
+        let library = |id:&str| json!({"_id":id,"name":id,"state":"active","revision":1,"permissions":{"read":true,"edit":true,"manage":true},"records":[{"id":id,"state":"active","revision":1,"content":{"version":1,"type":"plain_text","text":id}}]});
+        let mut pull = json!({"protocol":6,"cursor":3,"statistics_identity":identity,"accessible":["image","text","restricted"],"libraries":[library("image"),library("text"),library("restricted")]});
+        db.apply(&pull,None).unwrap();
+        db.queue_usage(&identity,&event).unwrap();
+        let bytes = b"verified image";
+        let asset = format!("{:x}",Sha256::digest(bytes));
+        let metadata = json!({"id":asset,"size":bytes.len(),"mime_type":"image/png","source_urls":[]});
+        db.put_asset(&metadata,bytes,false).unwrap();
+        let image = db.edit(&db.editor_id("image").unwrap(),Some(0),Some(Match { kind:"rich_text".into(), replace:format!("![](typerelay-asset:{asset})"), ..Default::default() })).unwrap();
+        db.edit(&image,None,Some(Match { replace:"Next".into(), ..Default::default() })).unwrap();
+        let expected = db.pending().unwrap();
+        for id in ["restricted","text"] {
+            db.edit(&db.editor_id(id).unwrap(),Some(0),Some(Match { replace:"Saved".into(), ..Default::default() })).unwrap();
+        }
+        // If the projection cannot be rebuilt, the accepted text write must replay with its original ID.
+        let expected = if missing { db.pending().unwrap() } else { expected };
+        db.connection.execute(if missing { "DELETE FROM assets" } else { "UPDATE assets SET data=X'00'" },[]).unwrap();
+        pull["cursor"] = json!(4);
+        pull["libraries"][2]["permissions"]["edit"] = json!(false);
+        pull["assets"] = json!([metadata]);
+        let worker = std::thread::spawn(move || {
+            let mut saved = None;
+            for step in (0..9).chain(missing.then_some(2)).chain([9]) {
+                let (mut stream,_) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (headers,body) = read_request(&stream).unwrap();
+                let (path, reply) = match step {
+                    0 | 4 | 9 => ("GET /api/v2/sync?",pull.to_string().into_bytes()),
+                    1 => ("GET /api/v2/assets/",b"{}".to_vec()),
+                    2 => {
+                        if let Some(first) = saved.replace(body.clone()) { assert_eq!(body, first); }
+                        pull["libraries"][1]["records"][0]["content"]["text"] = json!("Saved");
+                        ("POST /api/v2/libraries/text/snippets ",json!({"library":pull["libraries"][1],"cursor":999}).to_string().into_bytes())
+                    }
+                    3 => {
+                        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["events"][0],event);
+                        ("POST /api/v2/statistics/events ",json!({"accepted":[event["event_id"]]}).to_string().into_bytes())
+                    }
+                    5 => ("GET /api/v2/assets/",bytes.to_vec()),
+                    6 => ("POST /api/v2/assets/presence ",br#"{"missing":[]}"#.to_vec()),
+                    7 | 8 => {
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(request["base_revision"],step-6);
+                        let change = &request["changes"][0];
+                        let mut record = change["value"].clone();
+                        record["id"] = change["id"].clone();
+                        record["state"] = json!("active");
+                        record["revision"] = json!(if step == 7 { 2 } else { 1 });
+                        if step == 7 { pull["libraries"][0]["records"][0] = record; }
+                        else { pull["libraries"][0]["records"].as_array_mut().unwrap().push(record); }
+                        pull["libraries"][0]["revision"] = json!(step-5);
+                        ("POST /api/v2/libraries/image/snippets ",json!({"library":pull["libraries"][0]}).to_string().into_bytes())
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(headers.starts_with(path), "step {step}: {headers}");
+                let status = if step == 1 { "503 Unavailable" } else { "200 OK" };
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",reply.len()).unwrap();
+                stream.write_all(&reply).unwrap();
+            }
+        });
+        let error = sync.cycle_authenticated(&mut credentials).unwrap_err();
+        assert_eq!(error.downcast_ref::<ServerError>().map(|error|error.status),Some(503),"{error:#}");
+        assert_eq!(db.meta("cursor").unwrap(),Some(json!(3)));
+        assert_eq!(db.library("restricted").unwrap()["permissions"]["edit"],false);
+        assert_eq!(db.pending().unwrap(),expected);
+        assert!(db.pending_usage(&identity).unwrap().is_empty());
+        assert_eq!(db.editor_id("text").unwrap().entries[0].replace,"Saved");
+        sync.cycle_authenticated(&mut credentials).unwrap();
+        worker.join().unwrap();
+        assert_eq!(db.meta("cursor").unwrap(),Some(json!(4)));
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.asset(&asset).unwrap().unwrap().1,bytes);
     }
 
     #[test]

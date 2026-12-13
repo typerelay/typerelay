@@ -156,7 +156,7 @@ impl Mobile {
             if request["clipboard"] == true { for id in content["assets"].as_array().into_iter().flatten() {
                 let id = id.as_str().context("Invalid asset ID")?;
                 ensure!(id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid asset ID");
-                assets.insert(id.into(), fs::read_to_string(shared.join("assets").join(id))?);
+                assets.insert(id.into(), Self::shared_asset(&shared.join("assets").join(id),id)?);
             } }
             let mut rendered = Self::render(content, request, assets)?;
             if request["selection_key"].is_string() {
@@ -456,6 +456,11 @@ impl Mobile {
         }
         let (recovery, failure, _) = db.latest_recovery_failure()?;
         let mut result = json!({"mobile_bridge_version":3,"generation":generation,"pending":db.pending_count()?,"conflicts":conflicts,"draft":db.meta("mobile_draft")?,"last_failure":failure.or(recovery)});
+        // Reopening after process death must check the transaction receipt, even if no UI callback ran.
+        if let Some(operation) = result["draft"]["editing"]["operation_id"].as_str() {
+            let committed = db.meta(&format!("mobile-save-{operation}"))?.is_some();
+            result["draft"]["destinationLocked"] = json!(committed);
+        }
         if db.mobile_draft_purged(editing)? { result["purged_operation"] = editing["operation_id"].clone(); }
         let blocked = db.meta("keyboard_blocked")? == Some(json!(true));
         transaction.commit()?;
@@ -471,23 +476,59 @@ impl Mobile {
         result["libraries"] = snapshot["libraries"].take();
         Ok(result)
     }
+    fn shared_asset(path: &Path, id: &str) -> Result<String> {
+        let file = fs::symlink_metadata(path)?;
+        ensure!(file.is_file() && file.len() <= 3 * 1048576, "Invalid shared image");
+        let content = fs::read_to_string(path)?;
+        let (prefix, encoded) = content.split_once(";base64,").context("Invalid shared image")?;
+        ensure!(matches!(prefix, "data:image/png" | "data:image/jpeg" | "data:image/webp" | "data:image/gif"), "Invalid shared image");
+        ensure!(format!("{:x}", Sha256::digest(STANDARD.decode(encoded)?)) == id, "Shared image hash mismatch");
+        Ok(content)
+    }
     fn publish(db: &Database, shared: &Path, snapshot: &Value) -> Result<()> {
         let libraries = &snapshot["libraries"];
         let mut referenced = BTreeSet::new();
-        fs::create_dir_all(shared.join("assets"))?;
+        let directory = shared.join("assets");
+        fs::create_dir_all(&directory)?;
+        // Only read a SQLite BLOB and encode it once per changed file, even across repeated state calls.
+        #[cfg(unix)]
+        static VERIFIED: std::sync::Mutex<BTreeMap<String, fs::Metadata>> = std::sync::Mutex::new(BTreeMap::new());
+        #[cfg(unix)]
+        let mut verified = VERIFIED.lock().unwrap_or_else(|error| error.into_inner());
         for library in libraries.as_array().unwrap() {
             for record in library["records"].as_array().unwrap() {
                 for id in record["content"]["assets"].as_array().into_iter().flatten() {
                     let id = id.as_str().context("Invalid asset ID")?;
-                    referenced.insert(id.to_owned());
-                    if !shared.join("assets").join(id).exists() && let Some((metadata, bytes)) = db.asset(id)? { Paths::atomic_write(&shared.join("assets").join(id), format!("data:{};base64,{}", metadata["mime_type"].as_str().unwrap(), STANDARD.encode(bytes)).as_bytes(), false)?; }
+                    ensure!(id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid asset ID");
+                    if !referenced.insert(id.to_owned()) { continue; }
+                    let path = directory.join(id);
+                    let file = fs::symlink_metadata(&path).ok().filter(fs::Metadata::is_file);
+                    #[cfg(unix)]
+                    if let (Some(current), Some(previous)) = (&file, verified.get(id)) {
+                        use std::os::unix::fs::MetadataExt;
+                        let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec());
+                        if stamp(current) == stamp(previous) { continue; }
+                    }
+                    if let Some((metadata, bytes)) = db.asset(id)? && format!("{:x}", Sha256::digest(&bytes)) == id {
+                        let content = format!("data:{};base64,{}", Self::text(&metadata, "mime_type")?, STANDARD.encode(bytes));
+                        if file.is_none_or(|file| file.len() != content.len() as u64) || !fs::read(&path).is_ok_and(|bytes| bytes == content.as_bytes()) {
+                            Paths::atomic_write(&path, content.as_bytes(), false)?;
+                        }
+                    } else if Self::shared_asset(&path,id).is_err() {
+                        if file.is_some() { fs::remove_file(&path)?; }
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    verified.insert(id.to_owned(), fs::metadata(&path)?);
                 }
             }
         }
+        #[cfg(unix)]
+        verified.retain(|id, _| referenced.contains(id));
         if !Self::keyboard_snapshot(shared).is_ok_and(|current| current.as_ref() == snapshot) {
             Paths::atomic_write(&shared.join("keyboard.json"), &serde_json::to_vec(snapshot)?, false)?;
         }
-        for file in fs::read_dir(shared.join("assets"))? { let file = file?; if !referenced.contains(&file.file_name().to_string_lossy().to_string()) && file.file_type()?.is_file() { fs::remove_file(file.path())?; } }
+        for file in fs::read_dir(directory)? { let file = file?; if !referenced.contains(&file.file_name().to_string_lossy().to_string()) && file.file_type()?.is_file() { fs::remove_file(file.path())?; } }
         Ok(())
     }
     pub fn call(directory: &str, shared: &str, request: &str) -> String {

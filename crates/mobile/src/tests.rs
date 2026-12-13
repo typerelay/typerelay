@@ -293,7 +293,15 @@ fn rich_assets_are_shared_without_credentials_and_removed_after_revocation() {
     assert!(!output["html"].as_str().unwrap().contains("data:image/"));
     assert_eq!(output["assets"][0], id);
     let asset = fixture.shared.path().join("assets").join(id);
-    assert!(asset.exists());
+    let expected = fs::read(&asset).unwrap();
+    for damaged in [vec![b'x'; expected.len()], b"truncated".to_vec()] {
+        fs::write(&asset, damaged).unwrap();
+        fixture.call(json!({"action":"state"})).unwrap();
+        assert_eq!(fs::read(&asset).unwrap(), expected);
+    }
+    let unchanged = fs::metadata(&asset).unwrap().modified().unwrap();
+    fixture.call(json!({"action":"state"})).unwrap();
+    assert_eq!(fs::metadata(&asset).unwrap().modified().unwrap(), unchanged);
     fs::remove_file(&asset).unwrap();
     fs::write(fixture.shared.path().join("assets/orphan"), b"unused").unwrap();
     #[cfg(unix)]
@@ -307,6 +315,18 @@ fn rich_assets_are_shared_without_credentials_and_removed_after_revocation() {
     assert!(!fixture.shared.path().join("assets/orphan").exists());
     let clipboard = fixture.call(json!({"action":"keyboard_render","generation":snapshot["generation"],"library":fixture.library,"id":"snippet-one","clipboard":true})).unwrap();
     assert!(clipboard["html"].as_str().unwrap().contains("data:image/"));
+    let db = Database::open(fixture.private.path()).unwrap();
+    let (_, bytes) = db.asset(id).unwrap().unwrap();
+    db.connection.execute("UPDATE assets SET data=X'00' WHERE id=?1",[id]).unwrap();
+    fixture.call(json!({"action":"state"})).unwrap();
+    assert_eq!(fs::read(&asset).unwrap(), expected);
+    fs::write(&asset,b"data:image/png;base64,AA==").unwrap();
+    assert!(fixture.call(json!({"action":"keyboard_render","generation":snapshot["generation"],"library":fixture.library,"id":"snippet-one","clipboard":true})).is_err());
+    fixture.call(json!({"action":"state"})).unwrap();
+    assert!(!asset.exists());
+    db.put_asset(&metadata,&bytes,true).unwrap();
+    fixture.call(json!({"action":"state"})).unwrap();
+    assert_eq!(fs::read(&asset).unwrap(), expected);
     assert!(!fixture.private.path().join("sync/credentials.json").exists());
     Database::open(fixture.private.path()).unwrap().apply(&json!({"accessible":[],"libraries":[]}), None).unwrap();
     fixture.call(json!({"action":"state"})).unwrap();
@@ -828,6 +848,11 @@ fn edited_retry_after_publication_failure_targets_the_committed_record_and_check
         assert!(fixture.call(request.clone()).is_err());
         assert_eq!(db.pending_count().unwrap(), 1);
         fs::remove_file(&assets).unwrap();
+        let draft = fixture.call(json!({"action":"state"})).unwrap()["draft"].clone();
+        assert_eq!(draft["destinationLocked"], true);
+        let mut retargeted = request.clone();
+        retargeted["library"] = json!(db.create("Other").unwrap().id);
+        assert!(fixture.call(retargeted).unwrap_err().to_string().contains("already completed"));
         let saved = fixture.call(request.clone()).unwrap();
         assert_eq!(db.pending_count().unwrap(), 1);
         request["entry"]["replace"] = json!("Edited again");
