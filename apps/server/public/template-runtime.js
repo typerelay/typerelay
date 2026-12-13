@@ -1,6 +1,12 @@
 // This adapter supplies browser-local time and answers to the shared Rust renderer.
 export class TemplateRuntime {
 	static module;
+	static storageType(type, text, variables, original) {
+		if (type !== 'plain_text') return type;
+		if (original?.text === text && ['plain_text', 'template'].includes(original.type)) return original.type;
+		// Escaped braces also need the renderer. It consumes escapes and decides which markers are actions.
+		return text.includes('{{') || Object.keys(variables || {}).length ? 'template' : 'plain_text';
+	}
 	static render(template, values = {}, preview = false, now = new Date()) {
 		return TemplateRuntime.call('template_render', { template, values, preview, now_ms: now.getTime(), offset_minutes: -now.getTimezoneOffset() });
 	}
