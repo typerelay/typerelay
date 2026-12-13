@@ -48,7 +48,11 @@ impl App {
         let db=Database::open(&self.store.directory)?;
         if let Some(stored)=db.drafts(&self.identity)?.into_iter().find(|row|row.id==previous.id) {
             anyhow::ensure!(stored.entry==previous.entry && stored.updated_at==previous.updated_at,"Draft changed outside this terminal; reload it");
-            if let Some(file)=&mut self.file {file.id=stored.file.id.clone();}
+            if let Some(file) = &mut self.file {
+                anyhow::ensure!(file.id == previous.file.id && self.editing.and_then(|index| file.ids.get(index)) == previous.file.ids.first(), "Draft belongs to another snippet. Reopen Drafts");
+                file.id = stored.file.id.clone();
+                if let (Some(index), Some(id)) = (self.editing, stored.file.ids.first()) { file.ids[index] = id.clone(); }
+            }
             if self.move_destination==previous.destination{self.move_destination=stored.destination.clone();}
             self.draft_record=Some(stored);
         } else {
@@ -84,10 +88,18 @@ impl App {
         if let Some(draft)=&self.draft_record { Database::open(&self.store.directory)?.discard_draft(&self.identity,draft)?; }
         self.draft_record=None;self.draft_lock=None;Ok(())
     }
+    pub(super) fn conflict_copy(&self) -> bool {
+        self.draft_record.as_ref().is_some_and(|draft| draft.conflict.is_some() && self.move_destination.as_ref().unwrap_or(&draft.file.id) != &draft.origin_library)
+    }
     pub(super) fn save_snippet(&mut self, as_new: bool) -> Result<()> {
         self.persist_draft(true)?;
         let draft=self.draft_record.as_ref().context("No draft to save")?;
-        if !as_new && let Some(id)=&draft.conflict {return self.start_operation(Action::MergeConflict,json!({"id":id,"library":draft.origin_library,"base_revision":draft.conflict_revision,"choice":"merged","value":draft.entry.value(),"draft":draft}));}
+        if !as_new && let Some(id)=&draft.conflict {
+            anyhow::ensure!(!self.conflict_copy(), "To save in another library, use Save as New. To resolve the conflict, select its original library");
+            let library = Database::open(&self.store.directory)?.library(&draft.origin_library)?;
+            anyhow::ensure!(Some(Database::audience(&library)) == draft.destination_audience.as_deref(), "Sharing changed. Review the destination again");
+            return self.start_operation(Action::MergeConflict,json!({"id":id,"library":draft.origin_library,"base_revision":draft.conflict_revision,"choice":"merged","value":draft.entry.value(),"draft":draft}));
+        }
         let saved=Database::open(&self.store.directory)?.save_draft(&self.identity,draft,as_new)?;
         self.original_entry=Some(draft.entry.clone());self.file=Some(saved);self.editing=None;self.move_destination=None;self.move_audience=None;self.draft_record=None;self.draft_lock=None;
         self.screen=if std::mem::take(&mut self.global_edit){Screen::Files}else{Screen::Browse};
@@ -539,6 +551,48 @@ mod tests {
         assert!(db.drafts(&app.identity).unwrap().is_empty());
         assert!(db.review_conflicts().unwrap().is_empty());
         assert!(root.path().join("sync/request").exists());
+    }
+    #[test]
+    fn retargeted_conflicts_require_save_as_new_from_either_destination_picker() {
+        for picker in ["move", "commands", "drafts"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = app(root.path());
+            let db = Database::open(&app.store.directory).unwrap();
+            let shared = db.import("Shared", "matches: [{replace: Original}]").unwrap();
+            db.connection.execute("UPDATE libraries SET data=json_set(data,'$.shared',json('true')) WHERE id=?1", [&shared.id]).unwrap();
+            let personal = db.create("Personal").unwrap();
+            db.set_meta("conflicts", &json!([{"_id":"conflict","library":shared.id,"snippet":shared.ids[0],"local":shared.entries[0].value()}])).unwrap();
+            app.command(Action::Conflicts).unwrap();
+            key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+            assert_eq!(app.move_audience.as_deref(), Some("shared"));
+            app.expansion = App::text("Private");
+            if picker == "move" {
+                key(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+                key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            } else {
+                if picker == "commands" {
+                    key(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+                    app.handle(Event::Paste("Draft destination".into()));
+                    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                } else {
+                    app.command(Action::Drafts).unwrap();
+                    key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+                }
+                app.handle(Event::Paste("Personal".into()));
+            }
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.move_destination.as_ref(), Some(&personal.id), "{picker} {}", app.status);
+            assert_eq!(app.move_audience.as_deref(), Some("personal"));
+            assert!(app.conflict_copy());
+            key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            assert!(app.operation.is_none());
+            assert!(app.error && app.status.contains("Save as New"));
+            assert_eq!(db.drafts(&Value::Null).unwrap()[0].entry.replace, "Private");
+            app.command(Action::SaveAsNew).unwrap();
+            assert_eq!(db.editor("Personal").unwrap().entries[0].replace, "Private");
+            assert_eq!(db.editor("Shared").unwrap().entries[0].replace, "Original");
+            assert_eq!(db.review_conflicts().unwrap().len(), 1);
+        }
     }
     #[test]
     fn merged_conflict_edits_are_durable_when_resolution_fails() {
