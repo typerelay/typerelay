@@ -1920,19 +1920,25 @@ impl Database {
         self.remap(&current.id, id)?;
         for (seq, operation) in self.pending()? { if operation["library"] == id { self.connection.execute("DELETE FROM outbox WHERE seq=?1", [seq])?; } }
         let baseline = remote["records"].as_array().context("Missing remote records")?;
+        // A receipt may return the latest library, where another snippet now owns the trigger.
+        let in_receipt = |record: &Value| versions.as_object().is_none_or(|rows| rows.is_empty() || rows.contains_key(record["id"].as_str().unwrap_or("")));
         let mut changes = Vec::new();
-        for entry in &current.entries {
+        for (entry, local_id) in current.entries.iter().zip(&current.ids) {
             let submitted_entry = submitted.matches.iter().find(|old| old.trigger == entry.trigger);
             if submitted_entry == Some(entry) { continue; }
             let old = baseline.iter().find(|record| record["trigger"] == entry.trigger);
-            if old.is_none() && submitted_entry.is_some() { continue; }
+            let replaced = old.is_some_and(|record| !in_receipt(record) || (versions.get(local_id).is_some() && record["id"] != *local_id));
+            if replaced || (old.is_none() && submitted_entry.is_some()) {
+                self.recover(id, Some(local_id), &entry.value(), "The original snippet no longer matches this abbreviation. Review your offline edit.")?;
+                continue;
+            }
             let snippet_id = old.map(|record|record["id"].clone()).unwrap_or(json!(Uuid::new_v4().to_string()));
             let revision = old.map(|record| versions[record["id"].as_str().unwrap_or("")].as_i64().map(|revision|json!(revision)).unwrap_or(record["revision"].clone()));
             changes.push(json!({"id":snippet_id,"base_revision":revision,"base":submitted_entry,"value":entry.value()}));
         }
         for submitted_entry in &submitted.matches {
             if !current.entries.iter().any(|entry| entry.trigger == submitted_entry.trigger)
-                && let Some(old) = baseline.iter().find(|record| record["trigger"] == submitted_entry.trigger && record["state"] == "active") {
+                && let Some(old) = baseline.iter().find(|record| record["trigger"] == submitted_entry.trigger && record["state"] == "active" && in_receipt(record)) {
                     let revision = versions[old["id"].as_str().unwrap_or("")].as_i64().map(|revision|json!(revision)).unwrap_or(old["revision"].clone());
                     changes.push(json!({"id":old["id"],"base_revision":revision,"base":submitted_entry,"value":null}));
                 }
@@ -3996,6 +4002,60 @@ mod tests {
         assert_eq!(db.latest_recovery_failure().unwrap(), (Some("A selected snippet was permanently removed".into()), Some("A selected snippet was permanently removed; the bulk action was cancelled".into()), true));
         db.dismiss_recovery(rows[0]["id"].as_str().unwrap()).unwrap();
         assert_eq!(db.meta("last_failure").unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_receipt_recovers_an_unmatched_offline_edit_without_recreating_it() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let source = "matches: [{trigger: tw, replace: Original}]";
+        let file = db.import("Legacy", source).unwrap();
+        let mut remote = json!({"_id":"remote","name":"Legacy","revision":2,"state":"active","permissions":{"read":true,"edit":true},"records":db.records(&file.id).unwrap()});
+        remote["records"][0]["trigger"] = json!("renamed");
+        db.enroll_id(&file.id).unwrap();
+        db.set_meta("legacy_pending", &json!({"source":source})).unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let asset = format!("{:x}", sha2::Sha256::digest(&png));
+        db.put_asset(&json!({"id":asset,"mime_type":"image/png","width":1,"height":1,"source_urls":[]}), &png, false).unwrap();
+        let edit = Match { trigger:"tw".into(), title:"Offline".into(), replace:format!("**Edited**\n\n![](typerelay-asset:{asset})"), kind:"rich_text".into(), ..Default::default() };
+        db.edit(&file, Some(0), Some(edit.clone())).unwrap();
+        db.reconcile_legacy("Legacy", &remote, source, &json!({})).unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.meta("legacy_pending").unwrap(), Some(Value::Null));
+        assert_eq!(db.records("remote").unwrap(), remote["records"].as_array().unwrap().clone());
+        let rows = db.recovery().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["library"], "remote");
+        assert_eq!(rows[0]["snippet"], file.ids[0]);
+        assert_eq!(rows[0]["data"], edit.value());
+        assert!(Database::recovery_has_assets(&rows[0]));
+        db.connection.execute("UPDATE assets SET created_at=0", []).unwrap();
+        db.cleanup().unwrap();
+        db.export_recovery(rows[0]["id"].as_str().unwrap(), &fixture.directory.join("Recovery.typerelay.zip")).unwrap();
+    }
+
+    #[test]
+    fn legacy_receipt_never_edits_or_deletes_reused_abbreviations() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let source = "matches: [{trigger: tw, replace: Original}, {trigger: old, replace: Deleted}]";
+        let file = db.import("Legacy", source).unwrap();
+        let mut remote = json!({"_id":"remote","name":"Legacy","revision":2,"state":"active","permissions":{"read":true,"edit":true},"records":db.records(&file.id).unwrap()});
+        remote["records"][0]["id"] = json!("replacement");
+        remote["records"][1]["id"] = json!("other");
+        let versions = json!({(file.ids[0].clone()):1,(file.ids[1].clone()):1});
+        let edit = Match { trigger:"tw".into(), replace:"Changed".into(), ..Default::default() };
+        let file = db.edit(&file, Some(0), Some(edit.clone())).unwrap();
+        db.edit(&file, Some(1), None).unwrap();
+        db.reconcile_legacy("Legacy", &remote, source, &versions).unwrap();
+        assert!(!db.has_pending().unwrap());
+        assert_eq!(db.records("remote").unwrap(), remote["records"].as_array().unwrap().clone());
+        let rows = db.recovery().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["snippet"], file.ids[0]);
+        assert_eq!(rows[0]["data"], edit.value());
     }
 
     #[test]
