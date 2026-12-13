@@ -113,7 +113,7 @@ async function promptFields(rendered, editor, saved, version) {
 
 function insert(editor, saved, expected, erase, rendered, rich) {
 	if (!editor.isConnected || !saved) throw new Error('The original field is no longer available');
-	if (rendered.cursor && editor instanceof HTMLInputElement && /[\r\n]/.test(rendered.text)) throw new Error('This single-line field cannot preserve the cursor position in multiline text. Use a textarea or Copy.');
+	if (editor instanceof HTMLInputElement && /[\r\n]/.test(rendered.text)) throw new Error('This single-line field cannot insert multiline text. Use a textarea or Copy.');
 	if (expected && (editorFor(editor) !== editor || !beforeCaret(editor, saved)?.endsWith(expected))) throw new Error('The field changed; abbreviation left unchanged');
 	const current = expected && selectionFor(editor);
 	if (!current || !moved(saved, current)) return replaceSelection(editor, saved, expected, erase, rendered, rich);
@@ -157,18 +157,20 @@ function requireSupported(rendered) {
 }
 
 async function expand(editor, saved, match, expected, erase, version) {
-	const unchanged = item => item?.id === match.id && item.library_id === match.library_id && item.revision === match.revision && item.trigger === match.trigger && !item.abbreviation_collision;
+	const unchanged = item => item?.id === match.id && item.library_id === match.library_id && item.revision === match.revision && item.trigger === match.trigger && (!match.content || item.content?.type === match.content.type) && !item.abbreviation_collision;
 	const prepare = async (values, preview) => {
 		const result = await send({ type: 'prepare', id: match.id, values, preview });
 		if (session !== version || prefix !== expected[0] || !unchanged(result.item) || !unchanged(triggers.get(match.trigger))) throw new Error('Abbreviation changed');
 		return result;
 	};
-	const preview = await prepare({}, true);
-	requireSupported(preview.rendered);
-	if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
-	const fields = preview.rendered.fields || [];
-	const values = fields.length ? await promptFields(preview.rendered, editor, saved, version) : {};
-	if (values === null || session !== version) return;
+	let values = {};
+	if (!['plain_text', 'code'].includes(match.content?.type)) {
+		const preview = await prepare({}, true);
+		requireSupported(preview.rendered);
+		if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
+		if (preview.rendered.fields?.length) values = await promptFields(preview.rendered, editor, saved, version);
+		if (values === null || session !== version) return;
+	}
 	const result = await prepare(values, false);
 	requireSupported(result.rendered);
 	if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');

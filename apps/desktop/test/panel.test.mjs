@@ -7,7 +7,8 @@ import pug from 'pug';
 class Fixture {
  static async create() {
   const dom=new JSDOM(pug.renderFile('ui/index.pug'),{url:'http://tauri.localhost',runScripts:'outside-only',pretendToBeVisual:true});
-  const calls=[];const callbacks={};const pending=[];
+  const calls=[];const callbacks={};const pending=[];const timers=new Map();
+  dom.window.setInterval=(callback,delay)=>timers.set(delay,callback);
   const style=dom.window.document.createElement('style');style.textContent=await readFile('ui/panel.css','utf8');dom.window.document.head.append(style);
   dom.window.HTMLElement.prototype.scrollIntoView=()=>{};
 	  dom.window.Swal={fire:async()=>({isConfirmed:true})};
@@ -16,7 +17,7 @@ class Fixture {
   dom.window.eval((await readFile('../server/public/server-region.js','utf8')).replace('export const','const').replace('export class ServerRegion','window.ServerRegion = class ServerRegion'));
   dom.window.eval((await readFile('ui/panel.js','utf8')).replace("import { ServerRegion } from './server-region.js';",'').replace("import { Suggestions } from './suggestions.js';",'').replace("import { AiClient } from './ai.js';",'').replace('new Panel();','window.panel = new Panel();'));
   await new Promise(resolve=>setTimeout(resolve,0));
-  return {dom,panel:dom.window.panel,calls,pending,callbacks};
+  return {dom,panel:dom.window.panel,calls,pending,callbacks,timers};
  }
  static hit(id){return{id,library:'one',revision:2,library_name:'Personal',title:'Title '+id,abbreviation:id,preview:'<b>literal</b>\n\tCode'};}
 }
@@ -53,6 +54,53 @@ test('search runs immediately, coalesces typing and publishes only the latest li
 test('cancelled model consent starts no download',async()=>{
  const f=await Fixture.create();try{
   f.dom.window.Swal.fire=async()=>({isConfirmed:false});await f.panel.modelAction('download',f.dom.window.document.querySelector('#native-enable'));assert.equal(f.calls.some(call=>call.args?.request?.op==='download'),false);
+ }finally{f.dom.window.close();}
+});
+
+test('native AI polls only while Advanced settings are visible',async()=>{
+ const f=await Fixture.create();try{
+  let polls=0;
+  f.panel.refreshAi=()=>{polls++;};
+  const tick=f.timers.get(1000);
+  await f.panel.settings(true);f.panel.settingsPage('advanced');tick();assert.equal(polls,1);
+  await f.panel.settings(false);tick();assert.equal(polls,1);
+  await f.panel.settings(true);tick();assert.equal(polls,2);
+  f.panel.cancel();tick();assert.equal(polls,2);
+ }finally{f.dom.window.close();}
+});
+
+test('delayed settings initialization preserves edited controls and initializes untouched controls',async()=>{
+ const f=await Fixture.create();try{
+  const {panel}=f;
+  const document=f.dom.window.document;
+  const settings=Promise.withResolvers();
+  const started=Promise.withResolvers();
+  const original=panel.invoke;
+  panel.invoke=(name,args)=>{if(name==='initialize'){started.resolve();return settings.promise;}return original(name,args);};
+  const opening=panel.settings(true);await started.promise;
+  const shortcut=document.querySelector('#shortcut');
+  shortcut.value='Alt+Shift+Space';shortcut.dispatchEvent(new f.dom.window.Event('input'));
+  settings.resolve({config:{shortcut:'Ctrl+Shift+Space',launch_at_login:true},theme:{os:'linux'}});await opening;
+  assert.equal(shortcut.value,'Alt+Shift+Space');
+  assert.equal(document.querySelector('#autostart').checked,true);
+ }finally{f.dom.window.close();}
+});
+
+test('macOS focus refreshes permissions without resetting unsaved settings',async()=>{
+ const f=await Fixture.create();try{
+  const {panel}=f;
+  const document=f.dom.window.document;
+  await panel.open({settings:true,theme:{os:'macos'}});
+  const shortcut=document.querySelector('#shortcut');
+  const autostart=document.querySelector('#autostart');
+  shortcut.value='Alt+Space';autostart.checked=true;
+  const original=panel.invoke;
+  panel.invoke=(name,args)=>name==='initialize'?Promise.resolve({config:{shortcut:'Ctrl+Shift+Space',launch_at_login:false},accessibility:true,notifications:true}):original(name,args);
+  f.dom.window.dispatchEvent(new f.dom.window.Event('focus'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(shortcut.value,'Alt+Space');assert.equal(autostart.checked,true);
+  assert.equal(document.querySelector('#accessibility-state').textContent,'Approved');
+  assert.equal(document.querySelector('#notifications-state').textContent,'Enabled');
  }finally{f.dom.window.close();}
 });
 
@@ -651,6 +699,73 @@ test('Tab is shown in the ordered fill preview and reported when copy omits it',
   assert.equal(document.querySelector('#fill-actions').textContent,'Copy omits Enter and Tab key actions.');
   await f.panel.commit();
   assert.deepEqual(notices,['Copied text. Tab key actions were omitted.']);
+ }finally{f.dom.window.close();}
+});
+
+for(const command of ['insert','copy_snippet','set_prompt_view'])test(`failed ${command} before showing a fill form still allows Enter and search`,async()=>{
+ const f=await Fixture.create();try{
+  const {panel}=f;
+  const document=f.dom.window.document;
+  const original=panel.invoke;
+  const hit=Fixture.hit('first');
+  panel.rows=[hit];panel.query.value='first';panel.query.focus();panel.render();
+  const error=Error('Try again');
+  panel.invoke=(name,args)=>{
+   if(name===command)throw error;
+   if(command==='set_prompt_view'&&name==='prepare_template')return {fields:['name']};
+   return original(name,args);
+  };
+  await assert.rejects(panel.start(hit,command==='copy_snippet'?'copy':'insert'),error);
+  assert.equal(panel.filling,null);
+  assert.equal(document.querySelector('#fill-view').hidden,true);
+  assert.equal(document.querySelector('#search-view').hidden,false);
+  panel.invoke=original;
+  panel.query.value='next';panel.query.dispatchEvent(new f.dom.window.Event('input'));
+  f.pending[0].resolve([Fixture.hit('next')]);await panel.searchTask;
+  panel.query.dispatchEvent(new f.dom.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.calls.findLast(call=>call.name==='insert').args.hit.id,'next');
+ }finally{f.dom.window.close();}
+});
+
+test('failed prompted insertion preserves the visible form and its answers',async()=>{
+ const f=await Fixture.create();try{
+  const document=f.dom.window.document;
+  const original=f.panel.invoke;
+  f.panel.invoke=(name,args)=>{
+   if(name==='prepare_template')return {fields:['name'],template:{variables:{name:{label:'Name',default:'Ada'}}},steps:[]};
+   if(name==='insert')throw Error('Try again');
+   return original(name,args);
+  };
+  const hit=Fixture.hit('template');
+  await f.panel.start(hit,'insert');
+  const input=document.querySelector('#fill-name');input.value='Edited';
+  await assert.rejects(f.panel.commit(),/Try again/);
+  assert.equal(f.panel.filling,hit);
+  assert.equal(document.querySelector('#fill-view').hidden,false);
+  assert.equal(document.querySelector('#fill-name'),input);assert.equal(input.value,'Edited');
+ }finally{f.dom.window.close();}
+});
+
+test('a stale fill preview failure leaves the latest preview and notifications alone',async()=>{
+ const f=await Fixture.create();try{
+  const document=f.dom.window.document;
+  const original=f.panel.invoke;
+  const failed=Promise.withResolvers();
+  f.panel.invoke=(name,args)=>{
+   if(name==='prepare_template'){
+    if(args.values?.name==='Old')return failed.promise;
+    return {fields:['name'],template:{variables:{name:{label:'Name',default:'Ada'}}},steps:[{kind:'text',text:args.values?.name||'Ada'}]};
+   }
+   return original(name,args);
+  };
+  await f.panel.start(Fixture.hit('template'),'insert');
+  const input=document.querySelector('#fill-name');input.value='Old';
+  const stale=f.panel.previewFill();
+  input.value='New';await f.panel.previewFill();
+  failed.reject(Error('Stale failure'));await stale;
+  assert.equal(document.querySelector('#fill-preview').textContent,'New');
+  assert.equal(f.calls.some(call=>call.name==='notify'&&call.args.message==='Stale failure'),false);
  }finally{f.dom.window.close();}
 });
 

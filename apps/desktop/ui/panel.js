@@ -3,6 +3,7 @@ import { ServerRegion } from './server-region.js';
 class Panel {
 	constructor() {
 		this.openSequence=0;this.fillSequence=0; this.filling=null; this.rows=[]; this.index=0; this.sequence=0; this.busy=false;
+		this.settingsSequence=0;this.settingsEdits=new Set();
 		this.invoke=(name,args={})=>window.__TAURI__.core.invoke(name,args);
 		this.aiSession=crypto.randomUUID();this.aiStatus=null;
 		document.querySelector('#native-enable').onclick=()=>this.modelAction('download',document.querySelector('#native-enable'));
@@ -10,7 +11,7 @@ class Panel {
 		document.querySelector('#native-ai-enabled').onchange=event=>this.modelAction(event.target.checked?'enable':'disable',event.target);
 		document.querySelector('#native-model').onchange=event=>{this.aiModel=event.target.value;this.modelInfo();if(this.aiStatus?.models.find(model=>model.id===this.aiModel)?.installed)void this.modelAction('enable',event.target);};
 		void this.refreshAi();
-		setInterval(()=>{if(!document.querySelector('#settings-advanced').hidden)void this.refreshAi();},1000);
+		setInterval(()=>{if(document.querySelector('#settings-view:not([hidden]) #settings-advanced:not([hidden])'))void this.refreshAi();},1000);
 		this.query=document.querySelector('#query');
 		this.list=document.querySelector('#results');
 		this.query.addEventListener('input',()=>{void this.search(++this.sequence);});
@@ -30,8 +31,12 @@ class Panel {
 		document.querySelector('#fill-cancel').onclick=()=>this.cancel();
 		document.querySelector('#fill-copy').onclick=()=>this.action(async()=>{const mode=this.fillMode;this.fillMode='copy';try{await this.commit();}finally{if(this.filling)this.fillMode=mode;}});
 		document.querySelector('#fill-form').onsubmit=event=>{event.preventDefault();this.action(()=>this.commit());};
-		document.querySelector('#fill-fields').oninput=()=>{clearTimeout(this.fillTimer);this.fillTimer=setTimeout(()=>this.previewFill(),80);};
+		document.querySelector('#fill-fields').oninput=()=>{this.fillSequence++;clearTimeout(this.fillTimer);this.fillTimer=setTimeout(()=>this.previewFill(),80);};
 		document.querySelector('#settings-cancel').onclick=()=>this.settings(false);
+		for(const id of ['shortcut','autostart','keyboard','server']){
+			const field=document.querySelector('#'+id);
+			for(const event of ['input','change'])field.addEventListener(event,()=>this.settingsEdits.add(id));
+		}
 		for(const button of document.querySelectorAll('[data-settings-tab]'))button.onclick=()=>this.settingsPage(button.dataset.settingsTab);
 		for(const button of document.querySelectorAll('[data-about-url]'))button.onclick=()=>this.action(()=>this.invoke('open_web_app',{url:button.dataset.aboutUrl}));
 		document.querySelector('#settings-form').onsubmit=event=>{event.preventDefault();this.action(async()=>{await this.invoke('save_settings',{config:{shortcut:document.querySelector('#shortcut').value,launch_at_login:document.querySelector('#autostart').checked,keyboard:document.querySelector('#keyboard-setting').hidden?this.keyboard||'':document.querySelector('#keyboard').value}});await this.notify('Settings saved');});};
@@ -56,21 +61,40 @@ class Panel {
 		window.__TAURI__.event.listen('panel-dismissed',event=>{if(event.payload<=this.generation)return;this.generation=event.payload;this.invalidate();});
 		window.addEventListener('focus',()=>{if(document.body.dataset.os==='macos')this.refreshPermissions();});
 		this.suggestions=new Suggestions(this);
-		this.invoke('initialize').then(value=>{this.configure(value);if(!this.openSequence)this.open(value);}).catch(error=>this.notify(error,true));
+		this.invoke('initialize').then(value=>{if(!this.settingsLoaded)this.configure(value);if(!this.openSequence)this.open(value);}).catch(error=>this.notify(error,true));
 	}
-	configure(value){document.querySelector('#shortcut').value=value.config.shortcut;document.querySelector('#autostart').checked=value.config.launch_at_login;this.configureKeyboard(value);if(value.server&&value.server!==this.savedServer){this.serverRegion.set(value.server);this.savedServer=value.server;};if(value.version)document.querySelector('#app-version').textContent='Version '+value.version;this.connection(value.connection_state||(value.connected?'connected':'disconnected'),value.auth_error);this.empty=!!value.empty;for(const [name,allowed]of[['accessibility',!!value.accessibility],['input-monitoring',!!value.input_monitoring]]){const card=document.querySelector('#'+name+'-card');const state=document.querySelector('#'+name+'-state');state.textContent=allowed?'Approved':'Required';state.dataset.allowed=String(allowed);card.hidden=false;card.querySelector('button').hidden=allowed;}const notifications=document.querySelector('#notifications-state');notifications.textContent=value.notifications===true?'Enabled':value.notifications===false?'Disabled':'Unavailable';notifications.dataset.allowed=String(value.notifications===true);this.render();}
+	configure(value){if(!this.settingsEdits.has('shortcut'))document.querySelector('#shortcut').value=value.config.shortcut;if(!this.settingsEdits.has('autostart'))document.querySelector('#autostart').checked=value.config.launch_at_login;this.configureKeyboard(value);if(!this.settingsEdits.has('server')&&value.server&&value.server!==this.savedServer){this.serverRegion.set(value.server);this.savedServer=value.server;}if(value.version)document.querySelector('#app-version').textContent='Version '+value.version;this.connection(value.connection_state||(value.connected?'connected':'disconnected'),value.auth_error);this.empty=!!value.empty;this.configurePermissions(value);this.render();}
+	configurePermissions(value){for(const [name,allowed]of[['accessibility',!!value.accessibility],['input-monitoring',!!value.input_monitoring]]){const card=document.querySelector('#'+name+'-card');const state=document.querySelector('#'+name+'-state');state.textContent=allowed?'Approved':'Required';state.dataset.allowed=String(allowed);card.hidden=false;card.querySelector('button').hidden=allowed;}const notifications=document.querySelector('#notifications-state');notifications.textContent=value.notifications===true?'Enabled':value.notifications===false?'Disabled':'Unavailable';notifications.dataset.allowed=String(value.notifications===true);}
 	inputHealth(value){if(!value)return;if(value.heartbeat_ms&&value.heartbeat_ms<(this.inputHealthAt||0))return;this.inputHealthAt=value.heartbeat_ms||this.inputHealthAt;const node=document.querySelector('#input-health');if(!node)return;const message=value?.message||'';node.textContent=message;node.hidden=!message;node.dataset.state=value?.state||'';}
-	configureKeyboard(value){this.inputHealth(value.input_health);this.keyboard=value.config.keyboard||'';const keyboardSetting=document.querySelector('#keyboard-setting');keyboardSetting.hidden=value.theme?.os!=='linux';document.querySelector('#keyboard-card').hidden=keyboardSetting.hidden;const select=document.querySelector('#keyboard');const existing=new Map([...select.options].filter(option=>option.value).map(option=>[option.value,option]));const names=new Set(value.keyboards||[]);if(this.keyboard)names.add(this.keyboard);for(const name of names){let option=existing.get(name);if(!option){option=document.querySelector('#keyboard-option-template').content.firstElementChild.cloneNode(true);option.value=name;select.append(option);}option.textContent=name+(value.keyboards?.includes(name)?'':' (disconnected)');existing.delete(name);}for(const option of existing.values())option.remove();select.value=this.keyboard;}
+	configureKeyboard(value){this.inputHealth(value.input_health);this.keyboard=value.config.keyboard||'';const keyboardSetting=document.querySelector('#keyboard-setting');keyboardSetting.hidden=value.theme?.os!=='linux';document.querySelector('#keyboard-card').hidden=keyboardSetting.hidden;const select=document.querySelector('#keyboard');const selected=this.settingsEdits.has('keyboard')?select.value:this.keyboard;const existing=new Map([...select.options].filter(option=>option.value).map(option=>[option.value,option]));const names=new Set(value.keyboards||[]);if(this.keyboard)names.add(this.keyboard);if(selected)names.add(selected);for(const name of names){let option=existing.get(name);if(!option){option=document.querySelector('#keyboard-option-template').content.firstElementChild.cloneNode(true);option.value=name;select.append(option);}option.textContent=name+(value.keyboards?.includes(name)?'':' (disconnected)');existing.delete(name);}for(const option of existing.values())option.remove();select.value=selected;}
 	syncButton(){const button=document.querySelector('#sync');const running=this.syncRunning||this.syncSubmitting;button.disabled=!!running||this.connectionState!=='connected';button.textContent=running?'Syncing…':'Sync now';}
 	connection(state,message=''){this.connectionState=state;const status=document.querySelector('#connection-status');const cancel=document.querySelector('#cancel-connect');cancel.hidden=state!=='authenticating';cancel.disabled=false;document.querySelector('#login-actions').hidden=state==='connected'||state==='authenticating';this.serverRegion.disabled=state==='authenticating'||state==='connected';status.textContent=state==='connected'?'':message||(state==='authenticating'?'Waiting for browser sign-in…':'');status.hidden=!status.textContent;status.setAttribute('role',state==='disconnected'&&message?'alert':'status');document.querySelector('#disconnect').hidden=state!=='connected';this.syncButton();}
 	async authenticate(){if(this.connectionState==='authenticating'){await this.invoke('cancel_connect');this.connection('authenticating','Cancelling authentication…');document.querySelector('#cancel-connect').disabled=true;return;}if(this.connectionState==='connected')return;this.connection('authenticating','Complete sign-in in any browser.');try{await this.invoke('connect',{url:this.serverRegion.value});this.connection('connected','Connected');await this.refreshLibraries();await this.notify('Connected');}catch(error){const message=this.statusMessage(error);this.connection('disconnected',message==='Authentication cancelled'?'Authentication cancelled.':message);if(message!=='Authentication cancelled')await this.notify(message,true);}}
 	async notify(value,error=false){const message=this.statusMessage(value);if(!message)return;this.lastStatus=message;try{await this.invoke('notify',{message,error});}catch(failure){console.error('Native notification failed',failure);}}
 	async reportStatus(value){const message=this.statusMessage(value);if(!message){this.lastStatus='';return;}if(message!==this.lastStatus)await this.notify(message,true);}
 	statusMessage(value){const status=String(value||'').replace(/^Error:\s*/, '').trim();return /^Choose (?:another|an) (?:app|application)\b/i.test(status)?'':status;}
-	async refreshPermissions(){try{const value=await this.invoke('initialize');this.configure(value);await this.reportStatus(value.status);}catch(error){this.notify(error,true);}}
+	async refreshPermissions(){const sequence=this.permissionSequence=(this.permissionSequence||0)+1;try{const value=await this.invoke('initialize');if(sequence!==this.permissionSequence)return;this.configurePermissions(value);this.inputHealth(value.input_health);await this.reportStatus(value.status);}catch(error){if(sequence===this.permissionSequence)await this.notify(error,true);}}
 	settingsPage(name){this.settingsTab=name;if(name==='suggestions')void this.suggestions.load().catch(error=>this.notify(error,true));for(const button of document.querySelectorAll('[data-settings-tab]'))button.setAttribute('aria-selected',String(button.dataset.settingsTab===name));for(const page of document.querySelectorAll('.settings-page'))page.hidden=page.id!=='settings-'+name;}
 	async open(value){if(value.generation!=null&&value.generation<(this.generation??0))return;this.generation=value.generation??this.generation??0;const openSequence=++this.openSequence;this.cancelAi();void this.refreshAi();this.filling=null;document.querySelector('#fill-view').hidden=true;document.querySelector('#fill-fields').replaceChildren();this.sequence++;this.query.value='';this.rows=[];this.render();await this.reportStatus(value.status);if(openSequence!==this.openSequence)return;document.body.dataset.os=value.theme?.os||'';for(const key of ['background','foreground','accent']){if(/^#[0-9a-f]{6}$/i.test(value.theme?.[key]||''))document.body.style.setProperty('--'+key,value.theme[key]);if(key==='accent'&&/^#[0-9a-f]{6}$/i.test(value.theme?.accent||'')){const channels=value.theme[key].slice(1).match(/../g).map(channel=>parseInt(channel,16)/255).map(channel=>channel<=.04045?channel/12.92:((channel+.055)/1.055)**2.4);document.body.style.setProperty('--accent-foreground',channels[0]*.2126+channels[1]*.7152+channels[2]*.0722>.179?'#000':'#fff');}}if(value.suggestions)await this.suggestions.open(openSequence);else await this.settings(!!value.settings);if(openSequence!==this.openSequence)return;if(value.prompt)try{await this.start(value.prompt,'insert');}catch(error){await this.notify(error,true);}}
-	async settings(visible){document.querySelector('#suggestions-view').hidden=true;if(visible)this.cancelAi();await this.invoke('set_settings_view',{enabled:visible});document.body.dataset.view=visible?'settings':'search';document.querySelector('#window-title').textContent=visible?'Settings':'TypeRelay';document.querySelector('#settings-view').hidden=!visible;document.querySelector('#search-view').hidden=visible;if(visible){this.settingsPage(this.settingsTab||'general');try{const value=await this.invoke('initialize');this.configure(value);await Promise.all([this.refreshLibraries(),this.refreshConflicts(),this.refreshPersonal()]);}catch(error){this.notify(error,true);}}else{this.query.focus();}}
+	async settings(visible){
+		const sequence=++this.settingsSequence;
+		const view=this.openSequence;
+		const current=()=>sequence===this.settingsSequence&&view===this.openSequence;
+		document.querySelector('#suggestions-view').hidden=true;
+		if(visible)this.cancelAi();
+		await this.invoke('set_settings_view',{enabled:visible});
+		if(!current())return;
+		document.body.dataset.view=visible?'settings':'search';document.querySelector('#window-title').textContent=visible?'Settings':'TypeRelay';document.querySelector('#settings-view').hidden=!visible;document.querySelector('#search-view').hidden=visible;
+		if(!visible){this.settingsEdits.clear();this.query.focus();return;}
+		this.settingsPage(this.settingsTab||'general');
+		try{
+			const value=await this.invoke('initialize');
+			if(!current())return;
+			this.settingsLoaded=true;
+			this.configure(value);
+			await Promise.all([this.refreshLibraries(),this.refreshConflicts(),this.refreshPersonal()]);
+		}catch(error){if(current())await this.notify(error,true);}
+	}
 	async refreshAfterSync(){
 		try{await Promise.all([this.refreshLibraries(),this.refreshConflicts(),this.query.value.trim()&&this.search(++this.sequence,true)]);}
 		catch(error){await this.notify(error,true);}
@@ -165,7 +189,7 @@ class Panel {
 	activate(mode){this.action(async()=>{const sequence=this.sequence;const selected=!this.searching&&this.rows[this.index];if(this.searchTask)await this.searchTask;else if(!this.rows.length&&this.query.value)await this.search(sequence);if(sequence===this.sequence&&!this.searching&&this.rows.length)await this.start(selected||this.rows[this.index],mode);});}
 	insert(){this.activate('insert');}
 	copy(){this.activate('copy');}
-	invalidate(){this.openSequence++;this.sequence++;this.cancelAi();this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-preview').textContent='';}
+	invalidate(){this.openSequence++;this.sequence++;this.cancelAi();this.settingsEdits.clear();document.querySelector('#settings-view').hidden=true;this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-preview').textContent='';}
 	cancel(){if(!document.querySelector('#suggestions-view').hidden){if(this.suggestions.saving)return;this.suggestions.cancel();}this.invalidate();this.invoke('dismiss',{generation:this.generation});}
 	answers(){return Object.fromEntries([...document.querySelectorAll('[data-answer]')].map(field=>[field.dataset.answer,field.value]));}
 	async start(hit,mode){
@@ -174,10 +198,10 @@ class Panel {
 		const view=this.openSequence;
 		const result=await this.invoke('prepare_template',{hit});
 		if(view!==this.openSequence)return;
-		this.filling=hit;this.fillMode=mode;this.fillResult=result;
-		if(!result.fields.length){await this.commit();return;}
+		if(!result.fields.length){await this.commit(hit,mode,result);return;}
 		await this.invoke('set_prompt_view',{enabled:true,generation:this.generation});
 		if(view!==this.openSequence)return;
+		this.filling=hit;this.fillMode=mode;this.fillResult=result;
 		document.querySelector('#search-view').hidden=true;document.querySelector('#settings-view').hidden=true;document.querySelector('#fill-view').hidden=false;
 		const container=document.querySelector('#fill-fields');container.replaceChildren();
 		for(const name of result.fields){const field=result.template.variables[name];const row=document.querySelector('#fill-field').content.firstElementChild.cloneNode(true);const input=row.querySelector(field.multiline?'textarea':'input');row.querySelector('input').hidden=field.multiline;row.querySelector('textarea').hidden=!field.multiline;input.id='fill-'+name;input.dataset.answer=name;input.value=field.default;input.required=field.required;row.querySelector('label').htmlFor=input.id;row.querySelector('label').textContent=field.label+(field.required?' *':'');container.append(row);}
@@ -188,8 +212,20 @@ class Panel {
 		await this.previewFill();if(view===this.openSequence)container.querySelector('[data-answer]')?.focus();
 	}
 	keyNames(result){return [result.enter_actions&&'Enter',result.tab_actions&&'Tab'].filter(Boolean).join(' and ');}
-	async previewFill(){const hit=this.filling;if(!hit)return;const sequence=++this.fillSequence;try{const result=await this.invoke('prepare_template',{hit,values:this.answers()});if(this.filling!==hit||sequence!==this.fillSequence)return;document.querySelector('#fill-preview').textContent=result.cursor?result.text.slice(0,result.cursor.utf16)+'▏ [Cursor position]'+result.text.slice(result.cursor.utf16):result.steps.map(step=>step.kind==='enter'?'⏎ [Enter key]':step.kind==='tab'?'⇥ [Tab key]':step.text).join('');}catch(error){await this.reportStatus(error);}}
-	async commit(){const view=this.openSequence;const hit=this.filling;if(!hit)return;const values=this.answers();const copied=this.fillMode==='copy';const result=await this.invoke(copied?'copy_snippet':'insert',{hit,values,generation:this.generation});if(view!==this.openSequence)return;this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-view').hidden=true;await this.invoke('set_prompt_view',{enabled:false,generation:this.generation});if(copied&&view===this.openSequence){document.querySelector('#search-view').hidden=false;const omissions=result??this.fillResult;const keys=this.keyNames(omissions);await this.notify(omissions.cursor?'Copied text. Cursor positioning was omitted.':keys?'Copied text. '+keys+' key actions were omitted.':'Copied');}}
+	async previewFill(){const hit=this.filling;if(!hit)return;const sequence=++this.fillSequence;const view=this.openSequence;const current=()=>this.filling===hit&&sequence===this.fillSequence&&view===this.openSequence;try{const result=await this.invoke('prepare_template',{hit,values:this.answers()});if(!current())return;document.querySelector('#fill-preview').textContent=result.cursor?result.text.slice(0,result.cursor.utf16)+'▏ [Cursor position]'+result.text.slice(result.cursor.utf16):result.steps.map(step=>step.kind==='enter'?'⏎ [Enter key]':step.kind==='tab'?'⇥ [Tab key]':step.text).join('');}catch(error){if(current())await this.reportStatus(error);}}
+	async commit(hit=this.filling,mode=this.fillMode,prepared=this.fillResult){
+		if(!hit)return;
+		const view=this.openSequence;
+		const filling=this.filling===hit;
+		const values=filling?this.answers():{};
+		const copied=mode==='copy';
+		const result=await this.invoke(copied?'copy_snippet':'insert',{hit,values,generation:this.generation});
+		if(view!==this.openSequence)return;
+		this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-view').hidden=true;
+		if(copied)document.querySelector('#search-view').hidden=false;
+		await this.invoke('set_prompt_view',{enabled:false,generation:this.generation});
+		if(copied&&view===this.openSequence){const omissions=result??prepared;const keys=this.keyNames(omissions);await this.notify(omissions.cursor?'Copied text. Cursor positioning was omitted.':keys?'Copied text. '+keys+' key actions were omitted.':'Copied');}
+	}
 
 }
 new Panel();

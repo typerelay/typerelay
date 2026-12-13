@@ -55,3 +55,63 @@ test('usage uploads and retention only load key batches for queued events', asyn
 		assert.deepEqual(Object.keys(state), ['items', 'statisticsIdentity']);
 	} finally { delete globalThis.chrome; }
 });
+
+for (const failure of [false, true]) test(`usage recorded during ${failure ? 'a failed' : 'an active'} upload is preserved`, async () => {
+	const identity = { server: 'https://example.test', account: 'one', user: 'owner' };
+	const state = { statisticsIdentity: identity };
+	const started = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const sent = [];
+	globalThis.chrome = { storage: { local: {
+		getKeys: async () => Object.keys(state),
+		get: async keys => Object.fromEntries([keys].flat().map(key => [key, state[key]])),
+		set: async values => Object.assign(state, values),
+		remove: async keys => { for (const key of keys) delete state[key]; },
+	} } };
+	try {
+		const usage = new Usage(async ({ options }) => {
+			const { events } = JSON.parse(options.body);
+			const ids = events.map(event => event.event_id);
+			sent.push(ids);
+			if (sent.length === 1) { started.resolve(); await release.promise; }
+			return Response.json({ accepted: [...ids, 'late'], discarded: [] });
+		}, () => identity.server);
+		await usage.record({ event_id: 'first', identity, library: 'library' });
+		await started.promise;
+		await usage.record({ event_id: 'late', identity, library: 'library' });
+		const flushing = usage.flush();
+		if (failure) {
+			release.reject(Error('offline'));
+			await assert.rejects(flushing, /offline/);
+			assert.deepEqual(sent, [['first']]);
+			assert.ok(state['usage-first']);assert.ok(state['usage-late']);
+			await usage.flush();
+			assert.deepEqual(sent, [['first'], ['first', 'late']]);
+		} else {
+			release.resolve();await flushing;
+			assert.deepEqual(sent, [['first'], ['late']]);
+		}
+		assert.deepEqual(Object.keys(state), ['statisticsIdentity']);
+	} finally { delete globalThis.chrome; }
+});
+
+test('late usage acknowledgements cannot remove events for a different identity', async () => {
+	const original = { server: 'https://example.test', account: 'one', user: 'owner' };
+	const next = { ...original, account: 'two' };
+	const state = { statisticsIdentity: original, 'usage-event': { identity: original, event_id: 'event' } };
+	const started = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	globalThis.chrome = { storage: { local: {
+		getKeys: async () => Object.keys(state),
+		get: async keys => Object.fromEntries([keys].flat().map(key => [key, state[key]])),
+		remove: async keys => { for (const key of keys) delete state[key]; },
+	} } };
+	try {
+		const usage = new Usage(async () => { started.resolve(); await release.promise; return Response.json({ accepted: ['event'], discarded: [] }); }, () => original.server);
+		const uploading = usage.flush();await started.promise;
+		state.statisticsIdentity = next;
+		state['usage-event'] = { identity: next, event_id: 'event' };
+		release.resolve();await uploading;
+		assert.deepEqual(state['usage-event'].identity, next);
+	} finally { delete globalThis.chrome; }
+});
