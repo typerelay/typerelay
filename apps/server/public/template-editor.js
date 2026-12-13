@@ -8,6 +8,7 @@ export class TemplateEditor {
 		const root = document.querySelector('#template-options');
 		root.hidden = document.querySelector('#snippet-type').value === 'code';
 		if (area !== this.area) {
+			this.original = { type: area.dataset.originalType, text: area.defaultValue };
 			this.area = area; this.variables = JSON.parse(root.dataset.variables); this.names = '';
 			area.addEventListener('input', () => this.schedule());
 			root.addEventListener('input', event => { const field = event.target.dataset.vfield; if (field) { const name = event.target.closest('[data-variable]').dataset.variable; this.variables[name][field] = event.target.type === 'checkbox' ? event.target.checked : event.target.value; this.schedule(); } });
@@ -34,6 +35,14 @@ export class TemplateEditor {
 		try {
 			const rich = document.querySelector('#snippet-type').value === 'rich_text';
 			const source = rich ? this.client.richView?.content() || this.area.value : this.area.value;
+			if (!rich && this.original?.type === 'plain_text' && source === this.original.text) {
+				this.variables = {}; this.names = '';
+				document.querySelector('#variable-definitions').replaceChildren();
+				document.querySelector('#template-preview').hidden = true;
+				document.querySelector('#template-preview').textContent = '';
+				document.querySelector('#template-error').textContent = '';
+				return;
+			}
 			if (!source) { document.querySelector('#template-preview').hidden = true; document.querySelector('#template-preview').textContent = ''; document.querySelector('#template-error').textContent = ''; return; }
 			const result = rich ? await RichTextRuntime.render({ markdown: source, variables: this.variables }, {}, true) : await TemplateRuntime.render({ text: source, variables: this.variables }, {}, true);
 			if (sequence !== this.sequence || !this.area.isConnected) return;

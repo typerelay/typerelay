@@ -3,7 +3,7 @@ export class TemplateRuntime {
 	static module;
 	static storageType(type, text, variables, original) {
 		if (type !== 'plain_text') return type;
-		if (original?.text === text && ['plain_text', 'template'].includes(original.type)) return original.type;
+		if (original && original.text === text && ['plain_text', 'template'].includes(original.type)) return original.type;
 		// Escaped braces also need the renderer. It consumes escapes and decides which markers are actions.
 		return text.includes('{{') || Object.keys(variables || {}).length ? 'template' : 'plain_text';
 	}
