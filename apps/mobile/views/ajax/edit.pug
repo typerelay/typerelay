@@ -53,7 +53,8 @@ form#editor-form.mobile-editor
 					each language in codeLanguages
 						option(value=language[0] selected=language[0]===snippetLanguage)= language[1]
 		label.mobile-field.content-field(for="replace")
-			textarea#replace(rows="10")= '\n' + (snippet && (snippet.content.markdown || snippet.content.text) || '')
+			- var original = draft && draft.original || snippet && snippet.content
+			textarea#replace(rows="10" data-original-type=original && original.type)= '\n' + (original && (original.markdown || original.text) || '')
 		include ../../../server/views/ajax/rich-editor.pug
 		include ../../../server/views/ajax/template-editor.pug
 		p.draft-caption

@@ -15,7 +15,7 @@ class Fixture {
  constructor(options) {
   this.dom = new JSDOM('<main><input id="filter" value="greeting"><section id="panel"><div id="snippets"></div></section><textarea id="draft">Unsaved draft</textarea></main>', options);
   this.list = this.dom.window.document.getElementById('snippets');
-  this.libraries = [{ _id: 'library', name: 'Team', editor_revision: 1, permissions: { read: true, edit: true }, records: ['one','two'].map(id => ({ id, title: id, trigger: id, revision: 1, content: { version: 1, type: 'plain_text', text: 'Original' } })) }];
+  this.libraries = [{ _id: 'library', name: 'Team', editor_revision: 1, permissions: { read: true, edit: true }, records: ['one','two'].map(id => ({ id, title: id, trigger: id, revision: 1, record_key: id + '-original', content: { version: 1, type: 'plain_text', text: 'Original' } })) }];
  }
  update() { Items.update(this.list, this.libraries, render); }
 }
@@ -72,7 +72,7 @@ test('body-mounted SweetAlert toasts and dialogs use all four safe-area insets',
 
 async function detailFixture() {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
- const methods = source.slice(source.indexOf(' static reconcile('), source.indexOf(' static searchTimer')) + source.slice(source.indexOf(' static switchScreen('), source.indexOf(' static configureEditor(')) + source.slice(source.indexOf(' static findDetail('), source.indexOf(' static showSettings(')) + source.slice(source.indexOf(' static async copySnippet('), source.indexOf(' static async deleteSnippet('));
+ const methods = source.slice(source.indexOf(' static reconcile('), source.indexOf(' static searchTimer')) + source.slice(source.indexOf(' static switchScreen('), source.indexOf(' static configureEditor(')) + source.slice(source.indexOf(' static findDetail('), source.indexOf(' static showSettings(')) + source.slice(source.indexOf(' static swipeAction ='), source.indexOf(' static async deleteSnippet('));
  const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
  const dom = new JSDOM(shell, { runScripts: 'outside-only' });
  const { document, Event } = dom.window;
@@ -87,14 +87,14 @@ async function detailFixture() {
  const events = source.slice(source.indexOf("  const detail = MobileApp.$('detail-modal');", source.indexOf(' static async start()')), source.indexOf("  MobileApp.$('form-modal').addEventListener('hide.bs.modal'"));
  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static $(id) { return document.getElementById(id); } static filter() {} static configureEditor() {} static enhanceEditorSelects() {} static scheduleDraft() {} static fragment(html) { const template = document.createElement("template"); template.innerHTML = html; return template.content.firstElementChild; } static error(error) { throw error; } ' + methods + '}\n' + events));
  const app = dom.window.MobileApp;
- const [a, b] = ['one', 'two'].map(id => ({ id, title: id, trigger: id, revision: 1 }));
+ const [a, b] = ['one', 'two'].map(id => ({ id, title: id, trigger: id, revision: 1, record_key: id + '-original' }));
  const library = { _id: 'library', name: 'Personal', permissions: { read: true, edit: false }, records: [a, b] };
  const state = { generation: 'one', libraries: [library], conflicts: [], pending: 0 };
  app.state = state;
  return { dom, app, Auth, document, detail, state, library, a, b };
 }
 
-for (const change of ['signed out', 'revoked', 'removed', 'edited', 'unrelated']) test('swipe Copy during sync when ' + change, async () => {
+for (const change of ['signed out', 'revoked', 'removed', 'edited', 'equal revision', 'unrelated']) test('swipe Copy during sync when ' + change, async () => {
  const { dom, app, Auth, state, library, a } = await detailFixture();
  try {
   const pending = Promise.withResolvers(); const usage = []; const copied = [];
@@ -113,9 +113,55 @@ for (const change of ['signed out', 'revoked', 'removed', 'edited', 'unrelated']
   if (change === 'revoked') library.permissions.read = false;
   if (change === 'removed') library.records.shift();
   if (change === 'edited') ++a.revision;
+  if (change === 'equal revision') a.record_key = 'new-content';
   pending.resolve({ text: 'Private', selection_key: 'bound' }); await copy;
   assert.deepEqual(copied, change === 'unrelated' ? ['Private'] : []);
   assert.deepEqual(usage, change === 'unrelated' ? [['keyboard_usage', 'one', 'bound']] : []);
+ } finally { dom.window.close(); }
+});
+
+test('a fill preview cannot copy an unseen replacement before the drawer closes', async () => {
+ const { dom, app, library, a, state, document } = await detailFixture();
+ try {
+  const requests = [];
+  app.busy = (_button, run) => run();
+  dom.window.Native = { call: async (_action, request) => { requests.push(request); return { text: 'Offline A', fields: [] }; } };
+  await app.use(library, a);
+  assert.equal(requests[0].record_key, a.record_key);
+  library.records[0] = { ...a, record_key: 'remote', content: { type: 'plain_text', text: 'Server B' } };
+  state.generation = 'two';
+  document.querySelector('#fill-form').requestSubmit();
+  assert.equal(requests.length, 1);
+ } finally { dom.window.close(); }
+});
+
+test('a delayed swipe never acts on a replacement with the same ID and revision', async () => {
+ const { dom, app, library, a } = await detailFixture();
+ try {
+  library.permissions.edit = true;
+  a.content = { type: 'plain_text', text: 'Offline A' };
+  const row = JSDOM.fragment(render({ library, snippet: a })).firstElementChild;
+  const seen = [];
+  app.copySnippet = app.openEditor = app.deleteSnippet = async (_library, snippet) => seen.push(snippet.content.text);
+  app.swipeAction('copy', row);
+  library.records[0] = { ...a, record_key: 'replacement', content: { type: 'plain_text', text: 'Server B' } };
+  for (const action of ['copy', 'edit', 'delete']) app.swipeAction(action, row);
+  assert.deepEqual(seen, ['Offline A']);
+ } finally { dom.window.close(); }
+});
+
+test('resuming a legacy or conflicted draft never adopts the current record key', async () => {
+ const { dom, app, state, library, a } = await detailFixture();
+ try {
+  library.permissions.edit = true;
+  for (const record_key of [undefined, 'older', a.record_key]) {
+   state.draft = { editing: { id: a.id, library: library._id, record_revision: a.revision, record_key } };
+   app.openEditor = async (_library, snippet, draft) => {
+    assert.equal(draft.editing.record_key, record_key);
+    assert.equal(snippet, record_key === a.record_key ? a : undefined);
+   };
+   await app.resumeDraft();
+  }
  } finally { dom.window.close(); }
 });
 
@@ -196,13 +242,14 @@ for (const outcome of ['slow', 'removed', 'rejected']) test(`a ${outcome} first 
  } finally { dom.window.close(); }
 });
 
-for (const access of ['removed', 'revoked', 'signed out']) test(`a ${access} snippet preview is discarded and its open drawer is cleared`, async () => {
+for (const access of ['removed', 'revoked', 'signed out', 'equal revision']) test(`a ${access} snippet preview is discarded and its open drawer is cleared`, async () => {
  const { dom, app, Auth, document, detail, state, library, a } = await detailFixture();
  try {
   const pending = Promise.withResolvers();
   const rendered = { text: 'Private answer', fields: [] };
   const removeAccess = () => {
    if (access === 'removed') library.records.shift();
+   if (access === 'equal revision') a.record_key = 'new-content';
    if (access === 'revoked') library.permissions.read = false;
    if (access === 'signed out') { ++Auth.version; Auth.tokens = null; }
    app.reconcile(state);
@@ -275,6 +322,7 @@ test('a resumed stale draft saves as new without overwriting the original or dup
   for (const [id, value] of Object.entries({ title: 'Local draft', trigger: 'shared', 'snippet-type': 'plain_text', language: 'plain_text', replace: 'Hello {{name}}', 'edit-library': 'library' })) { const field = dom.window.document.createElement('input'); field.id = id; field.value = value; dom.window.document.body.append(field); }
   const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
   const methods = source.slice(source.indexOf(' static async persistDraft('), source.indexOf(' static async use('));
+  dom.window.TemplateRuntime = TemplateRuntime;
   const remote = { id: 'original', revision: 2, text: 'Remote version' }; const saves = []; let draft; let failCopy = true; const copies = new Map();
   dom.window.Native = { call: async (action, request) => {
    if (action === 'draft') { draft = structuredClone(request.draft); return {}; }
@@ -365,6 +413,46 @@ test('mobile signup shares the sign-in guard and restores the EU server on retur
  dom.window.close();
 });
 
+test('title edits preserve plain literal markers and new marker edits use the template renderer', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const methods = source.slice(source.indexOf(' static async persistDraft('), source.indexOf(' static async use('));
+ const edit = pug.compileFile(fileURLToPath(new URL('../views/ajax/edit.pug', import.meta.url)));
+ const library = new Fixture().libraries[0];
+ const snippet = library.records[0];
+ snippet.content = { type: 'plain_text', text: 'literal {{key:tab}} {{name}} {{bad' };
+ const dom = new JSDOM('<div id="editor-content">' + edit({ libraries: [library], library, snippet }) + '</div>', { runScripts: 'outside-only' });
+ try {
+  const saved = []; const drafts = [];
+  dom.window.TemplateRuntime = TemplateRuntime;
+  dom.window.Native = { call: async (action, request) => { if (action === 'save') saved.push(request.entry); if (action === 'draft' && request.draft) drafts.push(request.draft); } };
+  dom.window.Modal = { getInstance: () => null };
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } static draftJob = Promise.resolve(); static async load() {} static switchScreen() {} static toast() {} static async sync() {} ' + methods + '}'));
+  const app = dom.window.MobileApp;
+  const area = app.input('replace');
+  let parsed = 0;
+  const templateEditor = await readFile(new URL('../../server/public/template-editor.js', import.meta.url), 'utf8');
+  dom.window.eval(templateEditor.slice(templateEditor.indexOf('export class TemplateEditor'), templateEditor.indexOf('export class TemplateFill')).replace('export class TemplateEditor', 'window.TemplateEditor = class TemplateEditor'));
+  app.template = new dom.window.TemplateEditor(app);
+  app.template.attach();
+  assert.equal(app.$('template-preview').hidden, true);
+  assert.equal(app.$('template-error').textContent, '');
+  app.template.content = async () => { parsed++; return { variables: {} }; };
+  app.input('title').value = 'Renamed';
+  for (const text of [snippet.content.text, String.raw`\{{key:tab}}`, '{{name}}']) {
+   app.editing = { id: snippet.id, record_key: snippet.record_key }; app.editorDirty = true;
+   area.value = text;
+   await app.save();
+  }
+  assert.equal(parsed, 2);
+  assert.deepEqual(saved.map(entry => entry.type), ['plain_text', 'template', 'template']);
+  assert.equal(drafts[0].editing.record_key, snippet.record_key);
+  assert.equal(drafts[0].original.text, snippet.content.text);
+  const resumed = JSDOM.fragment(edit({ library, libraries: [library], draft: drafts[0] })).querySelector('#replace');
+  assert.equal(resumed.defaultValue, snippet.content.text);
+  assert.equal(resumed.dataset.originalType, 'plain_text');
+ } finally { dom.window.close(); }
+});
+
 test('saving locks the editor and dismissal until completion or failure', async () => {
  const dom = new JSDOM('<div id="form-modal"><div id="editor-content"></div></div>', { runScripts: 'outside-only' });
  try {
@@ -372,6 +460,7 @@ test('saving locks the editor and dismissal until completion or failure', async 
   const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
   const methods = source.slice(source.indexOf(' static async persistDraft('), source.indexOf(' static async use('));
   const dismissal = source.split('\n').find(line => line.includes("MobileApp.$('form-modal').addEventListener('hide.bs.modal'"));
+  dom.window.TemplateRuntime = TemplateRuntime;
   let rejectSave; dom.window.Native = { call: async action => { if (action === 'save') return new Promise((_, reject) => { rejectSave = reject; }); return {}; } };
   dom.window.Modal = { getInstance: () => ({ hide() { throw Error('Must remain open'); } }) };
   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static editorDirty = true; static editing = { library: "library" }; static template = { variables: {}, content: async () => ({ variables: {} }) }; static $(id) { return document.getElementById(id); } static input(id) { return this.$(id); } ' + methods + '}') + '\n' + dismissal);
@@ -393,7 +482,7 @@ test('saving a mobile rich snippet caches the image and preserves the same URL i
   const save = source.slice(source.indexOf(' static async persistDraft('), source.indexOf(' static async use('));
   const calls = [];
   dom.window.ImageSources = (await import('../../server/browser/image-sources.js')).ImageSources;
-  dom.window.TemplateRuntime = { call: async (operation, input) => {
+  dom.window.TemplateRuntime = { storageType: TemplateRuntime.storageType, call: async (operation, input) => {
    assert.equal(operation, 'rich_text_images');
    assert.equal(input, markdown);
    return [{ html: '<img src="' + url + '" alt="Tree">', label: 'Tree', start: Buffer.byteLength(prefix), end: Buffer.byteLength(markdown) }];
@@ -644,7 +733,7 @@ test('mobile sync uses its returned snapshot, reloads on failure and ignores sta
   const app = dom.window.MobileApp;
   const applied = []; app.listeners.add(() => applied.push(app.state.pending));
   const tick = () => new Promise(resolve => setImmediate(resolve));
-  const state = pending => ({ mobile_bridge_version: 2, pending });
+  const state = pending => ({ mobile_bridge_version: 3, pending });
   const first = app.sync(); const concurrent = app.sync(); await tick();
   assert.equal(calls.length, 1); assert.deepEqual(calls.map(call => call.action), ['sync']);
   pending.shift().resolve(state(1)); await Promise.all([first, concurrent]); assert.deepEqual(applied, [1]);
@@ -681,19 +770,20 @@ test('discard and delete clear the draft after queued writes and suppress late c
   const dom = new JSDOM('<div id="form-modal"><div id="editor-content"></div></div>', { runScripts: 'outside-only' });
   try {
    const writes = []; const gate = Promise.withResolvers();
+   dom.window.Auth = { version: 1, assert: version => assert.equal(version, 1) };
    dom.window.Native = { call: async (kind, request) => {
-    if (kind === 'delete') return;
+    if (kind === 'delete') { assert.equal(request.record_key, 'reviewed'); return; }
     assert.equal(kind, 'draft'); writes.push(request.draft?.fields.replace ?? null);
     if (writes.length === 1) await gate.promise;
    } };
    dom.window.Modal = { getInstance: () => ({ hide() {} }) };
    dom.window.Swal = { fire: async () => ({ isConfirmed: true }) };
-   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static editing = { record_revision: 1 }; static editorDirty = true; static $(id) { return document.getElementById(id); } static input() { return { value: this.text }; } static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
+   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static editing = { record_revision: 1, record_key: "reviewed" }; static editorDirty = true; static $(id) { return document.getElementById(id); } static input() { return { value: this.text }; } static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
    const app = dom.window.MobileApp;
    app.text = 'first'; const first = app.persistDraft();
    app.text = 'second'; const second = app.persistDraft();
    app.scheduleDraft();
-   const clear = action === 'discard' ? app.discardDraft(true) : app.deleteSnippet({ permissions: { edit: true } }, { revision: 1 }, true);
+   const clear = action === 'discard' ? app.discardDraft(true) : app.deleteSnippet({ permissions: { edit: true } }, { revision: 1, record_key: 'reviewed' }, true);
    await new Promise(resolve => setImmediate(resolve));
    assert.deepEqual(writes, ['first']);
    app.text = 'late'; app.scheduleDraft(); await app.persistDraft();

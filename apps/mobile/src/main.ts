@@ -28,7 +28,7 @@ import mobileSelect from '../views/ajax/mobile-select.pug';
 import 'bootstrap/dist/css/bootstrap.min.css';
 import './style.css';
 
-type SnippetSelection = { library: string; id: string; revision: number; session: number };
+type SnippetSelection = { library: string; id: string; revision: number; record_key: string; session: number };
 
 export class MobileApp {
  static state: State = { generation: '', libraries: [], pending: 0, conflicts: [] };
@@ -42,7 +42,7 @@ export class MobileApp {
  static draftTimer: ReturnType<typeof setTimeout>;
  static draftJob: Promise<unknown> = Promise.resolve();
  static clearingDraft = false;
- static editing: { library: string; destination_audience: string; id?: string; revision: number; record_revision?: number; operation_id: string; source_library?: string } | null = null;
+ static editing: { library: string; destination_audience: string; id?: string; revision: number; record_revision?: number; record_key?: string; operation_id: string; source_library?: string } | null = null;
  static richView: any;
  static template: any;
  static codeReadonly = false;
@@ -95,7 +95,7 @@ export class MobileApp {
  static snapshot = () => MobileApp.state;
  static applyState(state: State, version: number, request: number) {
   if (Auth.version !== version || request <= MobileApp.appliedStateRequest) return false;
-  if (Auth.tokens && state.mobile_bridge_version !== 2) throw new Error('The mobile native bridge is out of date. Rebuild or update the mobile app.');
+  if (Auth.tokens && state.mobile_bridge_version !== 3) throw new Error('The mobile native bridge is out of date. Rebuild or update the mobile app.');
   MobileApp.appliedStateRequest = request; MobileApp.state = state; for (const listener of MobileApp.listeners) listener();
   return true;
  }
@@ -217,7 +217,7 @@ export class MobileApp {
   }
   MobileApp.richView?.destroy(); MobileApp.richView = null;
   MobileApp.$('editor-content').replaceChildren(MobileApp.fragment(edit({ libraries: MobileApp.state.libraries, library, snippet, draft })));
-  MobileApp.editing = { ...(draft?.editing || { library: library._id, id: snippet?.id, revision: library.editor_revision, record_revision: snippet?.revision, operation_id: crypto.randomUUID() }), destination_audience: destination.audience };
+  MobileApp.editing = { ...(draft?.editing || { library: library._id, id: snippet?.id, revision: library.editor_revision, record_revision: snippet?.revision, record_key: snippet?.record_key, operation_id: crypto.randomUUID() }), destination_audience: destination.audience };
   MobileApp.editorDirty = Boolean(draft);
   if (draft) { for (const id of ['title', 'trigger', 'replace']) if (id in draft.fields) MobileApp.input(id).value = draft.fields[id]; MobileApp.$('template-options').dataset.variables = JSON.stringify(draft.variables || {}); }
   MobileApp.template = new TemplateEditor(MobileApp);
@@ -273,7 +273,8 @@ export class MobileApp {
   if (!MobileApp.editing || !MobileApp.editorDirty || MobileApp.clearingDraft) return;
   MobileApp.richView?.content();
   const fields = Object.fromEntries(['title','trigger','snippet-type','language','replace','edit-library'].map(id => [id, MobileApp.input(id).value]));
-  await MobileApp.writeDraft({ editing: MobileApp.editing, fields, variables: MobileApp.template?.variables || {} });
+  const original = MobileApp.template?.original;
+  await MobileApp.writeDraft({ editing: MobileApp.editing, fields, original: ['plain_text', 'template'].includes(original?.type) ? original : undefined, variables: MobileApp.template?.variables || {} });
  }
  static writeDraft(draft: object | null) {
   MobileApp.draftJob = MobileApp.draftJob.catch(() => undefined).then(() => Native.call('draft', { draft }));
@@ -300,10 +301,13 @@ export class MobileApp {
   const editor = MobileApp.$('editor-content'); editor.inert = true; MobileApp.editorSaving = true;
   try {
    if (MobileApp.richView) await Promise.all(MobileApp.richView.pending);
-   await MobileApp.persistDraft(); const selectedKind = MobileApp.input('snippet-type').value; const template = selectedKind !== 'code' ? await MobileApp.template.content() : null;
-   const replace = MobileApp.richView?.content() ?? MobileApp.input('replace').value; const variables = template?.variables || {};
-   const dynamic = selectedKind !== 'code' && (selectedKind === 'rich_text' || Object.keys(variables).length > 0 || /(^|[^\\])\{\{/.test(replace));
-   const storedKind = selectedKind === 'plain_text' && dynamic ? 'template' : selectedKind;
+   await MobileApp.persistDraft();
+   const selectedKind = MobileApp.input('snippet-type').value;
+   const replace = MobileApp.richView?.content() ?? MobileApp.input('replace').value;
+   const original = MobileApp.template.original;
+   const literal = selectedKind === 'plain_text' && original?.type === 'plain_text' && original.text === replace;
+   const variables = selectedKind === 'code' || literal ? {} : (await MobileApp.template.content())?.variables || {};
+   const storedKind = TemplateRuntime.storageType(selectedKind, replace, variables, original);
    const entry = { trigger: MobileApp.input('trigger').value, title: MobileApp.input('title').value, type: storedKind, language: MobileApp.input('language').value, replace, variables };
    if (selectedKind === 'rich_text') {
     const images = new ImageSources(entry.replace, await TemplateRuntime.call('rich_text_images', entry.replace));
@@ -322,13 +326,13 @@ export class MobileApp {
  static findDetail(selection: SnippetSelection, state = MobileApp.state) {
   if (selection.session !== Auth.version) return;
   const library = state.libraries.find(row => row._id === selection.library && row.permissions.read);
-  const snippet = library?.records.find(row => row.id === selection.id && row.revision === selection.revision);
+  const snippet = library?.records.find(row => row.id === selection.id && row.revision === selection.revision && row.record_key === selection.record_key);
   if (library && snippet) return { library, snippet };
  }
  static async use(library: Library, snippet: Snippet) {
   const version = ++MobileApp.detailRequest;
-  const selection = { library: library._id, id: snippet.id, revision: snippet.revision, session: Auth.version };
-  const target = () => ({ library: selection.library, id: selection.id, generation: MobileApp.state.generation });
+  const selection = { library: library._id, id: snippet.id, revision: snippet.revision, record_key: snippet.record_key, session: Auth.version };
+  const target = () => ({ library: selection.library, id: selection.id, record_key: selection.record_key, generation: MobileApp.state.generation });
   const pending = () => version === MobileApp.detailRequest && MobileApp.findDetail(selection);
   if (!pending()) return;
   let rendered;
@@ -401,7 +405,7 @@ export class MobileApp {
   const library = MobileApp.library(draft.editing.library);
   const source = MobileApp.library(draft.editing.source_library || library._id);
   if (!source.permissions.read || !library.permissions.read) throw new Error('The draft library is no longer readable.');
-  if (library.permissions.edit) return MobileApp.openEditor(library, library.records.find(item => item.id === draft.editing.id), draft);
+  if (library.permissions.edit) return MobileApp.openEditor(library, library.records.find(item => item.id === draft.editing.id && item.record_key && item.record_key === draft.editing.record_key), draft);
   ++MobileApp.detailRequest;
   const detail = MobileApp.$('detail-modal'); detail.classList.remove('is-drawer');
   const editable = MobileApp.state.libraries.some(library => library.permissions.edit);
@@ -445,7 +449,7 @@ export class MobileApp {
     const current = originalLibrary();
     const library = !chosen && current && current.audience === audience ? current : MobileApp.selectedReviewLibrary(button);
     if (!library) return;
-    const draft = { editing: { library: library._id, destination_audience: library.audience, revision: library.editor_revision, operation_id: crypto.randomUUID() }, fields: { title: version.title || '', trigger: '', 'snippet-type': version.content.type === 'template' ? 'plain_text' : version.content.type, language: version.content.language || 'plain_text', replace: version.content.markdown || version.content.text, 'edit-library': library._id }, variables: version.content.variables || {} };
+    const draft = { original: { type: version.content.type, text: version.content.text }, editing: { library: library._id, destination_audience: library.audience, revision: library.editor_revision, operation_id: crypto.randomUUID() }, fields: { title: version.title || '', trigger: '', 'snippet-type': version.content.type === 'template' ? 'plain_text' : version.content.type, language: version.content.language || 'plain_text', replace: version.content.markdown || version.content.text, 'edit-library': library._id }, variables: version.content.variables || {} };
     await MobileApp.closeReview(MobileApp.$('detail-modal')); Auth.assert(session);
     await MobileApp.openEditor(library, undefined, draft);
    }); };
@@ -473,7 +477,7 @@ export class MobileApp {
   MobileApp.$('settings-conflicts').textContent = String(MobileApp.state.conflicts.length);
   MobileApp.$('statistics-link').onclick = () => { void Browser.open({ url: Auth.server + '/?account=' + encodeURIComponent(Auth.tokens?.account || '') + '#statistics' }).catch(MobileApp.error); };
   MobileApp.$('delete-account').onclick = () => { void MobileApp.busy(MobileApp.$('delete-account') as HTMLButtonElement, async () => { const result = await Auth.request('account-deletion', 'GET'); await Browser.open({ url: result.url }); }); };
-  MobileApp.$('reconnect').onclick = () => { void Auth.begin(Auth.server).catch(MobileApp.error); };
+  MobileApp.$('reconnect').onclick = () => { void MobileApp.busy(MobileApp.$('reconnect') as HTMLButtonElement, () => Auth.begin(Auth.server)); };
   MobileApp.$('keyboard-settings').onclick = () => { void Native.plugin.keyboardSettings().catch(MobileApp.error); };
   MobileApp.configureSwipeSettings();
   void MobileApp.refreshTrashCount();
@@ -505,15 +509,17 @@ export class MobileApp {
   }
  }
  static swipeAction = (action: SwipeAction, element: HTMLElement) => {
-  const library = MobileApp.library(element.dataset.library!); const snippet = library.records.find(snippet => snippet.id === element.dataset.record); if (!snippet) return;
+  const library = MobileApp.state.libraries.find(row => row._id === element.dataset.library && row.permissions.read);
+  const snippet = library?.records.find(row => row.id === element.dataset.record && row.record_key === element.dataset.recordKey);
+  if (!library || !snippet) return;
   if (action === 'copy') void MobileApp.copySnippet(library, snippet).catch(MobileApp.error);
   else if (action === 'edit') void MobileApp.openEditor(library, snippet).catch(MobileApp.error);
   else if (action === 'delete') void MobileApp.deleteSnippet(library, snippet).catch(MobileApp.error);
  };
  static async copySnippet(library: Library, snippet: Snippet) {
-  const selection = { library: library._id, id: snippet.id, revision: snippet.revision, session: Auth.version };
+  const selection = { library: library._id, id: snippet.id, revision: snippet.revision, record_key: snippet.record_key, session: Auth.version };
   if (!MobileApp.findDetail(selection)) return;
-  const request = { library: selection.library, id: selection.id, generation: MobileApp.state.generation };
+  const request = { library: selection.library, id: selection.id, record_key: selection.record_key, generation: MobileApp.state.generation };
   const variables = snippet.content.variables || {};
   const values = Object.fromEntries(Object.entries(variables).map(([name, definition]) => [name, definition.default || '']));
   const output = await Native.call('keyboard_render', { ...request, values, clipboard: true, selection_key: '' });
@@ -527,10 +533,13 @@ export class MobileApp {
  static async deleteSnippet(library: Library, snippet: Snippet, closeEditor = false) {
   if (!library.permissions.edit) throw new Error('This library is read-only.');
   const revision = closeEditor ? MobileApp.editing?.record_revision : snippet.revision;
-  if (revision !== snippet.revision) throw new Error('This snippet changed. Your draft is kept. Reopen the current snippet to move it to Trash.');
+  const record_key = closeEditor ? MobileApp.editing?.record_key : snippet.record_key;
+  const session = Auth.version;
+  if (!record_key || record_key !== snippet.record_key || revision !== snippet.revision) throw new Error('This snippet changed. Your draft is kept. Reopen the current snippet to move it to Trash.');
   const result = await Swal.fire({ title: 'Move snippet to Trash?', text: snippet.title || snippet.trigger || 'Untitled snippet', icon: 'warning', showCancelButton: true, confirmButtonText: 'Move to Trash' });
   if (!result.isConfirmed) return false;
-  await Native.call('delete', { library: library._id, id: snippet.id, revision: library.editor_revision, record_revision: revision, operation_id: crypto.randomUUID() });
+  Auth.assert(session);
+  await Native.call('delete', { library: library._id, id: snippet.id, revision: library.editor_revision, record_key, record_revision: revision, operation_id: crypto.randomUUID() });
   if (closeEditor) { await MobileApp.clearDraft(); Modal.getInstance(MobileApp.$('form-modal'))?.hide(); }
   await MobileApp.load(); MobileApp.toast('Snippet moved to Trash'); void MobileApp.sync().catch(MobileApp.error);
   return true;
@@ -626,7 +635,7 @@ export class MobileApp {
    const article = (event.target as HTMLElement).closest('[data-use]')?.closest<HTMLElement>('[data-record]');
    if (!article) return;
    const library = MobileApp.state.libraries.find(library => library._id === article.dataset.library && library.permissions.read);
-   const snippet = library?.records.find(snippet => snippet.id === article.dataset.record);
+   const snippet = library?.records.find(snippet => snippet.id === article.dataset.record && snippet.record_key === article.dataset.recordKey);
    if (library && snippet) void MobileApp.use(library, snippet).catch(MobileApp.error);
   };
   createRoot(MobileApp.$('controller')).render(createElement(Controller));

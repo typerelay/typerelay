@@ -1,5 +1,5 @@
 - const effectiveTrigger = snippet.effective_trigger === undefined ? snippet.trigger : snippet.effective_trigger;
-article.snippet-swipe-shell(data-record=snippet.id data-library=library._id data-editable=library.permissions.edit ? 'true' : 'false')
+article.snippet-swipe-shell(data-record=snippet.id data-record-key=snippet.record_key data-library=library._id data-editable=library.permissions.edit ? 'true' : 'false')
 	.snippet-swipe-rail
 		button.snippet-swipe-action.is-left(type="button" data-swipe-side="right")
 			span.material-symbols-outlined(data-swipe-icon) edit

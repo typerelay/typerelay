@@ -257,14 +257,16 @@ export class Auth {
 	}
 	static async authorize(user, body, context = null) {
 		const ctx = context || await Support.context(user, body.account);
-		await Billing.assertDeviceEnrollment(ctx, null, body.client_id);
+		// A reconnect grants no new slot. Verify ownership and the existing device limit at exchange.
+		const reconnect = body.client_id === 'typerelay-mobile' && body.reconnect === '1';
+		if (!reconnect) await Billing.assertDeviceEnrollment(ctx, null, body.client_id);
 		const redirect = Auth.redirect(body.redirect_uri, body.client_id);
 		Support.assert(['typerelay-desktop', 'typerelay-mobile', 'typerelay-browser'].includes(body.client_id) && body.code_challenge_method === 'S256' && /^[A-Za-z0-9_-]{43}$/.test(body.code_challenge), 'Invalid PKCE request');
 		Support.assert(typeof body.state === 'string' && body.state.length >= 20 && body.state.length <= 256, 'Invalid state');
 		const code = Support.token();
 		Support.assert((body.client_id !== 'typerelay-mobile' && body.client_id !== 'typerelay-browser' && body.client_type === undefined) || (body.client_id === 'typerelay-mobile' ? ['mobile'] : body.client_id === 'typerelay-browser' ? ['browser'] : ['desktop', 'cli']).includes(body.client_type), 'Invalid client type');
 		Support.assert((body.client_id !== 'typerelay-mobile' && body.client_id !== 'typerelay-browser' && body.os === undefined) || (body.client_id === 'typerelay-mobile' ? (redirect.startsWith('https:') || redirect.startsWith('http:') ? ['web'] : ['ios', 'android']) : body.client_id === 'typerelay-browser' ? ['web'] : ['macos', 'windows', 'linux']).includes(body.os), 'Invalid operating system');
-		await Ticket.create({ hash: Support.hash(code), kind: 'oauth', account: ctx.account, data: { user, sso_revision: ctx.sso_revision, client: body.client_id, redirect, challenge: body.code_challenge, name: Support.text(body.device_name || (body.client_id === 'typerelay-mobile' ? 'TypeRelay mobile' : 'Desktop')), client_type: body.client_type, os: body.os }, expires: new Date(Date.now() + 300000) });
+		await Ticket.create({ hash: Support.hash(code), kind: 'oauth', account: ctx.account, data: { user, sso_revision: ctx.sso_revision, client: body.client_id, reconnect, redirect, challenge: body.code_challenge, name: Support.text(body.device_name || (body.client_id === 'typerelay-mobile' ? 'TypeRelay mobile' : 'Desktop')), client_type: body.client_type, os: body.os }, expires: new Date(Date.now() + 300000) });
 		const url = new URL(redirect);
 		url.searchParams.set('code', code);
 		url.searchParams.set('state', body.state);
@@ -272,18 +274,40 @@ export class Auth {
 	}
 	static async exchange(body) {
 		const access = Support.token();
+		const reconnect = body.grant_type === 'authorization_code' && body.client_id === 'typerelay-mobile' && body.reconnect_token !== undefined ? Support.text(body.reconnect_token, 256) : null;
 		const refresh = Support.token();
-		let device;
+		let device, replaced;
 		await mongoose.connection.transaction(async session => {
+			device = null;
+			replaced = null;
 			if (body.grant_type === 'authorization_code') {
 				Support.assert(['typerelay-desktop', 'typerelay-mobile', 'typerelay-browser'].includes(body.client_id) && /^[A-Za-z0-9._~-]{43,128}$/.test(body.code_verifier), 'Invalid client or verifier');
 				const ticket = await Ticket.findOne({ hash: Support.hash(Support.text(body.code, 256)), kind: 'oauth', expires: { $gt: new Date() } }).session(session).read('primary').lean();
 				Support.assert(ticket && (ticket.data.client || 'typerelay-desktop') === body.client_id && ticket.data.redirect === Auth.redirect(body.redirect_uri, body.client_id) && ticket.data.challenge === createHash('sha256').update(body.code_verifier).digest('base64url'), 'Invalid authorization code', 401);
 				const ctx = await Support.context(ticket.data.user, String(ticket.account), session);
 				await Security.credential(ctx, ticket.data);
-				await Billing.assertDeviceEnrollment(ctx, session, body.client_id);
+				Support.assert(Boolean(ticket.data.reconnect) === Boolean(reconnect), 'Invalid reconnect request', 401);
+				if (reconnect) {
+					const previous = await Support.transactionRead(Device.findOne({ _id: Support.id(body.reconnect_device), account: ticket.account, user: ticket.data.user, oauth_client: 'typerelay-mobile', client_type: 'mobile', os: ticket.data.os, refresh: Support.hash(reconnect) }).lean(), session);
+					Support.assert(previous, 'Could not verify this mobile device. Check the account and sign in again.', 401);
+					if (!previous.revoked && previous.refresh_expires > new Date()) {
+						await Security.credential(ctx, previous);
+						await Billing.assertDevice(ctx, previous, session);
+						device = previous;
+					} else {
+						// Fresh PKCE approval can enroll a replacement. Never revive a revoked or expired grant.
+						if (!previous.revoked) {
+							Support.assert(previous.access_expires <= new Date(), 'Wait for the current device session to expire and reconnect again.', 409);
+							await Device.updateOne({ _id: previous._id }, { $set: { revoked: true } }, { session });
+						}
+						replaced = String(previous._id);
+					}
+				}
+				if (!device) {
+					await Billing.assertDeviceEnrollment(ctx, session, body.client_id);
+					[device] = await Device.create([{ account: ticket.account, user: ticket.data.user, name: ticket.data.name, sso_revision: ticket.data.sso_revision, client_type: ticket.data.client_type, os: ticket.data.os, oauth_client: ticket.data.client || 'typerelay-desktop' }], { session });
+				}
 				await Ticket.deleteOne({ _id: ticket._id }, { session });
-				[device] = await Device.create([{ account: ticket.account, user: ticket.data.user, name: ticket.data.name, sso_revision: ticket.data.sso_revision, client_type: ticket.data.client_type, os: ticket.data.os, oauth_client: ticket.data.client || 'typerelay-desktop' }], { session });
 			} else {
 				Support.assert(body.grant_type === 'refresh_token', 'Unsupported grant');
 				device = await Device.findOne({ refresh: Support.hash(Support.text(body.refresh_token, 256)), refresh_expires: { $gt: new Date() }, revoked: false }).session(session).read('primary').lean();
@@ -293,9 +317,12 @@ export class Auth {
 				await Security.credential(ctx, device);
 				await Billing.assertDevice(ctx, device, session);
 			}
-			await Device.updateOne({ _id: device._id }, { $set: { access: Support.hash(access), access_expires: new Date(Date.now() + 900000), refresh: Support.hash(refresh), refresh_expires: new Date(Date.now() + 90 * 86400000) }, $max: { last_active: new Date() } }, { session });
+			// Keep the current refresh grant usable if the reconnect response or native credential write fails.
+			const credentials = { access: Support.hash(access), access_expires: new Date(Date.now() + 900000) };
+			if (!reconnect || replaced) Object.assign(credentials, { refresh: Support.hash(refresh), refresh_expires: new Date(Date.now() + 90 * 86400000) });
+			await Device.updateOne({ _id: device._id }, { $set: credentials, $max: { last_active: new Date() } }, { session });
 		});
-		return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 900, account: String(device.account), device: String(device._id), ...(device.oauth_client === 'typerelay-browser' ? {} : { user: String(device.user) }) };
+		return { access_token: access, refresh_token: reconnect && !replaced ? reconnect : refresh, ...(replaced && { replaced_device: replaced }), token_type: 'Bearer', expires_in: 900, account: String(device.account), device: String(device._id), ...(device.oauth_client === 'typerelay-browser' ? {} : { user: String(device.user) }) };
 	}
 	static async bearer(token) {
 		const device = await Device.findOne({ access: Support.hash(token), access_expires: { $gt: new Date() }, revoked: false }).lean();
