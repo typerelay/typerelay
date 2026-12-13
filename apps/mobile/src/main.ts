@@ -233,6 +233,7 @@ export class MobileApp {
   };
   const selector = MobileApp.$('edit-library') as HTMLSelectElement;
   selector.onchange = () => {
+   if (selector.disabled || MobileApp.editing?.id) return;
    const option = selector.selectedOptions[0];
    MobileApp.editing = { library: option.value, destination_audience: option.dataset.audience!, revision: Number(option.dataset.revision), operation_id: crypto.randomUUID(), source_library: MobileApp.editing?.source_library };
    MobileApp.scheduleDraft();
@@ -291,7 +292,7 @@ export class MobileApp {
  }
  static saveAsNew = async () => {
   const save = MobileApp.$('save') as HTMLButtonElement; if (save.disabled || !MobileApp.editing?.id) return;
-  MobileApp.editing = { library: MobileApp.editing.library, destination_audience: MobileApp.editing.destination_audience, revision: MobileApp.editing.revision, operation_id: crypto.randomUUID() };
+  MobileApp.editing = { library: MobileApp.editing.library, source_library: MobileApp.editing.source_library || MobileApp.editing.library, destination_audience: MobileApp.editing.destination_audience, revision: MobileApp.editing.revision, operation_id: crypto.randomUUID() };
   MobileApp.input('trigger').value = ''; MobileApp.editorDirty = true;
   MobileApp.$('save-as-new').hidden = true; MobileApp.$('delete-editor-item').hidden = true;
   save.disabled = true;
