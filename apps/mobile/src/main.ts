@@ -21,6 +21,7 @@ import row from '../views/ajax/row.pug';
 import edit from '../views/ajax/edit.pug';
 import fill from '../views/ajax/fill.pug';
 import review from '../views/ajax/review.pug';
+import reviewConflict from '../views/ajax/review-conflict.pug';
 import reviewDestination from '../views/ajax/review-destination.pug';
 import libraryFilter from '../views/ajax/library-filter.pug';
 import trash from '../views/ajax/trash.pug';
@@ -48,7 +49,7 @@ export class MobileApp {
  static richView: any;
  static template: any;
  static codeReadonly = false;
- static assetURLs = new Map<string, string>();
+ static assetURLs = new Map<string, Promise<string>>();
  static observer: MutationObserver;
  static selectObserver: MutationObserver;
  static screen = 'snippets';
@@ -142,13 +143,21 @@ export class MobileApp {
   MobileApp.$('conflicts').hidden = !state.conflicts.length;
   MobileApp.$('sync-failure').hidden = !state.last_failure;
   MobileApp.$('sync-failure-reason').textContent = state.last_failure || '';
-  for (const card of document.querySelectorAll<HTMLElement>('[data-review-conflict]')) {
-   const conflict = state.conflicts.find(item => item._id === card.dataset.reviewConflict);
-   if (!conflict) { card.remove(); continue; }
-   const stale = card.dataset.library !== conflict.library || Number(card.dataset.revision) !== conflict.base_revision;
-   card.querySelector<HTMLElement>('[data-review-stale]')!.hidden = !stale || !!conflict.pending_choice;
-   for (const status of card.querySelectorAll<HTMLElement>('[data-pending-choice]')) status.hidden = status.dataset.pendingChoice !== conflict.pending_choice;
-   for (const control of card.querySelectorAll<HTMLElement>('[data-resolve]')) control.hidden = stale || !!conflict.pending_choice;
+  const reviewBody = document.querySelector<HTMLElement>('[data-review-conflicts]');
+  if (reviewBody) {
+   const incoming = new Map(state.conflicts.map(item => [item._id, item]));
+   for (const card of reviewBody.querySelectorAll<HTMLElement>('[data-review-conflict]')) {
+    const id = card.dataset.reviewConflict!;
+    const conflict = incoming.get(id);
+    if (!conflict) { card.remove(); continue; }
+    incoming.delete(id);
+    const stale = card.dataset.library !== conflict.library || Number(card.dataset.revision) !== conflict.base_revision;
+    card.querySelector<HTMLElement>('[data-review-stale]')!.hidden = !stale || !!conflict.pending_choice;
+    for (const status of card.querySelectorAll<HTMLElement>('[data-pending-choice]')) status.hidden = status.dataset.pendingChoice !== conflict.pending_choice;
+    for (const control of card.querySelectorAll<HTMLElement>('[data-resolve]')) control.hidden = stale || !!conflict.pending_choice;
+   }
+   for (const item of incoming.values()) reviewBody.append(MobileApp.fragment(reviewConflict({ item })));
+   reviewBody.querySelector<HTMLElement>('.empty-state')!.hidden = !!state.conflicts.length;
   }
   const draftPreview = document.querySelector<HTMLElement>('[data-draft-preview]');
   if (draftPreview && [draftPreview.dataset.draftPreview, draftPreview.dataset.draftSource].some(id => !state.libraries.some(library => library._id === id && library.permissions.read))) draftPreview.remove();
@@ -265,12 +274,30 @@ export class MobileApp {
   });
   MobileApp.template.attach();
   MobileApp.observer?.disconnect();
+  MobileApp.assetURLs = new Map();
+  if (!rich) return;
   MobileApp.observer = new MutationObserver(() => { void MobileApp.hydrateImages(); });
   MobileApp.observer.observe(MobileApp.$('rich-editor'), { childList: true, subtree: true });
   void MobileApp.hydrateImages();
  }
  static async remoteImage(path: string, data: object) { const metadata = await Auth.request(path, 'POST', data); const fetch = async (force: boolean) => Native.call('asset_fetch', { metadata, server: Auth.server, access_token: await Auth.access(force) }); try { return await fetch(false); } catch (error: any) { if (String(error.code) !== '401') throw error; return fetch(true); } }
- static async hydrateImages() { for (const image of MobileApp.$('rich-editor').querySelectorAll<HTMLImageElement>('img[data-asset]')) { const id = image.dataset.asset!; if (!MobileApp.assetURLs.has(id)) { try { MobileApp.assetURLs.set(id, (await Native.call('asset', { id })).url); } catch { continue; } } if (image.isConnected) image.src = MobileApp.assetURLs.get(id)!; } }
+ static async hydrateImages() {
+  const cache = MobileApp.assetURLs;
+  const images = MobileApp.$('rich-editor').querySelectorAll<HTMLImageElement>('img[data-asset]');
+  const active = new Set([...images].map(image => image.dataset.asset));
+  for (const id of cache.keys()) if (!active.has(id)) cache.delete(id);
+  for (const image of images) {
+   if (cache !== MobileApp.assetURLs) return;
+   const id = image.dataset.asset!;
+   if (!image.isConnected) continue;
+   const request = cache.get(id) || Native.call('asset', { id }).then(asset => asset.url);
+   cache.set(id, request);
+   try {
+    const url = await request;
+    if (cache === MobileApp.assetURLs && cache.get(id) === request && image.isConnected && image.dataset.asset === id && image.src !== url) image.src = url;
+   } catch { if (cache.get(id) === request) cache.delete(id); }
+  }
+ }
  static scheduleDraft = () => { if (MobileApp.clearingDraft) return; MobileApp.editorDirty = true; clearTimeout(MobileApp.draftTimer); MobileApp.draftTimer = setTimeout(() => { void MobileApp.persistDraft().catch(MobileApp.error); }, 250); };
  static async persistDraft() {
   clearTimeout(MobileApp.draftTimer);
@@ -467,11 +494,17 @@ export class MobileApp {
    if (!body.querySelector('article')) body.querySelector<HTMLElement>('.empty-state')!.hidden = false;
    await MobileApp.load();
   }); };
-  for (const button of MobileApp.$('detail-content').querySelectorAll<HTMLButtonElement>('[data-resolve]')) button.onclick = () => { void MobileApp.busy(button, async () => {
-   const card = button.closest<HTMLElement>('[data-review-conflict]')!;
-   await Native.call('resolve', { id: button.dataset.resolve, choice: button.dataset.choice, base_library: card.dataset.library, base_revision: Number(card.dataset.revision), operation_id: button.dataset.operation ||= crypto.randomUUID() });
-   await MobileApp.load(); await MobileApp.sync();
-  }); };
+  const reviewBody = MobileApp.$('detail-content').querySelector<HTMLElement>('[data-review-conflicts]');
+  if (reviewBody) reviewBody.onclick = event => {
+   const button = (event.target as Element).closest<HTMLButtonElement>('[data-resolve]');
+   if (!button || button.disabled || button.hidden) return;
+   void MobileApp.busy(button, async () => {
+    Auth.assert(session);
+    const card = button.closest<HTMLElement>('[data-review-conflict]')!;
+    await Native.call('resolve', { id: button.dataset.resolve, choice: button.dataset.choice, base_library: card.dataset.library, base_revision: Number(card.dataset.revision), operation_id: button.dataset.operation ||= crypto.randomUUID() });
+    await MobileApp.load(); await MobileApp.sync();
+   });
+  };
   Modal.getOrCreateInstance(MobileApp.$('detail-modal')).show();
  }
  static showSettings() {
@@ -506,7 +539,7 @@ export class MobileApp {
     }
    })]);
    if (Auth.version === version + 1) {
-    MobileApp.pendingDeletes.clear(); MobileApp.assetURLs.clear(); MobileApp.editing = null;
+    MobileApp.pendingDeletes.clear(); MobileApp.observer?.disconnect(); MobileApp.assetURLs = new Map(); MobileApp.editing = null;
     MobileApp.state = { generation: 'signed-out', libraries: [], pending: 0, conflicts: [] };
     for (const listener of MobileApp.listeners) listener();
     MobileApp.switchScreen('snippets');
@@ -615,9 +648,11 @@ export class MobileApp {
   await MobileApp.load(); MobileApp.toast('Draft discarded');
  }
  static async finishEditorClose() {
-  if (!MobileApp.editing) return;
-  if (MobileApp.editorDirty) await MobileApp.persistDraft(); else MobileApp.editing = null;
-  MobileApp.richView?.destroy(); MobileApp.richView = null; MobileApp.selectObserver?.disconnect(); await MobileApp.load();
+  MobileApp.observer?.disconnect(); MobileApp.assetURLs = new Map();
+  const editing = MobileApp.editing;
+  if (editing && MobileApp.editorDirty) await MobileApp.persistDraft(); else MobileApp.editing = null;
+  MobileApp.richView?.destroy(); MobileApp.richView = null; MobileApp.selectObserver?.disconnect();
+  if (editing) await MobileApp.load();
  }
  static restoreLoginServer() {
   const advanced = MobileApp.$('advanced-server') as HTMLDetailsElement;

@@ -431,6 +431,27 @@ fn trash_receipt_failure_rolls_back_and_replay_republishes() {
 }
 
 #[test]
+fn a_resumable_draft_retains_its_create_receipt_after_a_lost_reply() {
+    let fixture = Fixture::new();
+    let editing = json!({"operation_id":"create-operation-one","library":fixture.library,"destination_audience":"personal"});
+    fixture.call(json!({"action":"draft","draft":{"editing":editing,"fields":{"replace":"Copy"}}})).unwrap();
+    let mut request = editing;
+    request["action"] = json!("save");
+    request["entry"] = json!(Match { replace:"Copy".into(), ..Default::default() });
+    let saved = fixture.call(request.clone()).unwrap();
+    let db = Database::open(fixture.private.path()).unwrap();
+    let key = "mobile-save-create-operation-one";
+    db.connection.execute("UPDATE meta SET value=json_set(value,'$.at',0) WHERE key=?1", [key]).unwrap();
+    assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["draft"]["editing"]["operation_id"], request["operation_id"]);
+    assert_eq!(fixture.call(request).unwrap(), saved);
+    assert_eq!(db.pending_count().unwrap(), 1);
+    assert_eq!(db.records(&fixture.library).unwrap().len(), 2);
+    fixture.call(json!({"action":"draft","draft":null})).unwrap();
+    fixture.call(json!({"action":"state"})).unwrap();
+    assert!(db.meta(key).unwrap().is_none());
+}
+
+#[test]
 fn operation_receipts_expire_after_thirty_days_but_keep_recent_idempotency() {
     let fixture = Fixture::new();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;

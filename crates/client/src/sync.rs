@@ -371,8 +371,12 @@ impl Sync {
                 }
             }
         }
-        let cursor = if !db.has_pending()? && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
-		let response=self.request(credentials,reqwest::Method::GET,&format!("sync?cursor={cursor}"),None)?;self.download_assets(credentials,&db,&response)?;db.apply_pull(&response,actor)?;
+        if last_seq > 0 {
+            let cursor = if !db.has_pending()? && db.meta("sync_protocol")? == Some(json!(6)) { db.meta("cursor")?.and_then(|value| value.as_u64()).unwrap_or(0) } else { 0 };
+            let response = self.request(credentials, reqwest::Method::GET, &format!("sync?cursor={cursor}"), None)?;
+            self.download_assets(credentials, &db, &response)?;
+            db.apply_pull(&response, actor)?;
+        }
         if let Some(identity) = usage_identity {
             loop {
                 let events = db.pending_usage(&identity)?; if events.is_empty() { break; }
@@ -618,7 +622,7 @@ mod tests {
         fresh["libraries"][0]["records"].as_array_mut().unwrap().push(json!({"id":"snippet-0000000002","trigger":"image","title":"","content":{"version":2,"type":"rich_text","markdown":format!("![](typerelay-asset:{asset})"),"assets":[asset]},"revision":1,"state":"active","position":1}));
         let listener=TcpListener::bind("127.0.0.1:0").unwrap(); let server=format!("http://{}",listener.local_addr().unwrap());
         let worker=std::thread::spawn(move||{
-            for index in 0..8 {
+            for index in 0..6 {
                 let (mut stream,_)=listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); let mut headers=Vec::new(); let mut byte=[0];
                 while !headers.ends_with(b"\r\n\r\n") {stream.read_exact(&mut byte).unwrap();headers.push(byte[0]);}
                 let headers=String::from_utf8(headers).unwrap(); let length=headers.lines().find_map(|line|line.to_lowercase().strip_prefix("content-length: ").and_then(|length|length.parse::<usize>().ok())).unwrap_or(0);let mut request = vec![0; length]; stream.read_exact(&mut request).unwrap();
@@ -659,6 +663,45 @@ mod tests {
         db.dismiss_recovery(rows[0]["id"].as_str().unwrap()).unwrap();
         assert_eq!(db.meta("last_failure").unwrap(), None);
     }
+    #[test]
+    fn idle_sync_pulls_once_and_still_uploads_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("snippets");
+        let db = Database::open(&directory).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let identity = json!({"server":server,"account":"team","user":"alice"});
+        let event = Database::usage_event("library", "snippet", false, "insert", "mobile", 3);
+        db.queue_usage(&identity, &event).unwrap();
+        let worker = std::thread::spawn(move || {
+            for (path, response) in [
+                ("GET /api/v2/sync?cursor=0 ", json!({"protocol":6,"cursor":5,"libraries":[],"statistics_identity":{"account":"team","user":"alice"}})),
+                ("POST /api/v2/statistics/events ", json!({"accepted":[event["event_id"]]})),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut headers = Vec::new();
+                let mut byte = [0];
+                while !headers.ends_with(b"\r\n\r\n") { stream.read_exact(&mut byte).unwrap(); headers.push(byte[0]); }
+                let headers = String::from_utf8(headers).unwrap();
+                assert!(headers.starts_with(path));
+                if path.starts_with("POST") {
+                    let length = headers.to_lowercase().lines().find_map(|line| line.strip_prefix("content-length: ").and_then(|value| value.parse().ok())).unwrap();
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["events"][0], event);
+                }
+                let body = response.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let sync = Sync::new(root.path().into(), directory).unwrap();
+        sync.cycle_authenticated(&mut Credentials { server, access_token:"test".into(), refresh_token:String::new(), account:None, device:None, user:None }).unwrap();
+        assert!(db.pending_usage(&identity).unwrap().is_empty());
+        worker.join().unwrap();
+        assert_eq!(db.meta("cursor").unwrap(), Some(json!(5)));
+        assert!(root.path().join("sync/status").exists());
+    }
+
     #[test]
     fn personal_offline_reconnect_preserves_conflicts_and_recovers_rejected_values() {
         for rejected in [false,true] {
@@ -758,7 +801,7 @@ mod tests {
         db.put_asset(&json!({"id":asset,"mime_type":"image/png","size":bytes.len(),"width":1,"height":1,"source_urls":[]}), &damaged, true).unwrap();
         let expected=bytes.clone(); let listener=TcpListener::bind("127.0.0.1:0").unwrap(); let server=format!("http://{}",listener.local_addr().unwrap());
         let worker=std::thread::spawn(move||{
-            for index in 0..3 {
+            for index in 0..2 {
                 let (mut stream,_)=listener.accept().unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); let mut headers=Vec::new(); let mut byte=[0];
                 while !headers.ends_with(b"\r\n\r\n") {stream.read_exact(&mut byte).unwrap();headers.push(byte[0]);}
                 let headers=String::from_utf8(headers).unwrap(); let length=headers.lines().find_map(|line|line.to_lowercase().strip_prefix("content-length: ").and_then(|length|length.parse::<usize>().ok())).unwrap_or(0);stream.read_exact(&mut vec![0;length]).unwrap();
@@ -797,7 +840,6 @@ mod tests {
                 (path.as_str(), json!({"found":false})),
                 ("GET /api/v2/sync?cursor=0 ", full),
                 (path.as_str(), json!({"found":true,"library_id":id,"library":remote})),
-                ("GET /api/v2/sync?cursor=13 ", json!({"protocol":6,"cursor":13,"libraries":[],"accessible":accessible})),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut headers = Vec::new();

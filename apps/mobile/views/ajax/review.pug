@@ -6,7 +6,7 @@ div
 			span.eyebrow TypeRelay safety
 			h2.modal-title= title
 		span
-	.modal-body
+	.modal-body(data-review-conflicts=mode === 'conflicts' ? '' : undefined)
 		if mode === 'draft'
 			article.settings-section.review-card(data-draft-preview=library._id data-draft-source=draft.editing.source_library || library._id)
 				span.eyebrow= library.name
@@ -21,27 +21,16 @@ div
 				h2 Nothing to review
 				p TypeRelay has no recovered or conflicting edits waiting for you.
 		each item, index in (items || [])
-			article.settings-section.review-card(data-review-conflict=mode === 'conflicts' ? item._id : undefined data-library=item.library data-revision=item.base_revision)
-				if mode==='conflicts'
-					if item.library_name
-						h3= item.library_name
-					each label, key in {local: 'My version', server: 'Server version'}
-						- var version = item[key]
-						span.eyebrow= label
-						h3= version ? (version.title || version.trigger || 'Untitled snippet') : 'Deleted snippet'
-						pre.review-content= version && version.content && (version.content.text || version.content.markdown) || ''
-					p(data-review-stale hidden) This library changed. Reopen Conflicts to review the latest version.
-					p(data-pending-choice="local" hidden=item.pending_choice !== 'local') Waiting to sync your version.
-					p(data-pending-choice="server" hidden=item.pending_choice !== 'server') Waiting to sync the server version.
-					button.secondary-button(type="button" data-resolve=item._id data-choice="server" hidden=!!item.pending_choice) Keep server
-					button.primary-button(type="button" data-resolve=item._id data-choice="local" hidden=!!item.pending_choice) Keep my version
-				else
+			if mode === 'conflicts'
+				include review-conflict.pug
+			else
+				article.settings-section.review-card
 					- var version = item.version
 					span.eyebrow= item.library_name || 'Recovered edit'
 					if item.reason
 						p= item.reason
 					h3= version && (version.title || version.trigger) || 'Recovered edit'
-					pre.review-content= version && version.content && (version.content.text || version.content.markdown) || 'This change cannot be restored as a snippet.'
+					pre.review-content= version && version.content && (version.content.markdown || version.content.text) || 'This change cannot be restored as a snippet.'
 					if version && version.content
 						button.primary-button.wide(type="button" data-restore=index) Restore as new snippet
 					button.secondary-button.wide(type="button" data-dismiss-recovery=item.id) Dismiss recovered edit
