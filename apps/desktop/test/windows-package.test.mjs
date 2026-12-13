@@ -49,3 +49,16 @@ test('Windows bundle embeds both tools and owns its TUI shortcut', async () => {
 	assert.match(hooks, /NSIS_HOOK_POSTINSTALL[\s\S]*CreateShortCut "\$SMPROGRAMS\\TypeRelay TUI\.lnk" "\$INSTDIR\\typerelay-tui\.exe"/);
 	assert.match(hooks, /NSIS_HOOK_PREUNINSTALL[\s\S]*Delete "\$SMPROGRAMS\\TypeRelay TUI\.lnk"/);
 });
+
+test('Windows cancels ordinary Space expansions when another key arrives before erase', async () => {
+	const source = path.join(root, 'apps/desktop/src-tauri/src');
+	const [main, platform, windows] = await Promise.all(['main.rs', 'platform.rs', 'platform_windows.rs'].map(file => fs.readFile(path.join(source, file), 'utf8')));
+	const expand = main.slice(main.indexOf('fn expand('), main.indexOf('fn insert_steps('));
+	// For ";abc Space x", the hook cancels on x before the worker leaves the 75 ms delay.
+	assert.match(windows, /if let Some\(pending\)=&self\.pending\{pending\.store\(true/);
+	assert.match(expand, /from_millis\(75\)\);\s*#\[cfg\(target_os="windows"\)\]\s*if cancelled\.load\(Ordering::SeqCst\)/);
+	assert.match(expand, /let current=\|_\|!cancelled\.load\(Ordering::SeqCst\)/);
+	assert.match(expand, /insert_step\(&target,expansion\.erase,ClipboardStep::Payload\(ClipboardPayload::text\(expansion\.text\)\),\|\|current\(false\)\)/);
+	assert.match(platform, /target\.replace_text\(erase,&payload\.plain,&guarded\)/);
+	assert.match(windows, /ensure!\(current\(\)&&self\.focused\(\)\?,"[^"]+"\);\s*if erase>0/);
+});
