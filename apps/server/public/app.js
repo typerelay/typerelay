@@ -881,7 +881,15 @@ class TypeRelay {
 	removeGroupMember(row, removed) {
 		row.querySelector('select[name="users"] option[value="' + removed.user + '"]')?.remove();
 		const group = removed.groups.find(item => item.id === row.dataset.group);
-		if (group && Number(row.dataset.revision) === group.revision - 1) row.dataset.revision = group.revision;
+		if (!group || group.revision <= Number(row.dataset.revision)) return;
+		// Advance through consecutive removals only. A gap may be an unseen group edit.
+		const pending = this.groupRevisions ??= new WeakMap();
+		if (!pending.has(row)) pending.set(row, new Set());
+		const revisions = pending.get(row);
+		revisions.add(group.revision);
+		let revision = Number(row.dataset.revision);
+		while (revisions.delete(revision + 1)) revision++;
+		row.dataset.revision = revision;
 	}
 	removeInvitation(id) {
 		document.querySelector('[data-invitation="' + id + '"]')?.remove();

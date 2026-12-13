@@ -251,12 +251,13 @@ test('a failed image download preserves successful sync time and counts only usa
 	assert.equal((await f.send('sync')).ok, true);
 	f.data.lastSync = 1000;
 	entry.revision++; entry.content.assets = [failedId];
-	library.snippets.unshift({ ...entry, id: 'ready', content: { assets: [readyId] } });
+	library.snippets.push({ ...entry, id: 'ready', content: { assets: [readyId] } });
 	f.snapshot.cursor++;
 	f.assetError = failedId;
 	assert.equal((await f.send('sync')).ok, false);
 	const failed = (await f.send('status')).value;
 	assert.equal(failed.lastSync, 1000);
+	assert.ok(f.requests.findIndex(url => url.endsWith('/' + failedId)) < f.requests.findIndex(url => url.endsWith('/' + readyId)));
 	assert.equal(failed.count, 3);
 	assert.deepEqual([...f.cache.keys()].map(key => key.split('/').at(-1)), [cachedId, readyId]);
 	assert.equal(f.data.cursor, f.snapshot.cursor);

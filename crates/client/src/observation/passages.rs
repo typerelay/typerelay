@@ -64,7 +64,14 @@ impl Store {
         self.connection.execute("DELETE FROM candidates WHERE id IN (SELECT id FROM passage_cards) AND (SELECT COUNT(*) FROM occurrences WHERE candidate=candidates.id)<?1",[settings.threshold])?;
         self.connection.execute("INSERT OR REPLACE INTO private VALUES('passage-version','1')",[])?;transaction.commit()?;Ok(())
     }
-    pub fn recover_passages(&self)->Result<()>{self.connection.execute("DELETE FROM passage_receipts WHERE committed=0",[])?;self.connection.execute("DELETE FROM passage_patterns WHERE total=0 AND NOT EXISTS(SELECT 1 FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint)",[])?;Ok(())}
+    pub fn recover_passages(&self)->Result<()>{
+        let transaction=self.connection.unchecked_transaction()?;
+        transaction.execute("DELETE FROM passage_receipts WHERE committed=0",[])?;
+        transaction.execute("DELETE FROM passage_patterns WHERE total=0 AND NOT EXISTS(SELECT 1 FROM passage_receipts r WHERE r.fingerprint=passage_patterns.fingerprint)",[])?;
+        transaction.execute("DELETE FROM private WHERE key='passage-pressure' AND (SELECT COUNT(*) FROM passage_patterns)<250000",[])?;
+        transaction.commit()?;
+        Ok(())
+    }
     pub fn discovery_status(&self)->Result<DiscoveryStatus>{let count=self.connection.query_row("SELECT COUNT(*) FROM passage_patterns",[],|r|r.get::<_,i64>(0))?;let pressure=self.connection.query_row("SELECT value='1' FROM private WHERE key='passage-pressure'",[],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false);Ok(DiscoveryStatus{fingerprints:count as u64,capacity:250_000,capacity_reached:pressure||count>=250_000})}
     pub fn begin_passage(&self,revision:PassageRevision)->Result<PassageWork>{
         // Let the analysis connection cache up to 16 MiB of SQLite pages during large revisions.
@@ -238,6 +245,12 @@ mod tests {
         let status=h.store.discovery_status().unwrap();
         assert_eq!(status.fingerprints,0);
         assert!(!status.capacity_reached);
+        let mut interrupted=h.store.begin_passage(work.revision).unwrap();
+        interrupted.limit=3;
+        assert!(matches!(h.store.advance_passage(&mut interrupted,&h.settings,h.now).unwrap(),PassageProgress::Pending));
+        assert!(h.store.discovery_status().unwrap().capacity_reached);
+        h.store.recover_passages().unwrap();
+        assert!(!h.store.discovery_status().unwrap().capacity_reached);
     }
     #[test]
     fn unrelated_revisions_skip_unchanged_patterns_but_recount_expired_receipts(){

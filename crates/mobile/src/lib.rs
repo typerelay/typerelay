@@ -259,7 +259,12 @@ impl Mobile {
                 let transaction = db.connection.unchecked_transaction()?;
                 ensure!(!db.mobile_draft_purged(request)?, "This draft was permanently deleted.");
                 if let Some(source) = request["source_library"].as_str() {
-                    ensure!(request["id"].is_null(), "A draft copy must create a new snippet.");
+                    if !request["id"].is_null() {
+                        // Only the receipt for this copy may convert it into an edit.
+                        let original = Self::text(request, "copy_operation")?;
+                        let copy = db.meta(&format!("mobile-save-{original}"))?.context("Reopen the saved copy.")?;
+                        ensure!(["library", "id", "source_library", "source_id", "record_key"].iter().all(|field| copy["baseline"][*field] == request[*field]), "Reopen the saved copy.");
+                    }
                     let source = db.library(source).context("The draft library is no longer readable.")?;
                     ensure!(source["state"] == "active" && source["permissions"]["read"] == true, "The draft library is no longer readable.");
                 }
@@ -282,7 +287,12 @@ impl Mobile {
                 let result = json!({"library": saved.id, "id": index.map(|index| saved.ids[index].clone()).unwrap_or_else(|| saved.ids.last().unwrap().clone())});
                 let record = db.record(&saved.id, Self::text(&result, "id")?)?.context("Saved snippet unavailable")?;
                 let identity = db.meta("mobile_identity")?.or(db.meta("statistics_identity")?).unwrap_or_default();
-                let baseline = json!({"id":result["id"],"library":saved.id,"revision":saved.revision,"record_revision":record["revision"],"record_key":Self::record_key(&identity, &db.library(&saved.id)?, &record)?});
+                let mut baseline = json!({"id":result["id"],"library":saved.id,"revision":saved.revision,"record_revision":record["revision"],"record_key":Self::record_key(&identity, &db.library(&saved.id)?, &record)?});
+                if request["source_library"].is_string() {
+                    baseline["source_library"] = request["source_library"].clone();
+                    baseline["source_id"] = request["source_id"].clone();
+                    baseline["copy_operation"] = json!(operation);
+                }
                 db.set_meta(&key, &json!({"signature":signature,"target":target,"baseline":baseline,"result":result,"at":Self::receipt_time()}))?;
                 transaction.commit()?;
                 result

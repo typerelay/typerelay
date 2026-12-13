@@ -702,9 +702,21 @@ fn a_downgraded_draft_can_save_a_fresh_copy_while_its_source_is_readable() {
     assert_eq!(db.pending().unwrap()[0].1["body"]["destination_audience"], "team-a");
     assert_eq!(db.records(&fixture.library).unwrap()[0]["content"]["text"], "Hello");
     assert_eq!(fixture.call(request.clone()).unwrap(), copy);
+    request["resume"] = json!(true);
+    request["entry"]["replace"] = json!("Edited after lost reply");
+    let mut retry = fixture.call(request.clone()).unwrap()["rebase"].clone();
+    assert_eq!(retry["source_library"], fixture.library);
+    retry["action"] = json!("save");
+    retry["operation_id"] = json!("edited-copy-operation");
+    retry["entry"] = request["entry"].clone();
+    retry["destination_audience"] = json!("team-a");
+    let mut invalid = retry.clone();
+    invalid["id"] = json!("snippet-one");
+    assert!(fixture.call(invalid).unwrap_err().to_string().contains("Reopen the saved copy"));
     request["operation_id"] = json!("second-copy-operation");
     db.apply(&json!({"libraries":[],"accessible":[destination],"protocol":6,"cursor":4}), None).unwrap();
     assert!(fixture.call(request).unwrap_err().to_string().contains("no longer readable"));
+    assert!(fixture.call(retry).unwrap_err().to_string().contains("no longer readable"));
     assert_eq!(fixture.call(json!({"action":"state"})).unwrap()["draft"], draft);
 }
 
@@ -839,5 +851,32 @@ fn edited_retry_after_publication_failure_targets_the_committed_record_and_check
         db.apply(&json!({"tombstones":[{"library":fixture.library,"id":saved["id"],"revision":4}]}), None).unwrap();
         assert!(db.meta("mobile_draft").unwrap().is_none());
         assert_eq!(fixture.call(json!({"action":"state","editing":editing})).unwrap()["purged_operation"], editing["operation_id"]);
+    }
+}
+
+
+#[test]
+fn copied_draft_rebase_keeps_source_until_save() {
+    for purge in [false, true] {
+        let fixture = Fixture::new();
+        let db = Database::open(fixture.private.path()).unwrap();
+        let destination = db.create("Local").unwrap();
+        let mut request = json!({"action":"save","destination_audience":"personal","operation_id":"original-copy-request","library":destination.id,"source_library":fixture.library,"source_id":"snippet-one","entry":Match{replace:"Initial copy".into(),..Default::default()}});
+        let saved = fixture.call(request.clone()).unwrap();
+        request["entry"]["replace"] = json!("Edited copy");
+        request["resume"] = json!(true);
+        let mut retry = fixture.call(request.clone()).unwrap()["rebase"].clone();
+        assert_eq!(retry["source_id"], "snippet-one");
+        retry["action"] = json!("save");
+        retry["entry"] = request["entry"].clone();
+        retry["destination_audience"] = json!("personal");
+        retry["operation_id"] = json!("edited-copy-request");
+        if purge {
+            db.apply(&json!({"tombstones":[{"library":fixture.library,"id":"snippet-one","revision":4}]}), None).unwrap();
+            assert!(fixture.call(json!({"action":"draft","draft":{"editing":retry}})).unwrap_err().to_string().contains("permanently deleted"));
+            assert!(fixture.call(retry).unwrap_err().to_string().contains("permanently deleted"));
+        } else {
+            assert_eq!(fixture.call(retry).unwrap(), saved);
+        }
     }
 }

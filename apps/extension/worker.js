@@ -92,7 +92,7 @@ async function request(path, options = {}, expectedConnection) {
 	connection.assert(version);
 	if (response.status === 401) response = await send(true);
 	connection.assert(version);
-	if (!response.ok) { if (response.status === 401) await clear(); throw new Error((await response.json().catch(() => ({}))).error || `TypeRelay request failed (${response.status})`); }
+	if (!response.ok) { if (response.status === 401) await clear(); throw Object.assign(new Error((await response.json().catch(() => ({}))).error || `TypeRelay request failed (${response.status})`), { status: response.status }); }
 	return response;
 }
 
@@ -250,13 +250,22 @@ async function sync(checkAssets = false) {
 					else unreferenced.push(key);
 				}
 				for (const key of unreferenced) await connection.write(version, () => cache.delete(key));
+				let failed;
 				for (const id of missing) {
 					if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Invalid asset ID');
 					connection.assert(version);
-					const image = await request(assetPath(id));
+					let image;
+					try { image = await request(assetPath(id)); }
+					catch (error) {
+						connection.assert(version);
+						if (error.status === 429 || error.status === 401) throw error;
+						failed ??= error;
+						continue;
+					}
 					await connection.write(version, () => cache.put(origin + assetPath(id), image));
 					available.add(id);
 				}
+				if (failed) throw failed;
 			} catch (error) {
 				if (version === connection.version) await connection.write(version, () => chrome.storage.local.set({ offlineCount: countAvailable() }));
 				throw error;
