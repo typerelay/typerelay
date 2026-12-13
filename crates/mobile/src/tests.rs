@@ -876,7 +876,16 @@ fn copied_draft_rebase_keeps_source_until_save() {
             assert!(fixture.call(json!({"action":"draft","draft":{"editing":retry}})).unwrap_err().to_string().contains("permanently deleted"));
             assert!(fixture.call(retry).unwrap_err().to_string().contains("permanently deleted"));
         } else {
+            fixture.call(json!({"action":"draft","draft":{"editing":retry}})).unwrap();
+            let key = "mobile-save-original-copy-request";
+            let mut receipt = db.meta(key).unwrap().unwrap();
+            receipt["at"] = json!(1);
+            db.set_meta(key, &receipt).unwrap();
+            Mobile::prune_receipts(&db).unwrap();
             assert_eq!(fixture.call(retry).unwrap(), saved);
+            fixture.call(json!({"action":"draft","draft":null})).unwrap();
+            Mobile::prune_receipts(&db).unwrap();
+            assert!(db.meta(key).unwrap().is_none());
         }
     }
 }

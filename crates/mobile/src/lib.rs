@@ -54,7 +54,8 @@ impl Mobile {
         let cutoff = now - 30 * 24 * 60 * 60;
         db.connection.execute("UPDATE meta SET value=json_set(value,'$.at',?1) WHERE (key LIKE 'mobile-save-%' OR key LIKE 'mobile-delete-%' OR key LIKE 'mobile-trash-%') AND json_type(value)='object' AND json_extract(value,'$.at') IS NULL", [now])?;
         db.connection.execute("DELETE FROM meta WHERE (key LIKE 'mobile-save-%' OR key LIKE 'mobile-delete-%' OR key LIKE 'mobile-trash-%') AND CAST(json_extract(value,'$.at') AS INTEGER) < ?1
-            AND key IS NOT (SELECT 'mobile-save-' || json_extract(value,'$.editing.operation_id') FROM meta WHERE key='mobile_draft')", [cutoff])?;
+            AND key IS NOT (SELECT 'mobile-save-' || json_extract(value,'$.editing.operation_id') FROM meta WHERE key='mobile_draft')
+            AND key IS NOT (SELECT 'mobile-save-' || json_extract(value,'$.editing.copy_operation') FROM meta WHERE key='mobile_draft')", [cutoff])?;
         Ok(())
     }
     fn signed_out_snapshot() -> Value { json!({"generation":"signed-out","libraries":[]}) }
