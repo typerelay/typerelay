@@ -84,7 +84,7 @@ pub fn insert_step(target: &Target, erase: usize, step: ClipboardStep, current:i
     ensure!(guarded(), "Expansion cancelled; nothing inserted");
     ensure!(target.focused()?, "Original window lost focus; nothing inserted");
     #[cfg(target_os="windows")]
-	if let Some(payload)=payload.as_ref()&&payload.cursor.is_none()&&payload.html.is_none()&&payload.rtf.is_none()&&target.replace_text(erase,&payload.plain)?{return Ok(());}
+	if let Some(payload)=payload.as_ref()&&payload.cursor.is_none()&&payload.html.is_none()&&payload.rtf.is_none()&&target.replace_text(erase,&payload.plain,&guarded)?{return Ok(());}
 	if payload.as_ref().is_some_and(|payload|payload.cursor.is_some()){ensure!(Target::input_ready().load(std::sync::atomic::Ordering::SeqCst),"Cursor positioning requires active keyboard monitoring. Restart TypeRelay or use Copy; nothing inserted");}
 	let mut clipboard=None;let cursor=payload.as_ref().and_then(|payload|payload.cursor.clone().map(|cursor|(cursor,payload.plain.clone())));
 	if let Some(payload)=payload {

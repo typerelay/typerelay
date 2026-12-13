@@ -206,7 +206,7 @@ impl Runtime {
         let epoch=platform::Target::input_epoch().load(Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(75));
         #[cfg(target_os="windows")]
-        if confirm_enter&&cancelled.load(Ordering::SeqCst){return Ok(());}
+        if cancelled.load(Ordering::SeqCst){return Ok(());}
         #[cfg(target_os="macos")]
         if deferred.cancelled(){deferred.finish(&target,true)?;return Ok(());}
         #[cfg(target_os="macos")]
@@ -219,7 +219,7 @@ impl Runtime {
         #[cfg(target_os="macos")]
         let current=|has_tab|!(confirm_enter||has_tab)||!deferred.cancelled();
         #[cfg(target_os="windows")]
-        let current=|has_tab|!(confirm_enter||has_tab)||!cancelled.load(Ordering::SeqCst);
+        let current=|_|!cancelled.load(Ordering::SeqCst);
         #[cfg(target_os="macos")]
         let mut has_tab=false;
         let result=(||->Result<()>{
