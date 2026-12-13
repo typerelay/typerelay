@@ -278,7 +278,7 @@ test('an unchanged schedule keeps its original trial and a month ending on leap 
 	assert.equal(Billing.scheduleState(account, scheduled, schedule), 'configured');
 });
 
-for (const renewal of ['future', 'active', 'during release', 'already released']) test('cancel a seat reduction with renewal ' + renewal, async t => {
+for (const renewal of ['future', 'active', 'during release', 'release webhook first', 'already released']) test('cancel a seat reduction with renewal ' + renewal, async t => {
 	t.mock.method(Billing, 'enabled', () => true);
 	t.mock.method(Date, 'now', () => 150000);
 	const account = new Account({ plan: 'team', billing: { status: 'active', price_id: 'price_team', seat_quantity: 5, stripe_customer_id: 'cus', stripe_subscription_id: 'sub' } });
@@ -293,7 +293,8 @@ for (const renewal of ['future', 'active', 'during release', 'already released']
 	t.mock.method(AccountAccess, 'write', async (_, action) => action({}));
 	t.mock.method(Account, 'updateOne', async (filter, update) => {
 		if (filter['billing.revision'] != null) assert.equal(filter['billing.revision'], account.billing.revision);
-		for (const [field, value] of Object.entries(update.$set)) account.set(field, value);
+		if (filter['billing.scheduled_change.cancel_requested']?.$ne === true && account.billing.scheduled_change?.cancel_requested) return { matchedCount: 0 };
+		for (const [field, value] of Object.entries(update.$set || {})) account.set(field, value);
 		for (const [field, value] of Object.entries(update.$inc || {})) account.set(field, account.get(field) + value);
 		return { matchedCount: 1 };
 	});
@@ -309,8 +310,14 @@ for (const renewal of ['future', 'active', 'during release', 'already released']
 	if (renewal === 'active' || renewal === 'already released') apply();
 	if (renewal === 'already released') { schedules.schedule.status = 'released'; subscription.schedule = null; }
 	schedules.release = t.mock.fn(async () => {
-		if (renewal === 'during release') apply();
+		if (renewal === 'during release' || renewal === 'release webhook first') apply();
 		subscription.schedule = null;
+		if (renewal === 'release webhook first') {
+			const object = { id: schedules.schedule.id, status: 'released' };
+			await Billing.processWebhook(account.toObject(), { type: 'subscription_schedule.released', data: { object } }, stripe);
+			assert.equal(account.billing.scheduled_change?.cancel_requested, true);
+			assert.equal(Billing.changeVersion(account), reserved);
+		}
 	});
 	const result = await Billing.cancelChange(account._id, { stripe, version: Billing.cancellationVersion(account.billing.scheduled_change) });
 	assert.equal(schedules.release.mock.callCount(), renewal === 'already released' ? 0 : 1);

@@ -909,7 +909,8 @@ export class Billing {
 			const subscription = await stripe.subscriptions.retrieve(id);
 			if (!Billing.isFreeSubscription(subscription)) await Billing.applySubscription(account, subscription, { stripe });
 		} else if (event.type.startsWith('subscription_schedule.') && ['canceled', 'aborted', 'completed', 'released'].includes(String(object.status))) {
-			await Billing.clearChange({ _id: account._id, 'billing.scheduled_change.schedule_id': object.id });
+			// Cancellation still needs the receipt and revision to reconcile the seats after release.
+			await Billing.clearChange({ _id: account._id, 'billing.scheduled_change.schedule_id': object.id, 'billing.scheduled_change.cancel_requested': { $ne: true } });
 			await Account.updateOne({ _id: account._id, 'billing.external_schedule_id': object.id }, { $unset: { 'billing.external_schedule_id': '' } });
 		}
 		return { handled: true, type: event.type, account: String(account._id) };
