@@ -123,8 +123,7 @@ export class Server {
 		Security.mount(app, authLimit, ssoLimit);
 		await PublicApi.mount(app, authLimit, tokenLimit);
 		app.post('/auth/login', authLimit, async (req, res) => {
-			const path = req.session.return_to;
-			const return_to = path && (path.startsWith('/oauth/authorize?') || path.startsWith('/integrations/authorize?') || path.startsWith('/account/delete') || Auth.recoveryPath(path) || Auth.invitationToken(path)) ? path : undefined;
+			const return_to = Security.loginContinuation(req.session.return_to);
 			await Auth.login(req.body.email, null, { origin: req.boundAccount ? Server.requestOrigin(req) : Auth.origin, account: req.boundAccount, return_to });
 			res.json({ message: 'Check your email for a sign-in link.' });
 		});

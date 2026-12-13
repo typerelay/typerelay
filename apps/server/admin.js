@@ -62,7 +62,7 @@ export class Admin {
 		router.get('/api/accounts/:id/deletion', async (req, res) => { const exists = await Account.exists({ _id: Support.id(req.params.id) }); res.json(exists ? Admin.fragment(await AdminAccounts.get(req.params.id)) : { deleted: req.params.id }); });
 		router.post('/api/accounts/:id/deletion/retry', async (req, res) => res.status(202).json(Admin.fragment(await AdminAccounts.retry(req.params.id))));
 		router.get('/account-deletions', async (req, res) => res.render('admin/deletions', { requests: await AdminAccounts.personalDeletions() }));
-		router.post('/api/account-deletions/:id/review', async (req, res) => { const request = await AdminAccounts.reviewUserDeletion(req.params.id, req.body.confirmation); await AdminSettings.audit(res.locals.adminEmail, 'user.deletion.review', req.params.id); res.json({ html: Support.render('./views/ajax/admin-deletion.pug', { request }) }); });
+		router.post('/api/account-deletions/:id/review', async (req, res) => { const request = await AdminAccounts.reviewUserDeletion(req.params.id, req.body.confirmation, res.locals.adminEmail); res.json({ html: Support.render('./views/ajax/admin-deletion.pug', { request }) }); });
 		router.get('/email-templates', async (req, res) => res.render('admin/templates', { templates: await Promise.all(Object.keys(AdminSettings.templates).map(AdminSettings.template)) }));
 		router.get('/api/email-templates/:key/form', async (req, res) => res.render('ajax/admin-template-form', { template: await AdminSettings.template(req.params.key) }));
 		router.put('/api/email-templates/:key', async (req, res) => {
@@ -82,7 +82,7 @@ export class Admin {
 		router.put('/api/settings/custom-code', async (req, res) => { const settings = await AdminSettings.saveCustomCode(req.body); await AdminSettings.audit(res.locals.adminEmail, 'settings.custom-code'); res.json({ settings }); });
 		router.get('/audit-logs', async (req, res) => res.render('admin/audit', await AdminSettings.logs(req.query)));
 		router.get('/api/audit-logs', async (req, res) => res.json(await AdminSettings.logs(req.query)));
-		router.use((error, req, res, next) => { if (req.session.admin && !['GET', 'HEAD'].includes(req.method)) AdminSettings.audit(res.locals.adminEmail || 'system-admin', `failed.${req.method.toLowerCase()}.${req.route?.path || '/admin'}`, /^[a-f0-9]{24}$/.test(req.params?.id || '') ? req.params.id : null, error.status || 500).catch(() => console.error('Admin audit failed')); next(error); });
+		router.use((error, req, res, next) => { if (req.session.admin && !['GET', 'HEAD'].includes(req.method)) AdminSettings.audit(res.locals.adminEmail || 'system-admin', `failed.${req.method.toLowerCase()}.${req.route?.path || '/admin'}`, req.route?.path.startsWith('/api/accounts/') && /^[a-f0-9]{24}$/.test(req.params?.id || '') ? req.params.id : null, error.status || 500).catch(() => console.error('Admin audit failed')); next(error); });
 		app.use('/admin', router);
 	}
 }

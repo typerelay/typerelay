@@ -16,11 +16,30 @@ export class TrialCountdown {
 		const endsAt = new Date(button.dataset.trialEndsAt);
 		const trialDays = Number(button.dataset.trialDays);
 		if (![startedAt.getTime(), endsAt.getTime(), trialDays].every(Number.isFinite)) return;
-		if (now >= endsAt) { void this.app.refreshBilling().catch(error => this.app.toast(error.message, 'error')); return; }
+		if (now >= endsAt) {
+			if (this.expiry !== +endsAt) { this.expiry = +endsAt; this.attempts = 0; }
+			// Applying billing fragments can re-enter refresh while the server still sees an active trial.
+			if (this.refreshing || this.attempts >= 3) return;
+			if (this.attempts) this.timer = setTimeout(() => this.checkExpiry(), 60000);
+			else this.checkExpiry();
+			return;
+		}
+		this.expiry = null;
 		button.textContent = TrialCountdown.text(startedAt, now, trialDays);
 		const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
 		const delay = Math.min(midnight - now, endsAt - now);
 		this.timer = setTimeout(() => this.refresh(), Math.max(1, delay + 100));
 	}
-	stop() { clearTimeout(this.timer); this.timer = null; }
+	async checkExpiry() {
+		this.timer = null;
+		this.refreshing = true;
+		this.attempts++;
+		try { await this.app.refreshBilling(); }
+		catch (error) { this.app.toast(error.message, 'error'); }
+		finally {
+			this.refreshing = false;
+			if (this.expiry && this.attempts < 3 && document.querySelector('[data-trial-countdown]')) this.timer = setTimeout(() => this.checkExpiry(), 60000);
+		}
+	}
+	stop() { clearTimeout(this.timer); this.timer = null; this.expiry = null; }
 }

@@ -22,6 +22,7 @@ for (const path of ['retry', 'cancel', 'external', 'external-cancel', 'seats', '
 	t.mock.method(AccountAccess, 'write', async (_, action) => action({}));
 	t.mock.method(Account, 'updateOne', async (_, update) => {
 		for (const [field, value] of Object.entries(update.$set)) account.set(field, value);
+		for (const [field, value] of Object.entries(update.$inc || {})) account.set(field, account.get(field) + value);
 		for (const field of Object.keys(update.$unset || {})) account.set(field, undefined);
 		return { matchedCount: 1 };
 	});
@@ -275,4 +276,48 @@ test('an unchanged schedule keeps its original trial and a month ending on leap 
 	assert.equal(Billing.scheduleState(account, scheduled, schedule), 'external');
 	delete schedule.metadata;
 	assert.equal(Billing.scheduleState(account, scheduled, schedule), 'configured');
+});
+
+for (const renewal of ['future', 'active', 'during release', 'already released']) test('cancel a seat reduction with renewal ' + renewal, async t => {
+	t.mock.method(Billing, 'enabled', () => true);
+	t.mock.method(Date, 'now', () => 150000);
+	const account = new Account({ plan: 'team', billing: { status: 'active', price_id: 'price_team', seat_quantity: 5, stripe_customer_id: 'cus', stripe_subscription_id: 'sub' } });
+	const item = { price: { id: 'price_team' }, quantity: 5, current_period_start: 100, current_period_end: 200 };
+	const subscription = { id: 'sub', customer: 'cus', status: 'active', metadata: Billing.metadata(account, 'team'), items: { data: [item] } };
+	const schedules = new StripeSchedule(subscription);
+	const stripe = { subscriptions: { retrieve: async () => subscription }, subscriptionSchedules: schedules };
+	t.mock.method(Billing, 'account', async () => account.toObject());
+	t.mock.method(Billing, 'planFromSubscription', () => 'team');
+	t.mock.method(Billing, 'configuredPrice', async () => item.price);
+	t.mock.method(Billing, 'validateChangeUsage', async () => {});
+	t.mock.method(AccountAccess, 'write', async (_, action) => action({}));
+	t.mock.method(Account, 'updateOne', async (filter, update) => {
+		if (filter['billing.revision'] != null) assert.equal(filter['billing.revision'], account.billing.revision);
+		for (const [field, value] of Object.entries(update.$set)) account.set(field, value);
+		for (const [field, value] of Object.entries(update.$inc || {})) account.set(field, account.get(field) + value);
+		return { matchedCount: 1 };
+	});
+	const version = Billing.changeVersion(account);
+	const change = version => Billing.change(account._id, { version, plan: 'team', seats: 2 }, { stripe });
+	await change(version);
+	const reserved = Billing.changeVersion(account);
+	assert.notEqual(version, reserved);
+	const apply = () => {
+		schedules.schedule.current_phase.start_date = 200;
+		Object.assign(item, { quantity: 2, current_period_start: 200, current_period_end: 300 });
+	};
+	if (renewal === 'active' || renewal === 'already released') apply();
+	if (renewal === 'already released') { schedules.schedule.status = 'released'; subscription.schedule = null; }
+	schedules.release = t.mock.fn(async () => {
+		if (renewal === 'during release') apply();
+		subscription.schedule = null;
+	});
+	const result = await Billing.cancelChange(account._id, { stripe, version: Billing.cancellationVersion(account.billing.scheduled_change) });
+	assert.equal(schedules.release.mock.callCount(), renewal === 'already released' ? 0 : 1);
+	assert.equal(result.canceled, renewal === 'future');
+	if (renewal !== 'future') assert.match(result.warning, /already applied/);
+	assert.equal(account.toObject().billing.scheduled_change, null);
+	assert.equal(account.billing.seat_quantity, renewal === 'future' ? 5 : 2);
+	await assert.rejects(change(version), { code: 'billing_changed' });
+	await assert.rejects(change(reserved), { code: 'billing_changed' });
 });

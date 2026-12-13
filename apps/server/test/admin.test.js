@@ -281,7 +281,7 @@ test('admin sign-in attempts are throttled', async () => {
 	assert.equal(status, 429);
 });
 
-test('personal deletion revokes access, waits for owned-account cleanup and erases former-team libraries and assets', async () => {
+test('personal deletion revokes access, waits for owned-account cleanup and erases former-team libraries and assets', async t => {
 	const user = await M.User.create({ email: 'delete-person@example.test', name: 'Delete Person' });
 	const owner = await M.User.create({ email: 'remaining-owner@example.test', name: 'Remaining Owner' });
 	const owned = await M.Account.create({ name: 'Owned deletion fixture' });
@@ -311,9 +311,22 @@ test('personal deletion revokes access, waits for owned-account cleanup and eras
 	await AdminAccounts.purgeUser(user._id);
 	assert.ok(await M.User.exists({ _id: user._id }), 'legacy shared contributions require review');
 	await assert.rejects(AdminAccounts.reviewUserDeletion(String(user._id), 'wrong'), /Confirm/);
-	await AdminAccounts.reviewUserDeletion(String(user._id), String(user._id));
+	const actor = randomUUID() + '@example.test';
+	const review = () => AdminAccounts.reviewUserDeletion(String(user._id), String(user._id), actor);
+	const create = t.mock.method(M.AdminAudit, 'create', async () => { throw new Error('Audit unavailable'); });
+	await assert.rejects(review(), /Audit unavailable/);
+	create.mock.restore();
+	const result = await review();
+	assert.ok(result.deletion.reviewed_at);
+	await assert.rejects(review(), { status: 409 });
 	await AdminAccounts.purgeUser(user._id);
 	assert.equal(await M.User.exists({ _id: user._id }), null);
+	const events = await M.AdminAudit.find({ actor, operation: 'user.deletion.review' }).lean();
+	assert.equal(events.length, 1);
+	assert.equal(events[0].status, 200);
+	assert.deepEqual(events[0].createdAt, result.deletion.reviewed_at);
+	assert.equal(events[0].account, undefined);
+	assert.ok(!JSON.stringify(events).includes(String(user._id)) && !JSON.stringify(events).includes(user.email));
 	const survivingClient = await M.OAuthClient.findById(client._id).lean();
 	assert.equal(String(survivingClient.account), String(other._id));
 	assert.equal(survivingClient.created_by, undefined);
