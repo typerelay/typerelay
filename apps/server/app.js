@@ -387,7 +387,7 @@ export class Server {
 		app.get('/api/v2/fragments/:type/:id', async (req, res) => {
 			if (req.params.type === 'invitation') {
 				Support.assert(Support.admin(req.ctx), 'Admin required', 403);
-				const invitation = await Ticket.findOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email').lean();
+				const invitation = await Ticket.findOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select(Team.invitationFields).lean();
 				Support.assert(invitation, 'Invitation missing', 404);
 				return res.render('ajax/invitation', { invitation });
 			}

@@ -11,7 +11,7 @@ let connected = false;
 let syncBusy = false;
 let connectBusy = false;
 let refreshSerial = 0;
-let serverLoaded = false;
+let selectedOrigin;
 const serverRegion = new ServerRegion($('#server-form'), true);
 
 $('#version').textContent = `Typerelay Extension Version ${chrome.runtime.getManifest().version}`;
@@ -34,7 +34,7 @@ async function refresh() {
 	$('#auth-error').textContent = state.authError || '';
 	$('#auth-error').hidden = !state.authError;
 	$('#server-form').hidden = state.connected || !!state.authPending;
-	if (!serverLoaded) { serverRegion.set(state.origin); serverLoaded = true; }
+	if (!selectedOrigin) { selectedOrigin = new URL(state.origin); serverRegion.set(state.origin); }
 	$('#restart-connect').hidden = state.connected || !state.authPending;
 	$('#disconnect').hidden = !state.connected;
 	$('#sync').disabled = !state.connected || syncBusy;
@@ -52,10 +52,11 @@ $('#server-form').addEventListener('submit', async event => {
 	try {
 		$('#auth-error').hidden = true;
 		const value = serverRegion.value.trim().replace(/^https:\/\//i, '');
-		const server = new URL(`https://${value}`);
+		const server = value === selectedOrigin?.host ? selectedOrigin : new URL(`https://${value}`);
 		if (!value || server.username || server.password || server.pathname !== '/' || server.search || server.hash || /[\s\\/?#@]/.test(value)) throw new Error('Enter a server hostname, without a path.');
 		if (!await chrome.permissions.request({ origins: [`${server.origin}/*`] })) throw new Error('Allow access to this server to sign in.');
 		await send({ type: 'connect', origin: server.origin });
+		selectedOrigin = server;
 		serverRegion.set(server.origin);
 		await refresh();
 	} catch (error) { $('#auth-error').textContent = error.message; $('#auth-error').hidden = false; }

@@ -70,10 +70,6 @@ export function initializeObservability(env = process.env) {
 	return { ...state };
 }
 
-export function observabilityState() {
-	return { ...state };
-}
-
 export function recordException(error) {
 	if (!state.enabled || !hyperdx || typeof hyperdx.recordException !== 'function') return false;
 	hyperdx.recordException(error instanceof Error ? error : new Error(String(error)));

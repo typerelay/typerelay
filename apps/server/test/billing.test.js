@@ -724,6 +724,10 @@ test('a failed invitation and concurrent resends share one usable seat reservati
 	});
 	await assert.rejects(Team.invite(ctx, email), /mail unavailable/);
 	assert.equal((await Billing.usage(account._id)).invitations, 0);
+	const [unconfirmed] = (await Team.list(ctx)).invitations;
+	assert.equal(unconfirmed.delivery_unconfirmed, true);
+	assert.equal(unconfirmed.data, undefined);
+	assert.match(Support.render('views/ajax/invitation.pug', { invitation: unconfirmed }), /Delivery unconfirmed · No seat reserved/);
 	const failed = assert.rejects(Team.invite(ctx, email.toUpperCase()), /delayed failure/);
 	await waiting.promise;
 	assert.equal((await Billing.usage(account._id)).invitations, 1);
@@ -731,6 +735,10 @@ test('a failed invitation and concurrent resends share one usable seat reservati
 	await failed;
 	await assert.rejects(Team.invite(ctx, email), /mail unavailable/);
 	assert.equal((await Billing.usage(account._id)).invitations, 1);
+	const [confirmed] = (await Team.list(ctx)).invitations;
+	assert.equal(String(confirmed._id), String(unconfirmed._id));
+	assert.equal(confirmed.delivery_unconfirmed, false);
+	assert.match(Support.render('views/ajax/invitation.pug', { invitation: confirmed }), /· Invited/);
 	assert.equal(new Set(tokens).size, 1);
 	assert.equal(await Ticket.countDocuments({ account: account._id, kind: 'invite' }), 1);
 	const member = await User.create({ email, name: 'Invited member' });

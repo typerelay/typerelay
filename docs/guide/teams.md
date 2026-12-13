@@ -29,7 +29,9 @@ Under **Settings → My team → Add teammate**, enter the person’s name and e
 
 For invitations that require acceptance, a signed-in owner or admin can send the email address to `POST /api/v2/team/invitations`. Repeat the request with the same address to resend. A pending invitation reserves one seat and expires after seven days. Owners and admins can revoke it under **Settings → My team**.
 
-The recipient opens the link, signs in with the invited email address, and confirms **Join this TypeRelay team?**. Acceptance uses the reserved seat. If you no longer belong to a workspace, open the invitation on the main TypeRelay site, sign in with the invited address and select **Join team**.
+If TypeRelay cannot confirm delivery, **Delivery unconfirmed** means the invitation holds no seat. You can resend or revoke it. If the email arrived, the recipient can still join while a seat is available.
+
+The recipient opens the link, signs in with the invited email address, and confirms **Join this TypeRelay team?**. Acceptance uses the reserved seat if the invitation has one. If you no longer belong to a workspace, open the invitation on the main TypeRelay site, sign in with the invited address and select **Join team**.
 
 ## Remove or change a member
 

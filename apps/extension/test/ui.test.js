@@ -97,6 +97,31 @@ test('signed-out popup opens the options page', async () => {
 	assert.equal(closed, 1);
 });
 
+test('options preserve the configured HTTP localhost but use HTTPS for a different hostname', async () => {
+	const dom = page('options');
+	const origins = [];
+	const connections = [];
+	globalThis.chrome = {
+		permissions: { request: async request => { origins.push(...request.origins); return true; } },
+		storage: { onChanged: { addListener() {} } },
+		runtime: { getManifest: () => ({ version: '1.2.0' }), sendMessage: async message => {
+			if (message.type === 'connect') connections.push(message.origin);
+			return { ok: true, value: { connected: false, origin: 'http://localhost:3000', prefix: ';' } };
+		} },
+	};
+	await import('../dist/options.js?ui=' + randomUUID());
+	await tick();
+	assert.equal(document.querySelector('#server').value, 'localhost:3000');
+	document.querySelector('#connect').click();
+	await tick();
+	document.querySelector('#server').value = 'custom.example.com';
+	document.querySelector('#connect').click();
+	await tick();
+	assert.deepEqual(connections, ['http://localhost:3000', 'https://custom.example.com']);
+	assert.deepEqual(origins, connections.map(origin => origin + '/*'));
+	dom.window.close();
+});
+
 test('options page updates account, sync and prefix controls in place', async () => {
 	page('options');
 	let state = { connected: false, authPending: false, count: 0, prefix: ';', origin: 'https://tr.n.lan' };

@@ -38,6 +38,8 @@ Four summary cards show Uses, Characters saved, Time saved, and Money saved. The
 
 CSV export contains Uses, Characters saved, Estimated minutes saved, and Estimated money saved, plus report and estimate metadata. Copies and insertions are included in Uses rather than separate export columns. Export uses the same selected scope, dates, timezone, and estimate settings. Open reports refresh counts every 30 seconds without reloading the page.
 
-Historical totals remain after deleting snippets. Unavailable records use generic labels, and former members lose access while their shared usage remains in team totals. Making a shared library private removes it from team reports. Events uploaded after access is revoked are discarded. Account deletion removes its statistics and preferences.
+If you use a snippet offline and someone moves it before you reconnect, the use counts toward the original library. TypeRelay needs the move in its sync history and you must still have access to both libraries.
+
+Historical totals remain after deleting snippets. Unavailable records use generic labels, and former members lose access while their shared usage remains in team totals. Making a shared library private hides its earlier shared usage from team reports. If you permanently delete the library, the earlier shared totals return under generic labels. Private usage stays private. Events uploaded after access is revoked are discarded. Account deletion removes its statistics and preferences.
 
 Usage records contain IDs, action/client, timestamp, character counts, and shared eligibility. They do not contain snippet text, clipboard contents, fill-in answers, or target application details.

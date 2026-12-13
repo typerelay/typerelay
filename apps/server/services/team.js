@@ -9,12 +9,13 @@ import { Billing } from './billing.js';
 import { Security } from './security.js';
 
 export class Team {
+	static invitationFields = { email: 1, expires: 1, delivery_unconfirmed: { $eq: ['$data.pending_sends', 0] } };
 	static profileFields = 'name email avatar_style last_login';
 	static async list(ctx) {
 		const members = await Member.find({ account: ctx.account }).lean();
 		const users = await User.find({ _id: { $in: members.map(member => member.user) } }).select(Team.profileFields).lean();
 		const profiles = new Map(users.map(user => [String(user._id), user]));
-		return { invitations: Support.admin(ctx) ? await Ticket.find({ account: ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email expires').lean() : [], members: members.map(member => ({ ...member, profile: profiles.get(String(member.user)) })), groups: (await Group.find({ account: ctx.account }).lean()).map(group => ({ revision: 0, ...group })) };
+		return { invitations: Support.admin(ctx) ? await Ticket.find({ account: ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select(Team.invitationFields).lean() : [], members: members.map(member => ({ ...member, profile: profiles.get(String(member.user)) })), groups: (await Group.find({ account: ctx.account }).lean()).map(group => ({ revision: 0, ...group })) };
 	}
 	static async adminWrite(ctx, action) {
 		return AccountAccess.write(ctx.account, async session => {
