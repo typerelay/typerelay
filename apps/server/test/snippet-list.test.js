@@ -776,3 +776,22 @@ test('a receipt lookup cannot silently rebase a draft on a different user’s la
 	await assert.rejects(client.snippet('entry', { title: 'Second' }, library, null), /previous save completed/);
 	assert.equal(writes, 1);
 });
+
+test('a batch of shared library changes keeps the newest overrides with one collision scan', async t => {
+	const { client, library } = await SyncFixture.create(t);
+	const updates = [];
+	for (let i = 0; i < 50; i++) {
+		const id = String(i);
+		const snippet = { id, revision: 1, trigger: 'original' };
+		const current = { ...library, _id: id, shared: true, snippets: [{ ...snippet, personal: { snippet: id, revision: 2, trigger: 'mine' + i } }] };
+		client.libraries.set(id, current);
+		updates.push({ library: { ...current, revision: 2, snippets: [snippet] }, html: '<article data-id="' + id + '"></article>' });
+	}
+	const scan = t.mock.method(client, 'applyPersonal');
+	client.request = async () => ({ updates, accessible: [...client.libraries.keys()], conflicts: [], cursor: 10, personal_abbreviations: [{ snippet: '0', revision: 3, trigger: 'mine2' }, { snippet: '1', revision: 1, trigger: 'older' }] });
+	await client.poll();
+	assert.equal(scan.mock.callCount(), 1);
+	assert.equal(client.libraries.get('1').snippets[0].effective_trigger, 'mine1');
+	assert.equal(client.libraries.get('0').snippets[0].abbreviation_collision, true);
+	assert.equal(client.libraries.get('2').snippets[0].abbreviation_collision, true);
+});

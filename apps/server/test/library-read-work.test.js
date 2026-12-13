@@ -149,6 +149,13 @@ test('incremental sync reuses the library snapshot for visible Trash entries', a
 		{ type: 'library', id: 'trashed', library: 'trashed', name: 'trashed', revision: 3, expires_at: expires, can_restore: true, can_purge: true },
 	]);
 	assert.equal(findLibraries.mock.callCount(), 1);
+	const trash = t.mock.method(Libraries, 'trash');
+	const web = await Libraries.download(ctx, 1, false, true);
+	assert.equal(trash.mock.callCount(), 0);
+	assert.deepEqual(web.accessible, result.accessible);
+	assert.equal(web.cursor, 1);
+	assert.deepEqual(web.libraries, []);
+	for (const key of ['trash', 'assets', 'purged', 'departures', 'tombstones']) assert.equal(key in web, false);
 });
 
 test('web responses omit duplicate records, keep copy data and preserve the native protocol', async t => {

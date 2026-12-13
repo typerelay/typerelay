@@ -453,7 +453,8 @@ test('web AJAX updates only affected snippets; preserves panel, filter and multi
 	assert.equal(dom.window.document.querySelector('#settings'), settings);
 	assert.ok(dom.window.document.querySelector('#members').textContent.includes('Browser teammate'));
 	assert.equal(memberForm.elements.password.value.length, 32);
-	const createdGroup = (await Fixture.json('team/groups', 'POST', { name: 'Staff', users: [String(Fixture.actor.user)] })).group;
+	const groupRequest = { operation_id: randomUUID(), name: 'Staff', users: [String(Fixture.actor.user)] };
+	const createdGroup = (await Fixture.json('team/groups', 'POST', groupRequest)).group;
 	const groupPath = 'team/groups/' + createdGroup._id;
 	const reviewed = (await Fixture.json('team')).groups.find(group => group._id === createdGroup._id);
 	assert.equal(reviewed.revision, createdGroup.revision);
@@ -462,7 +463,11 @@ test('web AJAX updates only affected snippets; preserves panel, filter and multi
 		assert.equal((await Fixture.request('/api/v2/' + groupPath, 'PATCH', stale)).status, 409);
 	}
 	assert.deepEqual((await Fixture.json('team')).groups.find(group => group._id === createdGroup._id).users, []);
+	const replay = await Fixture.json('team/groups', 'POST', groupRequest);
+	assert.equal(replay.group.revision, removed.revision);
+	assert.deepEqual(replay.group.users, []);
 	await Fixture.json(groupPath, 'PATCH', { base_revision: removed.revision, deleted: true });
+	assert.equal((await Fixture.json('team/groups', 'POST', groupRequest)).deleted, createdGroup._id);
 	const createGroup = dom.window.document.querySelector('#group-create-form');
 	await client.onClick({ target: dom.window.document.querySelector('#new-group') });
 	assert.ok(!createGroup.classList.contains('d-none'));
@@ -892,6 +897,26 @@ test('rich text, templates and binary assets sync without embedding bytes in lib
 	const rejected = await fetch(Fixture.origin + '/api/v2/sync', { headers: { Authorization: 'Bearer ' + credential.access_token, 'X-TypeRelay-Sync-Protocol': '5' } });
 	assert.equal(rejected.status, 426); assert.equal((await rejected.json()).protocol, 6);
 });
+test('web sync starts at the rendered snapshot and includes only subsequent changes', async () => {
+	const created = await Fixture.json('libraries', 'POST', { name: 'Cursor test', snippets: [] });
+	const dom = new JSDOM(await (await Fixture.request('/')).text());
+	const cursor = Number(dom.window.document.querySelector('#workspace').dataset.cursor);
+	dom.window.close();
+	assert.ok(cursor > 0);
+	const sync = async () => {
+		const response = await fetch(Fixture.origin + '/api/v2/sync?cursor=' + cursor, { headers: { Cookie: Fixture.cookie, 'X-Account-Id': Fixture.account, 'X-TypeRelay-Web': '1', 'X-TypeRelay-Personal-Abbreviations': '1' } });
+		assert.equal(response.status, 200);
+		return response.json();
+	};
+	assert.deepEqual((await sync()).updates, []);
+	const { library } = created;
+	await Fixture.json('libraries/' + library._id, 'PATCH', { base_revision: library.revision, deleted: true });
+	const changed = await sync();
+	assert.equal(changed.updates.length, 1);
+	assert.equal(changed.updates[0].library._id, library._id);
+	assert.equal(changed.updates[0].library.deleted, true);
+});
+
 test('CSRF rejects writes, logout invalidates session', async () => {
 	const response = await fetch(Fixture.origin + '/api/v2/libraries', { method: 'POST', headers: { Cookie: Fixture.cookie, 'Content-Type': 'application/json', 'X-Account-Id': Fixture.account }, body: JSON.stringify({ name: 'Blocked' }) });
 	assert.equal(response.status, 403);

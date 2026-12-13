@@ -505,6 +505,10 @@ export class Libraries {
 	static operation(ctx, operation) { return Operation.findOne({ account: ctx.account, user: ctx.user, operation, ...Libraries.live() }).lean(); }
 	static async receipt(ctx, stored, session) {
 		const result = { ...stored };
+		if (stored.group) {
+			result.group = await Support.transactionRead(Group.findOne({ _id: stored.group._id, account: ctx.account }).session(session || null).lean(), session);
+			if (!result.group) return { deleted: stored.group._id };
+		}
 		if (stored.personal_snippet) result.personal_abbreviations = await Libraries.personalState(ctx, session);
 		if (stored.library_ids) {
 			const libraries = (await Support.transactionRead(Library.find({ _id: { $in: stored.library_ids }, account: ctx.account }).session(session || null).lean(), session)).filter(library => Support.access(ctx, library).read);
@@ -994,7 +998,7 @@ export class Libraries {
 		}
 		return summary;
 	}
-	static async download(requested, since, personal = false) {
+	static async download(requested, since, personal = false, web = false) {
 		Support.assert(Number.isSafeInteger(since) && since >= 0, 'Invalid cursor');
 		let result;
 		await mongoose.connection.transaction(async session => {
@@ -1008,14 +1012,18 @@ export class Libraries {
 			const changed = new Set(changes.map(change => String(change.library)));
 			const permissions = changes.some(change => change.kind === 'membership');
 			const selected = visible.filter(library => cursor === 0 || permissions || changed.has(String(library._id)));
-			const records = await Snippet.find({ library: { $in: selected.map(library => library._id) }, state: { $ne: 'purged' } }).sort({ position: 1, id: 1 }).session(session).read('primary').lean();
+			const records = !selected.length ? [] : await Snippet.find({ library: { $in: selected.map(library => library._id) }, state: { $ne: 'purged' } }).sort({ position: 1, id: 1 }).session(session).read('primary').lean();
 			const grouped = Map.groupBy(records, record => String(record.library));
 			const libraries = await Promise.all(selected.map(async library => Libraries.view(ctx, await Libraries.hydrate(library, session, grouped.get(String(library._id)) || []))));
+			const conflictQuery = Conflict.find({ account: ctx.account, resolved: false, library: { $in: visible.filter(library => Support.access(ctx, library).edit).map(library => library._id) } }).lean();
+			if (web) conflictQuery.select('_id library');
+			const conflicts = await Support.transactionRead(conflictQuery, session);
+			result = { ...(personal ? { personal_abbreviations: await Libraries.personalState(ctx, session, visible), capabilities: { personal_abbreviations: 1 } } : {}), protocol: 6, resync, cursor: account.sequence, accessible: visible.map(library => String(library._id)), libraries, conflicts };
+			if (web) return;
 			const purges = cursor === 0 ? {} : { purge_sequence: { $gt: cursor, $lte: account.sequence } };
 			// Every purge writes a change, so an incremental sync without changes has no tombstones to send.
 			const quiet = cursor > 0 && !changes.length;
 			const tombstones = quiet ? [] : await Snippet.find({ account: ctx.account, library: { $in: visible.map(row => row._id) }, state: 'purged', ...purges }).select('library id revision state').session(session).read('primary').lean();
-			const conflicts = await Conflict.find({ account: ctx.account, resolved: false, library: { $in: visible.filter(library => Support.access(ctx, library).edit).map(library => library._id) } }).session(session).read('primary').lean();
 			const purged = quiet ? [] : (await Library.find({ account: ctx.account, state: 'purged', purge_readers: ctx.user, ...purges }).select('_id').session(session).read('primary').lean()).map(row => String(row._id));
 			const visibleIds = new Set(visible.map(library => String(library._id)));
 			const candidates = changes.filter(change => visibleIds.has(String(change.library))).flatMap(change => (change.departures || []).map(id => ({ library: String(change.library), id })));
@@ -1033,7 +1041,7 @@ export class Libraries {
 				if (bindings.length) metadata.library_source_urls = Object.fromEntries(bindings);
 				return metadata;
 			}) : [];
-			result = { ...(personal ? { personal_abbreviations: await Libraries.personalState(ctx, session, visible), capabilities: { personal_abbreviations: 1 } } : {}), protocol: 6, resync, departures, purged, cursor: account.sequence, accessible: visible.map(library => String(library._id)), libraries, assets, tombstones, conflicts, trash: await Libraries.trash(ctx, session, all) };
+			Object.assign(result, { departures, purged, assets, tombstones, trash: await Libraries.trash(ctx, session, all) });
 		}, { readConcern: { level: 'snapshot' } });
 		return result;
 	}

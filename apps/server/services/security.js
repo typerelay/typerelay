@@ -218,10 +218,12 @@ export class Security {
 		if (revision !== undefined && revision !== null) Support.assert(Security.ssoActive(account) && revision === account.sso.revision, 'SSO configuration changed; sign in again', 401);
 		else if (Security.ssoActive(account) && account.sso.enforce) throw new Fault(403, 'Sign in with SSO to access this account', 'sso_required', { login_url: Security.ssoUrls(account).login, recovery_url: Security.ssoUrls(account).recovery });
 	}
-	static async context(req, id) {
+	static async context(req, id, session) {
 		if (req.session.sso) Support.assert(req.session.sso.account === String(id), 'SSO sessions can only access their account', 403);
-		const ctx = await Support.context(req.session.user, id);
-		Security.checkSso(await Billing.account(id), req.session.sso?.revision);
+		const ctx = await Support.context(req.session.user, id, session);
+		const account = await Billing.account(id, session);
+		Security.checkSso(account, req.session.sso?.revision);
+		if (session) ctx.syncCursor = account.sequence;
 		return { ...ctx, ...(req.session.sso ? { sso_revision: req.session.sso.revision } : {}) };
 	}
 	static async credential(ctx, credential) { Support.assert(await User.exists({ _id: ctx.user, 'deletion.requested_at': null }), 'Account deletion requested', 401); Security.checkSso(await Billing.account(ctx.account), credential.sso_revision); return ctx; }

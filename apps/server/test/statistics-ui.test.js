@@ -172,6 +172,8 @@ test('malformed usage data cannot block other events or remove another user’s 
 	const storage = dom.window.localStorage;
 	statistics.queuePrefix = () => 'me:';
 	storage.setItem('me:broken', '{');
+	storage.setItem('me:object', '{"event_id":{"toString":"broken"}}');
+	storage.setItem('me:123', '{"event_id":123}');
 	storage.setItem('me:other', '{"event_id":"good"}');
 	storage.setItem('me:good', '{"event_id":"good"}');
 	storage.setItem('someone:broken', '{');
@@ -182,4 +184,23 @@ test('malformed usage data cannot block other events or remove another user’s 
 	};
 	await statistics.flush();
 	assert.deepEqual(Object.keys(storage), ['someone:broken']);
+});
+
+test('changing dates during a scope request keeps the displayed scope and settings consistent', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const pending = Promise.withResolvers();
+	statistics.client.request = () => pending.promise;
+	statistics.report = Fixture.report();
+	statistics.preferences.inert = true;
+	const { scope, range } = statistics.filters.elements;
+	scope.value = 'team';
+	const load = statistics.submit(statistics.filters, scope);
+	range.value = '7';
+	pending.resolve({ ...Fixture.report(), scope: 'team' });
+	await load;
+	assert.equal(scope.value, statistics.report.scope);
+	assert.equal(scope.value, 'personal');
+	assert.equal(statistics.preferences.inert, false);
+	assert.equal(range.value, '7');
 });

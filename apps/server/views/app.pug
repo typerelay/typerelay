@@ -1,6 +1,6 @@
 extends layout
 block content
-	#workspace(data-account=account._id data-user=ctx.user data-managani-feature="workspace" data-managani-section="workspace" data-managani-label="Workspace")
+	#workspace(data-cursor=ctx.syncCursor data-account=account._id data-user=ctx.user data-managani-feature="workspace" data-managani-section="workspace" data-managani-label="Workspace")
 		if profile.email_confirm_by
 			- const deadline = profile.email_confirmation_retained ? null : new Date(profile.email_confirm_by)
 			- const expired = deadline && deadline <= new Date()

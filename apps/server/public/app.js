@@ -18,7 +18,7 @@ class TypeRelay {
 	selected = document.querySelector('[data-editor]')?.dataset.editor || null;
 	selectedSnippets = new Set();
 	selectionAnchor = null;
-	cursor = 0;
+	cursor = Number(document.querySelector('#workspace')?.dataset.cursor || 0);
 	polling = false;
 	trashItems = [];
 	searchVersion = 0;
@@ -236,10 +236,11 @@ class TypeRelay {
 		for (const snippet of library.snippets || []) snippet.replace ??= snippet.content?.markdown ?? snippet.content?.text;
 		this.libraries.set(library._id, library);
 	}
-	applyPersonal(overrides, sequence) {
+	applyPersonal(overrides, sequence, retained = []) {
 		if (sequence < (this.personalSequence || 0)) return;
 		this.personalSequence = sequence ?? this.personalSequence;
 		const personal = new Map(overrides.map(row => [row.snippet, row]));
+		for (const row of retained) if (row.revision > (personal.get(row.snippet)?.revision || 0)) personal.set(row.snippet, row);
 		const counts = new Map();
 		const changes = [];
 		for (const library of this.libraries.values()) for (const snippet of library.snippets) {
@@ -261,12 +262,13 @@ class TypeRelay {
 		}
 		return changed;
 	}
-	keepNewerOverrides(previous, library) {
+	keepNewerOverrides(previous, library, retained) {
 		if (!previous?.shared || !library.shared) return;
 		// A personal edit does not advance the shared library or snippet revision.
 		const revisions = new Map(library.snippets.map(row => [row.id, row.personal?.revision || 0]));
-		const newer = previous.snippets.filter(row => row.personal?.revision > revisions.get(row.id));
-		if (newer.length) this.applyPersonal(newer.map(row => row.personal));
+		const newer = previous.snippets.filter(row => row.personal?.revision > revisions.get(row.id)).map(row => row.personal);
+		if (retained) for (const row of newer) retained.push(row);
+		else if (newer.length) this.applyPersonal(newer);
 	}
 	updateAbbreviation(node, snippet) {
 		const trigger = snippet.effective_trigger ?? snippet.trigger;
@@ -283,7 +285,7 @@ class TypeRelay {
 		node.querySelector('[data-collision]').hidden = !snippet.abbreviation_collision;
 		node.querySelector('[data-personal-conflict]').hidden = !snippet.personal?.conflicts?.length;
 	}
-	async apply(result, accessConfirmed = false, deferSearch = false) {
+	async apply(result, accessConfirmed = false, deferSearch = false, retained) {
 		const personalChanged = result.personal_abbreviations && this.applyPersonal(result.personal_abbreviations, result.personal_sequence);
 		if (result.purged) for (const id of result.purged) {
 			const previous = this.libraries.get(id);
@@ -346,7 +348,7 @@ class TypeRelay {
 				before = node;
 			}
 		}
-		this.keepNewerOverrides(prior, library);
+		this.keepNewerOverrides(prior, library, retained);
 		const node = document.querySelector('[data-id="' + library._id + '"]');
 		node?.classList.toggle('active-library', this.selected === library._id);
 		node?.setAttribute('aria-pressed', String(this.selected === library._id));
@@ -842,7 +844,10 @@ class TypeRelay {
 				const result = await this.request('team/members', 'POST', { name: data.get('name'), email: data.get('email'), password: data.get('password'), send_welcome_email: data.has('send_welcome_email') });
 				this.update('[data-member="' + result.member._id + '"]', '#members', result.html);
 				const option = this.fragment(result.option_html);
-				for (const list of document.querySelectorAll('[data-group-form] select[name="users"]')) if (!list.querySelector('option[value="' + option.value + '"]')) list.append(option.cloneNode(true));
+				this.updateGroupMembers(row => {
+					const list = row.querySelector('select[name="users"]');
+					if (list && !list.querySelector('option[value="' + option.value + '"]')) list.append(option.cloneNode(true));
+				});
 				for (const id of result.revoked_invitations || []) this.removeInvitation(id);
 				const warnings = [];
 				if (result.welcome_email_failed) warnings.push('Could not send the welcome email.');
@@ -858,14 +863,19 @@ class TypeRelay {
 				const operations = this.groupOperations ??= new WeakMap();
 				let operation = operations.get(form);
 				if (operation?.fingerprint !== fingerprint) operations.set(form, operation = { fingerprint, id: crypto.randomUUID() });
-				const removals = [];
-				(this.pendingGroups ??= new Set()).add(removals);
+				const changes = [];
+				(this.pendingGroups ??= new Set()).add(changes);
 				try {
 					const result = await this.request('team/groups' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', { ...body, operation_id: operation.id });
+					operations.delete(form);
+					if (result.deleted) {
+						document.querySelector('[data-group="' + result.deleted + '"]')?.remove();
+						this.toast('This group was deleted.', 'warning');
+						return;
+					}
 					const row = this.update('[data-group="' + result.group._id + '"]', '#groups', result.html);
-					for (const removed of removals) this.removeGroupMember(row, removed);
-				} finally { this.pendingGroups.delete(removals); }
-				operations.delete(form);
+					for (const change of changes) change(row);
+				} finally { this.pendingGroups.delete(changes); }
 				if (!id) { form.reset(); form.classList.add('d-none'); }
 				this.toast('Group saved');
 			}
@@ -877,6 +887,10 @@ class TypeRelay {
 			}
 		} catch (error) { const warning = form.querySelector('#import-error'); if (warning) { warning.textContent = error.message; warning.hidden = false; warning.scrollIntoView?.({ block: 'nearest' }); } this.toast(error.message, 'error'); }
 		finally { if (record) { this.submitting = false; modal.inert = false; } if (credentialForm || groupForm) this.settingsPending--; if (form.id === 'profile-form') this.profileSaving = false; if (addingMember || groupForm) form.inert = false; if (button) button.disabled = addingMember && !form.elements.password.value; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
+	}
+	updateGroupMembers(change) {
+		for (const changes of this.pendingGroups || []) changes.push(change);
+		for (const row of document.querySelectorAll('[data-group], #group-create-form')) change(row);
 	}
 	removeGroupMember(row, removed) {
 		row.querySelector('select[name="users"] option[value="' + removed.user + '"]')?.remove();
@@ -1115,9 +1129,16 @@ class TypeRelay {
 		});
 		if ('addSnippet' in data || data.editSnippet) return this.editSnippet(library, data.editSnippet);
 		if (data.deleteSnippet && await this.confirm('Move this snippet to Trash?')) return this.snippet(data.deleteSnippet, null, library);
-		if (data.deleteLibrary && await this.confirm('Move this library and its active snippets to Trash?')) {
-			await this.apply(await this.request('libraries/' + data.deleteLibrary, 'PATCH', { base_revision: Number(data.revision), deleted: true }));
-			return bootstrap.Modal.getInstance(document.querySelector('#form-modal')).hide();
+		if (data.deleteLibrary) {
+			if (button.disabled) return;
+			const version = this.formVersion;
+			button.disabled = true;
+			try {
+				if (!await this.confirm('Move this library and its active snippets to Trash?') || version !== this.formVersion || !button.isConnected) return;
+				await this.apply(await this.request('libraries/' + data.deleteLibrary, 'PATCH', { base_revision: Number(data.revision), deleted: true }));
+				if (version === this.formVersion && button.isConnected) bootstrap.Modal.getInstance(button.closest('#form-modal'))?.hide();
+			} finally { button.disabled = false; }
+			return;
 		}
 		if (button.id === 'preview') {
 			const field = document.querySelector('#yaml'), yaml = field.value, input = document.querySelector('#yaml-file'), file = input.files[0], version = this.formVersion;
@@ -1136,10 +1157,7 @@ class TypeRelay {
 			const { removed } = await this.request('team/members/' + id, 'PATCH', data.role ? { role: data.next } : {});
 			if (data.removeMember) {
 				document.querySelector(selector)?.remove();
-				if (removed) {
-					for (const removals of this.pendingGroups || []) removals.push(removed);
-					for (const row of document.querySelectorAll('[data-group], #group-create-form')) this.removeGroupMember(row, removed);
-				}
+				if (removed) this.updateGroupMembers(row => this.removeGroupMember(row, removed));
 			} else if (document.querySelector(selector)) {
 				try {
 					const html = await this.request('fragments/member/' + id, 'GET', null, true);
@@ -1175,13 +1193,22 @@ class TypeRelay {
 			(this.revoked ??= new Set()).add(id);
 			await this.apply({ library: { ...prior, deleted: true } }, false, true);
 		}
-		for (const update of result.updates ?? result.libraries.map(library => ({ library }))) {
-			const { library } = update;
-			if (library.state !== 'active') { await this.apply({ library }, false, true); continue; }
-			const prior = this.libraries.get(library._id);
-			if (prior && (prior.revision > library.revision || (prior.revision === library.revision && this.samePermissions(prior, library)))) continue;
-			const detail = update.html ? update : await this.request('library-view/' + library._id);
-			await this.apply(detail, accessible.has(library._id), true);
+		const retained = [];
+		let personalChanged, complete = false;
+		try {
+			for (const update of result.updates ?? result.libraries.map(library => ({ library }))) {
+				const { library } = update;
+				if (library.state !== 'active') { await this.apply({ library }, false, true); continue; }
+				const prior = this.libraries.get(library._id);
+				if (prior && (prior.revision > library.revision || (prior.revision === library.revision && this.samePermissions(prior, library)))) continue;
+				const detail = update.html ? update : await this.request('library-view/' + library._id);
+				await this.apply(detail, accessible.has(library._id), true, retained);
+			}
+			complete = true;
+		} finally {
+			// Reconcile once, even if a later fragment fails after some libraries were replaced.
+			const fresh = complete && result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence);
+			if (fresh || retained.length) personalChanged = this.applyPersonal(fresh ? result.personal_abbreviations : [], fresh ? result.cursor : undefined, retained);
 		}
 		const conflicts = new Set(result.conflicts.map(conflict => conflict._id));
 		document.querySelectorAll('[data-conflict]').forEach(node => { if (!conflicts.has(node.dataset.conflict)) node.remove(); });
@@ -1192,7 +1219,6 @@ class TypeRelay {
 			if (!this.revoked?.has(conflict.library)) this.update(selector, '#conflicts', html);
 		}
 		if (document.querySelector('#trash')?.classList.contains('show')) await this.loadTrash();
-		const personalChanged = result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence) && this.applyPersonal(result.personal_abbreviations, result.cursor);
 		this.cursor = result.cursor;
 		if (personalChanged || this.searchDirty) await this.refreshSearch();
 		} finally { this.polling = false; }

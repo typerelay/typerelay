@@ -191,3 +191,64 @@ test('a delayed group save cannot restore a removed option or roll back its revi
 	assert.equal(document.querySelector('[data-group]').dataset.revision, '5');
 	assert.equal(document.querySelector('option[value=user], option[value=other]'), null);
 });
+
+test('a late library deletion applies once and leaves a replacement editor open', async t => {
+	const { client, document } = await Fixture.open(t, '<div id="form-modal"><button data-delete-library="one" data-revision="3"></button></div>');
+	const target = document.querySelector('button');
+	const pending = Promise.withResolvers();
+	const started = Promise.withResolvers();
+	const applied = [];
+	client.confirm = async () => true;
+	client.request = () => { started.resolve(); return pending.promise; };
+	client.apply = async result => applied.push(result);
+	document.defaultView.bootstrap = { Modal: { getInstance: () => ({ hide: () => assert.fail('closed another form') }) } };
+	client.formVersion = 1;
+	const deletion = client.onClick({ target });
+	await started.promise;
+	assert.equal(target.disabled, true);
+	client.formVersion++;
+	target.replaceWith(document.createElement('textarea'));
+	pending.resolve({ library: { _id: 'one', deleted: true } });
+	await deletion;
+	assert.equal(applied.length, 1);
+	assert.equal(applied[0].library.deleted, true);
+});
+
+test('a delayed group save keeps a teammate added during the request', async t => {
+	const group = { _id: 'group', name: 'Sales', revision: 2, users: [] };
+	const markup = pug.renderFile('./views/ajax/group.pug', { group, team: { members: [] }, ctx: { role: 'owner' } });
+	const { client, document } = await Fixture.open(t, '<ul id="groups">' + markup + '</ul><div id="members"></div>');
+	const form = document.createElement('form');
+	form.id = 'team-member-form';
+	document.body.append(form);
+	const pending = Promise.withResolvers();
+	client.refreshBilling = async () => {};
+	client.rotateTeamPassword = () => {};
+	client.request = async path => path === 'team/groups/group' ? pending.promise : { member: { _id: 'new' }, html: '<div data-member="new"></div>', option_html: '<option value="user">New</option>' };
+	const save = client.onSubmit({ target: document.querySelector('[data-group-form]'), preventDefault() {} });
+	await client.onSubmit({ target: form, preventDefault() {} });
+	assert.ok(document.querySelector('option[value="user"]'));
+	pending.resolve({ group, html: markup });
+	await save;
+	assert.equal(document.querySelectorAll('option[value="user"]').length, 1);
+});
+
+test('a replay of a subsequently deleted group removes only its own row', async t => {
+	const group = { _id: 'group', name: 'Sales', revision: 2, users: [] };
+	const markup = pug.renderFile('./views/ajax/group.pug', { group, team: { members: [] }, ctx: { role: 'owner' } });
+	const { client, document, toasts } = await Fixture.open(t, '<ul id="groups">' + markup + '<li data-group="other"></li></ul>');
+	client.request = async () => ({ deleted: 'group' });
+	await client.onSubmit({ target: document.querySelector('[data-group-form]'), preventDefault() {} });
+	assert.equal(document.querySelector('[data-group="group"]'), null);
+	assert.ok(document.querySelector('[data-group="other"]'));
+	assert.equal(toasts[0][1], 'warning');
+});
+
+test('the first poll uses the cursor from the rendered workspace and still requests changes', async t => {
+	const { client } = await Fixture.open(t, '<div id="workspace" data-cursor="45"></div>');
+	const paths = [];
+	client.request = async path => { paths.push(path); return { updates: [], conflicts: [], accessible: [], cursor: 46 }; };
+	await client.poll();
+	assert.deepEqual(paths, ['sync?cursor=45']);
+	assert.equal(client.cursor, 46);
+});

@@ -198,7 +198,11 @@ export class Server {
 			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount && !req.query.account ? accounts[0] : null);
 			if (!account && req.query.invite && !req.boundAccount && !req.session.sso) return res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).render('team-invite', { token: Support.text(req.query.invite, 256), operation: Support.token() });
 			Support.assert(account, 'Account access denied', 403);
-			const ctx = await Security.context(req, String(account._id));
+			// The initial cursor must describe exactly the libraries and permissions on this page.
+			const { ctx, libraries } = await mongoose.connection.transaction(async session => {
+				const ctx = await Security.context(req, String(account._id), session);
+				return { ctx, libraries: await Libraries.list(ctx, session) };
+			}, { readConcern: { level: 'snapshot' } });
 			req.ctx = ctx;
 			res.locals.whiteLabel = WhiteLabel.public(account);
 			const usage = await Billing.usage(account._id);
@@ -208,7 +212,7 @@ export class Server {
 			await AdminSettings.application(req, res, profile, ctx);
 			const whiteLabelSettings = Support.admin(ctx) ? WhiteLabel.domainSettings(account) : WhiteLabel.serialize(account);
 			for (const record of accounts) delete record.white_label?.claim_token;
-			res.render('app', { productUpdatesEnabled: ProductUpdates.eligible(req), news: req.path === '/news', product_updates: req.path === '/news' ? await ProductUpdates.listProductUpdates() : null, importFormats: Libraries.importFormats, accounts, account, ctx, libraries: await Libraries.list(ctx), webLibrary: Server.webLibrary, team: await Team.list(ctx), profile, avatarStyles, ...Billing.locals(account, ctx, usage), whiteLabelSettings });
+			res.render('app', { productUpdatesEnabled: ProductUpdates.eligible(req), news: req.path === '/news', product_updates: req.path === '/news' ? await ProductUpdates.listProductUpdates() : null, importFormats: Libraries.importFormats, accounts, account, ctx, libraries, webLibrary: Server.webLibrary, team: await Team.list(ctx), profile, avatarStyles, ...Billing.locals(account, ctx, usage), whiteLabelSettings });
 		});
 		app.get('/snippet-assets/:account/:id', async (req, res) => { const ctx = await Security.context(req, req.params.account); const asset = await Assets.get(ctx, req.params.id, true); res.set({ 'Content-Type': asset.mime_type, 'Content-Length': String(asset.size), ETag: `"${asset.id}"`, 'Cache-Control': 'private, max-age=31536000, immutable' }).send(asset.data); });
 		app.use('/api/v1', (req, res) => res.status(426).json({ error: 'Upgrade TypeRelay: rich text requires sync protocol 6', protocol: 6 }));
@@ -348,12 +352,13 @@ export class Server {
 			res.json(result);
 		});
 		app.get('/api/v2/sync', async (req, res) => {
-			const result = await Libraries.download(req.ctx, Number(req.query.cursor || 0), req.headers['x-typerelay-personal-abbreviations'] === '1');
+			const web = req.headers['x-typerelay-web'] === '1';
+			const result = await Libraries.download(req.ctx, Number(req.query.cursor || 0), req.headers['x-typerelay-personal-abbreviations'] === '1', web);
 			Libraries.assertTabCompatibility(req.ctx, result);
-			if (req.headers['x-typerelay-web'] === '1') {
+			if (web) {
 				const { accessible, cursor, personal_abbreviations, conflicts, libraries } = result;
 				const updates = libraries.map(library => library.deleted ? { library: { _id: library._id, revision: library.revision, deleted: true } } : Server.presentation(library, true));
-				return res.json({ accessible, cursor, personal_abbreviations, updates, conflicts: conflicts.map(({ _id, library }) => ({ _id, library })) });
+				return res.json({ accessible, cursor, personal_abbreviations, updates, conflicts });
 			}
 			res.json({ ...result, statistics_identity: { account: req.ctx.account, user: req.ctx.user, device: req.ctx.device || null } });
 		});
@@ -368,8 +373,14 @@ export class Server {
 		app.delete('/api/v2/team/invitations/:id', async (req, res) => { await Team.adminWrite(req.ctx, session => Ticket.deleteOne({ _id: Support.id(req.params.id), account: req.ctx.account, kind: 'invite' }, { session })); res.json({ deleted: req.params.id }); });
 		app.post('/api/v2/team/accept', async (req, res) => { Support.assert(req.ctx.sso_revision == null, 'Sign in with password, Magic Link or passkey to accept account invitations', 403); res.json(await Libraries.mutateV2(req, (ctx, session) => Team.accept(ctx, req.body.token, session))); });
 		app.patch('/api/v2/team/members/:id', async (req, res) => res.json(await Libraries.mutateV2(req, (ctx, session) => Team.member(ctx, req.params.id, req.body, session))));
-		app.post('/api/v2/team/groups', async (req, res) => { const result = await Libraries.mutateV2(req, (ctx, session) => Team.group(ctx, null, req.body, session)); const team = await Team.list(req.ctx); res.json({ ...result, html: Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }) }); });
-		app.patch('/api/v2/team/groups/:id', async (req, res) => { const result = await Libraries.mutateV2(req, (ctx, session) => Team.group(ctx, req.params.id, req.body, session)); if (result.group) { const team = await Team.list(req.ctx); result.html = Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }); } res.json(result); });
+		const saveGroup = async (req, res) => {
+			const result = await Libraries.mutateV2(req, (ctx, session) => Team.group(ctx, req.params.id || null, req.body, session));
+			if (!result.group) return res.json(result);
+			const team = await Team.list(req.ctx);
+			res.json({ ...result, html: Support.render('./views/ajax/group.pug', { group: result.group, team, ctx: req.ctx }) });
+		};
+		app.post('/api/v2/team/groups', saveGroup);
+		app.patch('/api/v2/team/groups/:id', saveGroup);
 		app.delete('/api/v2/connection', async (req, res) => { Support.assert(req.ctx.device, 'Device authentication required', 401); await Device.updateOne({ _id: req.ctx.device, user: req.ctx.user, account: req.ctx.account }, { $set: { revoked: true } }); res.json({ disconnected: true }); });
 		app.get('/api/v2/devices', async (req, res) => {
 			const devices = await Device.find({ account: req.ctx.account, user: req.ctx.user, revoked: false }).select('_id name client_type os createdAt last_active').lean();
