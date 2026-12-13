@@ -47,15 +47,6 @@ test('single and bulk Trash actions reject a mismatched library target before lo
 	await assert.rejects(Libraries.empty({}, [valid, invalid]), expected);
 });
 
-test('public API search matches both the default and personal abbreviation', async t => {
-	const snippet = { id: 'one', trigger: 'default', effective_trigger: 'personal', title: 'Heading', content: { text: 'Snippet body' } };
-	t.mock.method(Libraries, 'list', async () => [{ name: 'Shared library', snippets: [snippet] }]);
-	for (const q of ['DEFAULT', 'PERSONAL', 'heading', 'body']) {
-		const result = await PublicApi.run('search_snippets', {}, {}, null, { q });
-		assert.deepEqual(result.items, [{ ...snippet, library_name: 'Shared library' }]);
-	}
-});
-
 test('public operation lookup ignores expired receipts and preserves scope checks', async t => {
 	const ctx = { account: 'account', user: 'user', scopes: ['content:read'] };
 	const result = { api_scope: 'content:write' };

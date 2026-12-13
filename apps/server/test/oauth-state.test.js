@@ -20,8 +20,8 @@ class StateFixture {
 }
 before(async () => {
 	mock.method(OAuthClient, 'findOne', query => ({ lean: async () => query.client_id === StateFixture.client.client_id ? StateFixture.client : null }));
-	mock.method(Member, 'find', () => ({ lean: async () => [{ account: 'account' }] }));
-	mock.method(Account, 'find', () => ({ lean: async () => [{ _id: 'account', name: 'Synthetic account' }] }));
+	mock.method(Member, 'find', () => ({ lean: async () => [{ account: 'account', role: 'owner' }] }));
+	mock.method(Account, 'find', () => ({ select: () => ({ lean: async () => [{ _id: 'account', name: 'Synthetic account' }] }) }));
 	mock.method(User, 'findById', () => ({ lean: async () => ({ _id: 'user' }) }));
 	mock.method(User, 'updateOne', async () => ({ matchedCount: 1, modifiedCount: 1 }));
 	mock.method(User, 'exists', async () => null);
@@ -66,4 +66,15 @@ test('integration state bounds reject invalid types, duplicate parameters and ov
 test('long state does not bypass integration PKCE, redirect, resource or first-party state policy', async () => {
 	for (const [fields, message] of [[{ code_challenge_method: 'plain' }, /S256 PKCE/], [{ code_challenge: 'short' }, /S256 PKCE/], [{ redirect_uri: 'https://unregistered.example/callback' }, /Unregistered client or redirect/], [{ resource: 'https://other.example/mcp' }, /Invalid resource/]]) await assert.rejects(Auth.integrationRequest({ ...StateFixture.request(), ...fields }), message);
 	await assert.rejects(Auth.authorize('user', { ...StateFixture.request(), client_id: 'typerelay-desktop', redirect_uri: 'http://127.0.0.1:34000/callback' }), /Invalid state/);
+});
+
+test('integration consent excludes inactive, deleting and over-capacity accounts', async t => {
+	StateFixture.session = { user: 'user' };
+	const accounts = [{ _id: 'inactive', is_active: false }, { _id: 'deleting', deletion: { requested_at: new Date() } }, { _id: 'over' }];
+	t.mock.method(Member, 'find', () => ({ lean: async () => accounts.map(row => ({ account: row._id, role: 'member' })) }));
+	t.mock.method(Account, 'find', () => ({ select: () => ({ lean: async () => accounts }) }));
+	t.mock.method(Billing, 'memberAllowed', async (_, member) => member.account !== 'over');
+	const response = await StateFixture.get(StateFixture.request());
+	assert.equal(response.status, 403);
+	assert.match((await response.json()).error, /API and MCP access/);
 });

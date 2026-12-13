@@ -240,6 +240,13 @@ test('metadata pagination applies library sharing before taking the page', async
 	const last = await PublicApi.run('list_libraries', ctx, {}, {}, { limit: 2, cursor: first.next_cursor });
 	assert.deepEqual(last.items.map(row => row.name), ['group']);
 	assert.equal(last.next_cursor, null);
+	await mongoose.models.Snippet.insertMany(libraries.map(library => ({ account, library: library._id, id: library.name, state: 'active', revision: 1, content: { type: 'plain_text', version: 1, text: 'Searchable' } })));
+	const found = await PublicApi.run('search_snippets', ctx, {}, {}, { q: 'searchable', limit: 2 });
+	assert.deepEqual(found.items.map(item => item.library_name), ['direct', 'group']);
+	assert.equal(found.next_cursor, 'group');
+	const remaining = await PublicApi.run('search_snippets', ctx, {}, {}, { q: 'searchable', cursor: found.next_cursor, limit: 2 });
+	assert.deepEqual(remaining.items.map(item => item.library_name), ['own']);
+	assert.equal(remaining.next_cursor, null);
 	const admin = await PublicApi.run('list_libraries', { ...ctx, role: 'admin' }, {}, {}, {});
 	assert.deepEqual(admin.items.map(row => row.name), ['own', 'no grant', 'direct', 'group']);
 	await assert.rejects(PublicApi.run('get_library', ctx, { id: String(libraries.at(-1)._id) }), /Library not found/);

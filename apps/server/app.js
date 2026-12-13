@@ -181,7 +181,7 @@ export class Server {
 			if (!req.session.user) return Security.login(req, res, { returnTo: req.originalUrl });
 			const redirect = new URL(Auth.redirect(req.query.redirect_uri, req.query.client_id));
 			res.setHeader('Content-Security-Policy', String(res.getHeader('Content-Security-Policy')).replace("form-action 'self'", "form-action 'self' " + (['typerelay:', 'com.typerelay.mobile:'].includes(redirect.protocol) ? redirect.protocol : redirect.origin)));
-			const accounts = (await Server.availableAccounts(req)).filter(account => !req.boundAccount || String(account._id) === req.boundAccount);
+			const accounts = (await Support.availableAccounts(req)).filter(account => !req.boundAccount || String(account._id) === req.boundAccount);
 			res.render('authorize', { accounts, request: req.query });
 		});
 		app.post('/oauth/authorize', async (req, res) => Security.authorizeWithSso(req, res));
@@ -194,7 +194,7 @@ export class Server {
 				else if (typeof req.query.account === 'string' && /^[a-f0-9]{24}$/.test(req.query.account)) req.session.return_to = '/?account=' + req.query.account + (req.query.view === 'statistics' ? '#statistics' : '');
 				return Security.login(req, res, { showRegions: !req.query.invite });
 			}
-			const accounts = (await Server.availableAccounts(req, `${Billing.reviewFields} +white_label.claim_token`)).map(Billing.forReview);
+			const accounts = (await Support.availableAccounts(req, `${Billing.reviewFields} +white_label.claim_token`)).map(Billing.forReview);
 			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount && !req.query.account ? accounts[0] : null);
 			if (!account && req.query.invite && !req.boundAccount && !req.session.sso) return res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).render('team-invite', { token: Support.text(req.query.invite, 256), operation: Support.token() });
 			Support.assert(account, 'Account access denied', 403);
@@ -422,13 +422,6 @@ export class Server {
 		const server = app.listen(port, '0.0.0.0', () => console.log(JSON.stringify({ event: 'service_started', service: process.env.OTEL_SERVICE_NAME || 'typerelay-app', mode: 'app', port, version: process.env.APP_VERSION || 'development' })));
 		server.on('close', () => sessionStore.close());
 		return server;
-	}
-	static async availableAccounts(req, fields = '') {
-		const memberships = await Member.find({ user: req.session.user }).lean();
-		const members = new Map(memberships.map(member => [String(member.account), member]));
-		const records = await Account.find({ _id: { $in: [...members.keys()] } }).select(fields).lean();
-		const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at && Billing.memberAllowed(account, members.get(String(account._id)))));
-		return records.filter((account, index) => allowed[index]);
 	}
 	static subscriptionUrl(req) { return `${Server.requestOrigin(req)}/?account=${req.ctx.account}#settings-subscription`; }
 	static requestOrigin(req) {

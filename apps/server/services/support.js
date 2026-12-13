@@ -19,6 +19,13 @@ export class Support {
 	static equal(a, b) { return String(a) === String(b); }
 	// Transactions require primary reads; all other reads keep the schema default.
 	static transactionRead(query, session) { return session?.inTransaction() ? query.session(session).read('primary') : query; }
+	static async availableAccounts(req, fields = '') {
+		const memberships = await Member.find({ user: req.session.user }).lean();
+		const members = new Map(memberships.map(member => [String(member.account), member]));
+		const records = await Account.find({ _id: { $in: [...members.keys()] } }).select(fields).lean();
+		const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at && Billing.memberAllowed(account, members.get(String(account._id)))));
+		return records.filter((account, index) => allowed[index]);
+	}
 	static async context(user, account, session) {
 		Support.id(String(account));
 		const member = await Support.transactionRead(Member.findOne({ user, account }).session(session || null).lean(), session);

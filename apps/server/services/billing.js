@@ -654,7 +654,15 @@ export class Billing {
 				const item = Billing.validateSubscription(account, subscription);
 				if (subscription.id !== account.billing.stripe_subscription_id) throw conflict();
 				if (Number(item.quantity ?? 1) === scheduled.seat_quantity && (scheduled.price_id ? item.price.id === scheduled.price_id : Billing.planFromSubscription(subscription) === scheduled.plan)) {
-					await Billing.applySubscription(account, subscription, { stripe, releasedSchedule: true });
+					try {
+						await Billing.applySubscription(account, subscription, { stripe, releasedSchedule: true });
+					} catch (error) {
+						// An invoice webhook can finish this renewal during release. Never overwrite a newer change.
+						if (error.code !== 'billing_changed') throw error;
+						const current = await Billing.account(account._id, null, true);
+						const billing = current?.billing;
+						if (!billing || current.plan !== scheduled.plan || billing.stripe_customer_id !== account.billing.stripe_customer_id || billing.stripe_subscription_id !== subscription.id || billing.status !== subscription.status || billing.price_id !== item.price.id || billing.seat_quantity !== scheduled.seat_quantity || billing.scheduled_change?.plan || billing.external_schedule_id || billing.checkout?.session_id) throw error;
+					}
 					return { canceled: false, warning: 'Stripe already applied this change. Review your current subscription.' };
 				}
 			}

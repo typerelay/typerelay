@@ -7,7 +7,7 @@ import { Security } from '../services/security.js';
 import { Support, Yaml } from '../services/support.js';
 import { Libraries } from '../services/libraries.js';
 import { Team } from '../services/team.js';
-import { mongoose, Integration, IntegrationToken, ApiAudit, Member, Account, Library, Snippet, Device, Conflict, OAuthClient } from '../model/index.js';
+import { mongoose, Integration, IntegrationToken, ApiAudit, Library, Snippet, Device, Conflict, OAuthClient } from '../model/index.js';
 import { operations } from './catalog.js';
 import { Billing } from '../services/billing.js';
 import { ApiRateLimit } from '../rate_limit.js';
@@ -35,10 +35,38 @@ export class PublicApi {
 		Support.assert(Number.isInteger(limit) && limit >= 1 && limit <= 100, 'Limit must be 1–100');
 		return limit;
 	}
-	static page(rows, query, key = row => String(row.id)) {
+	static page(rows, query, key = row => String(row.id ?? row._id)) {
 		const limit = PublicApi.pageLimit(query);
-		const rest = rows.map(row => PublicApi.clean(row)).filter(row => !query.cursor || key(row) > String(query.cursor)).sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+		const rest = rows.filter(row => !query.cursor || key(row) > String(query.cursor)).sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
 		return { items: rest.slice(0, limit), next_cursor: rest.length > limit ? key(rest[limit - 1]) : null };
+	}
+	static libraryFilter(ctx) {
+		const shared = Support.admin(ctx) ? { shared: true } : { shared: true, $or: [{ members: ctx.user }, { groups: { $in: ctx.groups } }] };
+		return { account: ctx.account, state: 'active', $or: [{ creator: ctx.user }, shared] };
+	}
+	static async search(ctx, query) {
+		const text = Support.text(query.q, 200).toLowerCase();
+		const limit = PublicApi.pageLimit(query);
+		const libraries = await Library.find(PublicApi.libraryFilter(ctx)).select('name shared').lean();
+		const visible = new Map(libraries.map(library => [String(library._id), library]));
+		const personal = await Libraries.personalMap(ctx);
+		const filter = { account: ctx.account, library: { $in: libraries.map(library => library._id) }, state: 'active' };
+		if (query.cursor) filter.id = { $gt: String(query.cursor) };
+		// Scan in cursor order. Only render the returned page, even for a very broad match.
+		const rows = [];
+		let next_cursor = null;
+		for await (const row of Snippet.find(filter).sort({ id: 1 }).lean().cursor()) {
+			const library = visible.get(String(row.library));
+			const override = library.shared ? personal.get(row.id)?.trigger : null;
+			if (![override, row.trigger, row.title, row.content.markdown ?? row.content.text].some(value => value?.toLowerCase().includes(text))) continue;
+			if (rows.length === limit) { next_cursor = rows.at(-1).id; break; }
+			rows.push(row);
+		}
+		const html = rows.length ? await Libraries.richHtml(rows) : [];
+		const items = rows.map((row, index) => ({ ...Libraries.entry(row, html[index]), library_name: visible.get(String(row.library)).name }));
+		const groups = Map.groupBy(items, item => String(item.library));
+		await Libraries.personalize(ctx, Array.from(groups, ([id, snippets]) => ({ shared: visible.get(id).shared, snippets })), null, personal);
+		return { items, next_cursor };
 	}
 	static async conflicts(ctx, query) {
 		const limit = PublicApi.pageLimit(query);
@@ -84,8 +112,7 @@ export class PublicApi {
 			const { client, scopes } = await Auth.integrationRequest(req.query);
 			if (!req.session.user) return Security.login(req, res, { accountId: client.account, returnTo: req.originalUrl });
 			res.setHeader('Content-Security-Policy', String(res.getHeader('Content-Security-Policy') || '').replace("form-action 'self'", "form-action 'self' " + new URL(req.query.redirect_uri).origin));
-			const members = await Member.find({ user: req.session.user }).lean();
-			const accounts = (await Account.find({ _id: { $in: members.map(member => member.account) } }).lean()).filter(account => (!req.boundAccount || String(account._id) === req.boundAccount) && (!req.session.sso || String(account._id) === req.session.sso.account) && (!client.account || Support.equal(client.account, account._id)) && Billing.entitlements(account).capabilities.api);
+			const accounts = (await Support.availableAccounts(req)).filter(account => (!req.boundAccount || Support.equal(account._id, req.boundAccount)) && (!client.account || Support.equal(client.account, account._id)) && Billing.entitlements(account).capabilities.api);
 			Support.assert(accounts.length, 'API and MCP access require Pro or Team', 403);
 			res.render('integration-authorize', { client, scopes, request: req.query, accounts });
 		});
@@ -168,8 +195,7 @@ export class PublicApi {
 			case 'get_identity': return { user: ctx.user, account: ctx.account, scopes: ctx.scopes };
 			case 'list_libraries': {
 				const limit = PublicApi.pageLimit(query);
-				const shared = Support.admin(ctx) ? { shared: true } : { shared: true, $or: [{ members: ctx.user }, { groups: { $in: ctx.groups } }] };
-				const filter = { account: ctx.account, state: 'active', $or: [{ creator: ctx.user }, shared] };
+				const filter = PublicApi.libraryFilter(ctx);
 				if (query.cursor) filter._id = { $gt: Support.id(query.cursor) };
 				const rows = await Library.find(filter).sort({ _id: 1 }).limit(limit + 1).lean();
 				const items = rows.slice(0, limit).map(library => Libraries.view(ctx, library));
@@ -210,11 +236,7 @@ export class PublicApi {
 				return Libraries.upload(ctx, id, { base_revision: body.base_revision, destination_audience: body.destination_audience, changes: [{ id: snippet, base_revision: operation === 'create_snippet' ? null : body.snippet_revision, base: body.base, value: body.value }] }, session);
 			}
 			case 'batch_snippets': return Libraries.batch(ctx, body, session);
-			case 'search_snippets': {
-				const text = Support.text(query.q, 200).toLowerCase();
-				const items = (await Libraries.list(ctx)).flatMap(library => library.snippets.filter(snippet => [snippet.effective_trigger, snippet.trigger, snippet.title, snippet.replace ?? snippet.content.markdown ?? snippet.content.text].some(value => value?.toLowerCase().includes(text))).map(snippet => ({ ...snippet, library_name: library.name })));
-				return PublicApi.page(items, query);
-			}
+			case 'search_snippets': return PublicApi.search(ctx, query);
 			case 'get_asset_metadata': return Assets.get(ctx, id);
 			case 'export_library': return Yaml.export((await Libraries.get(ctx, id)).snippets.map(Libraries.exportEntry));
 			case 'preview_import': return Libraries.previewImport(params.format, body);

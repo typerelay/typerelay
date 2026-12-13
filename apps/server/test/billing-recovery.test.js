@@ -278,7 +278,7 @@ test('an unchanged schedule keeps its original trial and a month ending on leap 
 	assert.equal(Billing.scheduleState(account, scheduled, schedule), 'configured');
 });
 
-for (const renewal of ['future', 'active', 'during release', 'release webhook first', 'already released']) test('cancel a seat reduction with renewal ' + renewal, async t => {
+for (const renewal of ['future', 'active', 'during release', 'release webhook first', 'already released', 'invoice first', 'invoice then replacement', 'invoice then different price']) test('cancel a seat reduction with renewal ' + renewal, async t => {
 	t.mock.method(Billing, 'enabled', () => true);
 	t.mock.method(Date, 'now', () => 150000);
 	const account = new Account({ plan: 'team', billing: { status: 'active', price_id: 'price_team', seat_quantity: 5, stripe_customer_id: 'cus', stripe_subscription_id: 'sub' } });
@@ -292,7 +292,7 @@ for (const renewal of ['future', 'active', 'during release', 'release webhook fi
 	t.mock.method(Billing, 'validateChangeUsage', async () => {});
 	t.mock.method(AccountAccess, 'write', async (_, action) => action({}));
 	t.mock.method(Account, 'updateOne', async (filter, update) => {
-		if (filter['billing.revision'] != null) assert.equal(filter['billing.revision'], account.billing.revision);
+		if (filter['billing.revision'] != null && filter['billing.revision'] !== account.billing.revision) return { matchedCount: 0 };
 		if (filter['billing.scheduled_change.cancel_requested']?.$ne === true && account.billing.scheduled_change?.cancel_requested) return { matchedCount: 0 };
 		for (const [field, value] of Object.entries(update.$set || {})) account.set(field, value);
 		for (const [field, value] of Object.entries(update.$inc || {})) account.set(field, account.get(field) + value);
@@ -310,8 +310,14 @@ for (const renewal of ['future', 'active', 'during release', 'release webhook fi
 	if (renewal === 'active' || renewal === 'already released') apply();
 	if (renewal === 'already released') { schedules.schedule.status = 'released'; subscription.schedule = null; }
 	schedules.release = t.mock.fn(async () => {
-		if (renewal === 'during release' || renewal === 'release webhook first') apply();
+		if (renewal.startsWith('invoice') || renewal === 'during release' || renewal === 'release webhook first') apply();
 		subscription.schedule = null;
+		if (renewal.startsWith('invoice')) {
+			await Billing.processWebhook(account.toObject(), { type: 'invoice.paid', data: { object: { subscription: 'sub' } } }, stripe);
+			assert.equal(account.toObject().billing.scheduled_change, null);
+			if (renewal === 'invoice then replacement') account.billing.scheduled_change = { plan: 'team', seat_quantity: 1, schedule_id: 'replacement' };
+			if (renewal === 'invoice then different price') account.billing.price_id = 'other_price';
+		}
 		if (renewal === 'release webhook first') {
 			const object = { id: schedules.schedule.id, status: 'released' };
 			await Billing.processWebhook(account.toObject(), { type: 'subscription_schedule.released', data: { object } }, stripe);
@@ -319,7 +325,14 @@ for (const renewal of ['future', 'active', 'during release', 'release webhook fi
 			assert.equal(Billing.changeVersion(account), reserved);
 		}
 	});
-	const result = await Billing.cancelChange(account._id, { stripe, version: Billing.cancellationVersion(account.billing.scheduled_change) });
+	const cancel = Billing.cancelChange(account._id, { stripe, version: Billing.cancellationVersion(account.billing.scheduled_change) });
+	if (renewal.startsWith('invoice then')) {
+		await assert.rejects(cancel, { code: 'billing_changed' });
+		if (renewal === 'invoice then replacement') assert.equal(account.billing.scheduled_change.schedule_id, 'replacement');
+		else assert.equal(account.billing.price_id, 'other_price');
+		return;
+	}
+	const result = await cancel;
 	assert.equal(schedules.release.mock.callCount(), renewal === 'already released' ? 0 : 1);
 	assert.equal(result.canceled, renewal === 'future');
 	if (renewal !== 'future') assert.match(result.warning, /already applied/);

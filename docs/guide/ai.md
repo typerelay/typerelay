@@ -19,8 +19,6 @@ When editing an existing web snippet, expand **Use AI** and select an action:
 
 Add **Custom instructions (optional)** to guide the result, then choose **Preview changes**. Selecting an action alone makes no AI request. Instructions and language remain when switching actions or collapsing the card.
 
-The mobile editor retains **Write with AI**, with Generate, Improve, Translate, and Make a template.
-
 Review and edit the proposal. **Discard** leaves your snippet unchanged; **Use draft** applies the proposal to the editor; **Save** uses the existing snippet save workflow.
 
 The proposal preserves the selected content type, existing field definitions, dates, Enter actions, and image asset references. Code remains literal. Unsupported or incomplete output is rejected.
@@ -29,7 +27,7 @@ Desktop and extension authoring open the connected account's web editor. Desktop
 
 ## Find a snippet
 
-Open **AI search** in web search, the desktop panel, mobile main app, or extension popup. Describe what you need or paste context, then choose **Find snippets**.
+Open **AI search** in web search, the desktop panel, or the extension popup. Describe what you need or paste context, then choose **Find snippets**.
 
 Typerelay expands the query into terms/synonyms, retrieves candidates, and ranks them with the selected model. Results refer to existing snippets. Normal preview, filling, copy, and insertion apply.
 
@@ -39,11 +37,11 @@ Search sends at most thirty candidate excerpts of 1,200 characters, plus your qu
 
 ## Disable AI
 
-**Settings → AI** has a synced personal switch for the selected account across apps and an app/browser-local switch. The local switch stays off across account changes in that app/browser installation.
+Use **Settings → AI** in the web app to turn AI on or off for the selected account. If you turn AI off locally in the desktop app or browser extension, it stays off there when you switch accounts.
 
 Owners/admins can disable team AI; installation admins can disable installation AI. Those policies also block private connections. Saved connections remain stored. Regular offline search and expansion continue working.
 
-Mobile AI runs in the main app. Native keyboards use their existing snippet workflow.
+On a phone or tablet, open the web app in your browser to write or search with AI. The mobile app and its keyboards support regular snippet search and expansion.
 
 ## Choose providers and models
 
@@ -93,4 +91,4 @@ Keys stay encrypted on the server and are not synchronized to clients. AI reques
 
 Errors preserve your editor and existing results. Stale proposals cannot replace newer edits. Use **Refresh settings** to reload saved configuration after a conflict; this explicit action discards unsaved changes in that section.
 
-In web **Settings → AI**, the **Enable AI** switch in the header controls AI for your account across connected apps. The web app uses that account preference; desktop, mobile, and extension apps retain their own local AI controls.
+In web **Settings → AI**, the **Enable AI** switch in the header controls AI for your account across connected apps. The web app uses that account preference. The desktop app and browser extension also have local AI controls.

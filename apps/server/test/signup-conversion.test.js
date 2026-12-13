@@ -204,11 +204,11 @@ test('the library view checks access and personalizes a trashed library once', a
 });
 
 test('device selection omits unavailable memberships and enforces the SSO account', async t => {
-	const { Server } = await import('../app.js');
+	const { Support } = await import('../services/support.js');
 	const accounts = [{ _id: 'a' }, { _id: 'b' }, { _id: 'c', is_active: false }, { _id: 'd', deletion: { requested_at: new Date() } }, { _id: 'e' }];
 	t.mock.method(Member, 'find', () => ({ lean: () => accounts.map(row => ({ account: row._id })) }));
 	t.mock.method(Account, 'find', () => ({ select: () => ({ lean: () => accounts }) }));
 	t.mock.method(Billing, 'memberAllowed', async (_, member) => member.account !== 'e');
-	assert.deepEqual(await Server.availableAccounts({ session: {} }), accounts.slice(0, 2));
-	assert.deepEqual(await Server.availableAccounts({ session: { sso: { account: 'a' } } }), [accounts[0]]);
+	assert.deepEqual(await Support.availableAccounts({ session: {} }), accounts.slice(0, 2));
+	assert.deepEqual(await Support.availableAccounts({ session: { sso: { account: 'a' } } }), [accounts[0]]);
 });

@@ -13,21 +13,24 @@ import { ApiRateLimit } from '../rate_limit.js';
 
 export class Libraries {
 	static async personalState(ctx, session = null, visible = null) {
-		const overrides = await Support.transactionRead(PersonalAbbreviation.find({ account: ctx.account, user: ctx.user }).select('snippet trigger revision conflicts -_id').session(session).lean(), session);
-		if (!overrides.length) return [];
+		const overrides = await Libraries.personalMap(ctx, session);
+		if (!overrides.size) return [];
 		if (!visible) {
 			const libraries = await Support.transactionRead(Library.find({ account: ctx.account, state: { $ne: 'purged' } }).session(session).lean(), session);
 			visible = libraries.filter(library => Support.access(ctx, library).read);
 		}
-		const snippets = await Support.transactionRead(Snippet.find({ account: ctx.account, id: { $in: overrides.map(row => row.snippet) }, library: { $in: visible.map(row => row._id) }, state: { $ne: 'purged' } }).select('id').session(session).lean(), session);
+		const snippets = await Support.transactionRead(Snippet.find({ account: ctx.account, id: { $in: [...overrides.keys()] }, library: { $in: visible.map(row => row._id) }, state: { $ne: 'purged' } }).select('id').session(session).lean(), session);
 		const allowed = new Set(snippets.map(row => row.id));
-		return overrides.filter(row => allowed.has(row.snippet));
+		return [...overrides.values()].filter(row => allowed.has(row.snippet));
 	}
-	static async personalize(ctx, libraries, session = null) {
+	static async personalMap(ctx, session = null) {
+		const overrides = await Support.transactionRead(PersonalAbbreviation.find({ account: ctx.account, user: ctx.user }).select('snippet trigger revision conflicts -_id').session(session).lean(), session);
+		return new Map(overrides.map(row => [row.snippet, row]));
+	}
+	static async personalize(ctx, libraries, session = null, personal = null) {
 		const selected = libraries.flatMap(library => library.snippets);
 		if (!selected.length) return libraries;
-		const overrides = await Support.transactionRead(PersonalAbbreviation.find({ account: ctx.account, user: ctx.user }).select('snippet trigger revision conflicts -_id').session(session).lean(), session);
-		const personal = new Map(overrides.map(row => [row.snippet, row]));
+		personal ??= await Libraries.personalMap(ctx, session);
 		for (const library of libraries) for (const snippet of library.snippets) {
 			const override = library.shared ? personal.get(snippet.id) : null;
 			snippet.personal = override || { snippet: snippet.id, trigger: null, revision: 0, conflicts: [] };
