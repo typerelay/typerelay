@@ -55,13 +55,16 @@ export class PublicApi {
 		// Scan in cursor order. Only render the returned page, even for a very broad match.
 		const rows = [];
 		let next_cursor = null;
-		for await (const row of Snippet.find(filter).sort({ id: 1 }).lean().cursor()) {
-			const library = visible.get(String(row.library));
-			const override = library.shared ? personal.get(row.id)?.trigger : null;
-			if (![override, row.trigger, row.title, row.content.markdown ?? row.content.text].some(value => value?.toLowerCase().includes(text))) continue;
-			if (rows.length === limit) { next_cursor = rows.at(-1).id; break; }
-			rows.push(row);
-		}
+		const cursor = Snippet.find(filter).sort({ id: 1 }).lean().cursor();
+		try {
+			for await (const row of cursor) {
+				const library = visible.get(String(row.library));
+				const override = library.shared ? personal.get(row.id)?.trigger : null;
+				if (![override, row.trigger, row.title, row.content.markdown ?? row.content.text].some(value => value?.toLowerCase().includes(text))) continue;
+				if (rows.length === limit) { next_cursor = rows.at(-1).id; break; }
+				rows.push(row);
+			}
+		} finally { await cursor.close(); }
 		const html = rows.length ? await Libraries.richHtml(rows) : [];
 		const items = rows.map((row, index) => ({ ...Libraries.entry(row, html[index]), library_name: visible.get(String(row.library)).name }));
 		const groups = Map.groupBy(items, item => String(item.library));

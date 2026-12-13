@@ -213,3 +213,37 @@ test('admin AI model discovery forwards the abort signal', async () => {
 		await assert.rejects(request, { name: 'AbortError' });
 	} finally { dom.window.close(); }
 });
+
+test('a late deletion poll cannot put a displaced row back on the current page', async () => {
+	const deleting = Fixture.result('old', 1, 'Old', 'deleting');
+	const dom = await Fixture.browser('accounts', { accounts: [deleting.account], total: 1 });
+	const { document, AdminUI } = dom.window;
+	try {
+		const poll = Promise.withResolvers();
+		const newest = Fixture.result('new', 1);
+		const pager_html = pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 2, query: {} });
+		AdminUI.request = path => path.endsWith('/deletion') ? poll.promise : { rows: [newest], total: 51, pager_html };
+		const pending = AdminUI.poll();
+		await AdminUI.reconcileAccounts();
+		poll.resolve(Fixture.result('old', 2, 'Old', 'deleting'));
+		await pending;
+		assert.equal(document.querySelector('#account-old'), null);
+		assert.equal(document.querySelector('#admin-accounts').rows.length, 1);
+		assert.equal(document.querySelector('#account-total').textContent, '51');
+	} finally { dom.window.close(); }
+});
+
+test('a completed deletion fills the vacant account row and corrects the pager', async () => {
+	const deleting = Fixture.result('old', 1, 'Old', 'deleting');
+	const dom = await Fixture.browser('accounts', { accounts: [deleting.account], total: 51, pages: 2 });
+	const { document, AdminUI } = dom.window;
+	try {
+		const pager_html = pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 1, query: {} });
+		AdminUI.request = async path => path.endsWith('/deletion') ? { deleted: 'old' } : { rows: [Fixture.result('replacement', 1)], total: 50, pager_html };
+		await AdminUI.poll();
+		assert.equal(document.querySelector('#account-old'), null);
+		assert.ok(document.querySelector('#account-replacement'));
+		assert.equal(document.querySelector('#account-total').textContent, '50');
+		assert.equal(document.querySelector('#account-pager span').textContent, 'Page 1 of 1');
+	} finally { dom.window.close(); }
+});

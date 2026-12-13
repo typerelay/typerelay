@@ -51,12 +51,17 @@ test('API and MCP search matches default and personal abbreviations, titles, ric
 		return { select: () => ({ lean: async () => [{ _id: 'shared', name: 'Shared', shared: true }, { _id: 'personal', name: 'Personal' }] }) };
 	});
 	let scanned = 0;
+	const close = t.mock.fn(async () => {});
 	t.mock.method(Snippet, 'find', filter => {
 		assert.deepEqual(filter.library.$in, ['shared', 'personal']);
 		assert.equal(filter.state, 'active');
 		return { sort: order => {
 			assert.deepEqual(order, { id: 1 });
-			return { lean: () => ({ async *cursor() { for (const row of rows) if (!filter.id || row.id > filter.id.$gt) { scanned++; yield row; } } }) };
+			const cursor = {
+				close,
+				async *[Symbol.asyncIterator]() { for (const row of rows) if (!filter.id || row.id > filter.id.$gt) { scanned++; yield row; } }
+			};
+			return { lean: () => ({ cursor: () => cursor }) };
 		} };
 	});
 	t.mock.method(Libraries, 'personalMap', async () => new Map([['a', { trigger: 'personal' }], ['b', { trigger: 'ignored' }]]));
@@ -65,6 +70,7 @@ test('API and MCP search matches default and personal abbreviations, titles, ric
 	const page = async (q, cursor) => PublicApi.clean(await PublicApi.run('search_snippets', ctx, {}, {}, { q, cursor, limit: 1 }));
 	const first = await page('needle');
 	assert.equal(scanned, 2);
+	assert.equal(close.mock.callCount(), 1);
 	assert.equal(render.mock.calls[0].arguments[0].length, 1);
 	assert.equal(first.next_cursor, 'a');
 	assert.equal(first.items[0].rich_html, '<strong>Needle</strong>');

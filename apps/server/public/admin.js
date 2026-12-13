@@ -110,7 +110,16 @@ export class AdminUI {
 	static async poll() {
 		if (AdminUI.polling) return;
 		AdminUI.polling = true;
-		try { for (const row of document.querySelectorAll('[data-account-id][data-status="deleting"]')) AdminUI.update(await AdminUI.request('/admin/api/accounts/' + row.dataset.accountId + '/deletion')); }
+		try {
+			for (const row of document.querySelectorAll('[data-account-id][data-status="deleting"]')) {
+				if (!row.isConnected) continue;
+				const result = await AdminUI.request('/admin/api/accounts/' + row.dataset.accountId + '/deletion');
+				if (result.deleted) {
+					AdminUI.update(result);
+					await AdminUI.reconcileAccounts();
+				} else if (row.isConnected) AdminUI.update(result);
+			}
+		}
 		catch { /* A transient polling error must not replace the current UI. */ }
 		finally { AdminUI.polling = false; }
 	}
