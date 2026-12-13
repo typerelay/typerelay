@@ -784,6 +784,28 @@ test('mobile sync uses its returned snapshot, reloads on failure and ignores sta
  } finally { dom.window.close(); }
 });
 
+test('retrying a delete replays the same payload through publication and state reconciliation', async () => {
+ const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
+ const method = source.slice(source.indexOf(' static async deleteSnippet('), source.indexOf(' static async refreshTrashCount('));
+ const dom = new JSDOM('', { runScripts: 'outside-only' });
+ try {
+  const requests = [];
+  dom.window.Auth = { version: 1, assert: version => assert.equal(version, 1) };
+  dom.window.Native = { call: async (kind, request) => { assert.equal(kind, 'delete'); requests.push(JSON.stringify(request)); if (requests.length === 1) throw new Error('Could not publish'); } };
+  dom.window.Swal = { fire: async () => ({ isConfirmed: true }) };
+  dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static pendingDeletes = new Map(); static toast() {} static async sync() {}' + method + '}'));
+  const app = dom.window.MobileApp; let loads = 0;
+  app.load = async () => { if (!loads++) throw new Error('Could not reload'); };
+  const library = { _id: 'team', permissions: { edit: true }, editor_revision: 1 };
+  const snippet = { id: 'one', revision: 1, record_key: 'reviewed' };
+  await assert.rejects(app.deleteSnippet(library, snippet), /publish/);
+  library.editor_revision++;
+  await assert.rejects(app.deleteSnippet(library, snippet), /reload/);
+  await app.deleteSnippet(library, snippet);
+  assert.equal(new Set(requests).size, 1); assert.equal(requests.length, 3); assert.equal(app.pendingDeletes.size, 0);
+ } finally { dom.window.close(); }
+});
+
 test('discard and delete clear the draft after queued writes and suppress late captures', async () => {
  const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
  const method = (start, end) => source.slice(source.indexOf(' static ' + start), source.indexOf(' static ' + end));
@@ -800,7 +822,7 @@ test('discard and delete clear the draft after queued writes and suppress late c
    } };
    dom.window.Modal = { getInstance: () => ({ hide() {} }) };
    dom.window.Swal = { fire: async () => ({ isConfirmed: true }) };
-   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static editing = { record_revision: 1, record_key: "reviewed" }; static editorDirty = true; static $(id) { return document.getElementById(id); } static input() { return { value: this.text }; } static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
+   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static draftJob = Promise.resolve(); static pendingDeletes = new Map(); static editing = { record_revision: 1, record_key: "reviewed" }; static editorDirty = true; static $(id) { return document.getElementById(id); } static input() { return { value: this.text }; } static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
    const app = dom.window.MobileApp;
    app.text = 'first'; const first = app.persistDraft();
    app.text = 'second'; const second = app.persistDraft();

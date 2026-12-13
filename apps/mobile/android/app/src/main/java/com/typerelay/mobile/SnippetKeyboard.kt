@@ -70,6 +70,7 @@ class SnippetKeyboard: InputMethodService() {
 	private var anchorContext: String? = null
 	private var anchorAfter: String? = null
 	private var anchorFragment = ""
+	private var anchorCursor = -1
 	private var anchorValid = false
 	private var lastSelectionStart = -1
 	private var lastSelectionEnd = -1
@@ -130,7 +131,8 @@ class SnippetKeyboard: InputMethodService() {
 	override fun onFinishInputView(finishingInput: Boolean) { super.onFinishInputView(finishingInput); values = JSONObject(); selected = null; snapshot = JSONObject(); activeField = null; matches = emptyList(); fragment = ""; anchorValid = false; mode = KeyboardMode.TYPING }
 	override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
 		super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-		if (mode != KeyboardMode.TYPING && (hostContext() != anchorContext || hostAfter() != anchorAfter || newSelStart != newSelEnd)) anchorValid = false
+		if (mode != KeyboardMode.TYPING && (hostContext() != anchorContext || hostAfter() != anchorAfter || !KeyboardSelection.sameCursor(anchorCursor, newSelStart, newSelEnd))) anchorValid = false
+		if (anchorValid && anchorCursor < 0 && newSelStart == newSelEnd) anchorCursor = newSelStart
 		lastSelectionStart = newSelStart; lastSelectionEnd = newSelEnd
 		if (mode == KeyboardMode.TYPING && ::root.isInitialized) updateMatches()
 	}
@@ -218,8 +220,25 @@ class SnippetKeyboard: InputMethodService() {
 	}
 	private fun hostContext() = currentInputConnection?.getTextBeforeCursor(128, 0)?.toString()
 	private fun hostAfter() = currentInputConnection?.getTextAfterCursor(128, 0)?.toString()
-	private fun captureAnchor(part: String) { anchorContext = hostContext(); anchorAfter = hostAfter(); anchorFragment = part; anchorValid = anchorContext != null && currentInputConnection?.getSelectedText(0).isNullOrEmpty() && anchorContext!!.endsWith(part, ignoreCase = true) }
-	private fun validAnchor() = anchorValid && hostContext() == anchorContext && hostAfter() == anchorAfter && currentInputConnection?.getSelectedText(0).isNullOrEmpty() && (lastSelectionStart == -1 || lastSelectionStart == lastSelectionEnd)
+	private fun hostSelection(): Pair<Int, Int> {
+		if (Build.VERSION.SDK_INT >= 31) {
+			val text = currentInputConnection?.getSurroundingText(0, 0, 0)
+			if (text != null && text.offset >= 0) return text.offset + text.selectionStart to text.offset + text.selectionEnd
+		}
+		val request = android.view.inputmethod.ExtractedTextRequest().apply { hintMaxChars = 1; hintMaxLines = 1 }
+		val text = currentInputConnection?.getExtractedText(request, 0)
+		if (text != null && text.startOffset >= 0 && text.selectionStart >= 0 && text.selectionEnd >= 0) return text.startOffset + text.selectionStart to text.startOffset + text.selectionEnd
+		return lastSelectionStart to lastSelectionEnd
+	}
+	private fun captureAnchor(part: String) {
+		val (start, end) = hostSelection()
+		anchorCursor = start; anchorContext = hostContext(); anchorAfter = hostAfter(); anchorFragment = part
+		anchorValid = start == end && anchorContext != null && currentInputConnection?.getSelectedText(0).isNullOrEmpty() && anchorContext!!.endsWith(part, ignoreCase = true)
+	}
+	private fun validAnchor(): Boolean {
+		val (start, end) = hostSelection()
+		return anchorValid && KeyboardSelection.sameCursor(anchorCursor, start, end) && hostContext() == anchorContext && hostAfter() == anchorAfter && currentInputConnection?.getSelectedText(0).isNullOrEmpty()
+	}
 	private fun recordFor(match: SnippetMatch): JSONObject? { val libraries = snapshot.optJSONArray("libraries") ?: return null; for (index in 0 until libraries.length()) { val library = libraries.getJSONObject(index); if (library.optString("_id") != match.library) continue; val records = library.optJSONArray("records") ?: continue; for (recordIndex in 0 until records.length()) { val record = records.getJSONObject(recordIndex); if (record.optString("id") == match.id) return record } }; return null }
 	private fun updateMatches(autoExpand: Boolean = false) {
 		if (mode != KeyboardMode.TYPING) return
