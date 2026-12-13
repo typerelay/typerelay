@@ -105,7 +105,15 @@ export class Libraries {
 	// Bundles carry their images; YAML exports cannot.
 	static exportEntry(entry,bundle=false){const value=Libraries.value(entry);if(value.content.type==='rich_text'){Support.assert(bundle===true||!value.content.assets.length,'Export rich text with images as a TypeRelay bundle',409);return{trigger:value.trigger,title:value.title,replace:value.content.markdown,type:'rich_text',variables:value.content.variables};}return Libraries.yaml(value);}
 	static richInput(snippet) { return { ...snippet.content, assets: Object.fromEntries((snippet.content.assets || []).map(id => [id, `/snippet-assets/${snippet.account}/${id}`])) }; }
-	static entry(snippet, html) { if (snippet.content?.type === 'rich_text') return { ...snippet, replace: snippet.content.markdown, rich_html: html ?? RichText.render(Libraries.richInput(snippet)).html }; return { ...snippet, replace: snippet.content?.text }; }
+	static richPreview(snippet) {
+		try { return RichText.render(Libraries.richInput(snippet)).html; }
+		catch (error) {
+			// Older clients could save Enter actions inside code blocks. Keep the source available for repair.
+			if (error.message.startsWith('Rich-text Enter actions must be')) return null;
+			throw error;
+		}
+	}
+	static entry(snippet, html) { if (snippet.content?.type === 'rich_text') return { ...snippet, replace: snippet.content.markdown, rich_html: html === undefined ? Libraries.richPreview(snippet) : html }; return { ...snippet, replace: snippet.content?.text }; }
 	// Rendered rich HTML is cached by input hash; time-dependent snippets are rendered every time and a cache failure falls back to rendering.
 	static async richHtml(snippets) {
 		// The key includes the renderer build so a changed WASM never serves old HTML.
@@ -115,7 +123,7 @@ export class Libraries {
 		let hits = new Map();
 		if (keys.length) try { const values = await ApiRateLimit.getCache().getMany(keys); keys.forEach((key, index) => hits.set(key, values[index])); } catch {}
 		const misses = new Map();
-		const html = items.map(item => { if (!item) return undefined; const hit = hits.get(item.key); if (typeof hit === 'string') return hit; const value = RichText.render(Libraries.richInput(item.snippet)).html; misses.set(item.key, value); return value; });
+		const html = items.map(item => { if (!item) return undefined; const hit = hits.get(item.key); if (typeof hit === 'string') return hit; const value = Libraries.richPreview(item.snippet); if (value !== null) misses.set(item.key, value); return value; });
 		if (misses.size) try { await ApiRateLimit.getCache().setMany([...misses].map(([key, value]) => ({ key, value })), { ttlMs: 7 * 86400000 }); } catch {}
 		return html;
 	}
