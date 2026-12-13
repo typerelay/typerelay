@@ -145,7 +145,9 @@ test('older GET and verification replies cannot overwrite a newer brand asset up
 	const old = response(settings('/old.png', '/old.ico'));
 	const updated = response(settings('/new.png', '/new.ico'));
 	document.body.insertAdjacentHTML('beforeend', '<header><div class="brand-link"><span class="brand">Original</span></div></header>');
-	client.request = (path) => path === 'white-label/domain/verify' ? verifying.promise : older.promise;
+	const combined = response({ ...updated.settings, last_error: 'DNS verification failed' });
+	let reads = 0;
+	client.request = path => path === 'white-label/domain/verify' ? verifying.promise : ++reads === 1 ? older.promise : Promise.resolve(combined);
 	const refresh = client.refreshWhiteLabel();
 	const verify = client.whiteLabelRequest('white-label/domain/verify', 'POST', {});
 	const input = document.querySelector('#white-label-logo');
@@ -155,6 +157,8 @@ test('older GET and verification replies cannot overwrite a newer brand asset up
 	older.resolve(old);
 	verifying.reject(Object.assign(new Error('Verification failed'), old));
 	await Promise.all([refresh, assert.rejects(verify, /Verification failed/)]);
+	assert.equal(reads, 2);
+	assert.match(document.querySelector('#white-label-content').textContent, /DNS verification failed/);
 	assert.equal(document.querySelector('img.white-label-preview').getAttribute('src'), '/new.png');
 	assert.equal(document.querySelector('header .brand').textContent, '/new.png');
 	assert.equal(document.querySelector('link[rel="icon"]').getAttribute('href'), '/new.ico');

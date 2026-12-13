@@ -93,8 +93,8 @@ class TypeRelay {
 				yaml.readOnly = !!file;
 				if (!file) return;
 				try { const source = await file.text(); if (current()) yaml.value = source; }
-				catch (error) { if (current()) this.toast(error.message, 'error'); }
-				finally { if (current()) yaml.readOnly = preview.disabled = save.disabled = false; }
+				catch (error) { if (current()) { input.value = ''; this.toast(error.message, 'error'); } }
+				if (input.isConnected && version === this.formVersion && (!input.files.length || input.files[0] === file)) yaml.readOnly = preview.disabled = save.disabled = false;
 			}
 			if (event.target.hasAttribute('data-white-label-file') && event.target.files[0]) await this.whiteLabelUpload(event.target).catch(error => this.toast(error.message, 'error'));
 		});
@@ -339,7 +339,11 @@ class TypeRelay {
 	}
 	openSearch() {
 		if (!this.account || document.querySelector('.modal.show:not(#search-modal)')) return;
-		if (!document.querySelector('#search-modal').classList.contains('show')) this.searchFocus = document.activeElement;
+		if (!document.querySelector('#search-modal').classList.contains('show')) {
+			this.formVersion = (this.formVersion || 0) + 1;
+			this.searchSelection = null;
+			this.searchFocus = document.activeElement;
+		}
 		bootstrap.Modal.getOrCreateInstance(document.querySelector('#search-modal')).show();
 		document.querySelector('#search').focus();
 	}
@@ -470,6 +474,7 @@ class TypeRelay {
 			return result;
 		} catch (error) {
 			if (version === this.whiteLabelVersion) this.applyWhiteLabel(error);
+			else if (write && error.settings) this.whiteLabelRecheck = true;
 			if (write || version === this.whiteLabelVersion) throw error;
 		} finally {
 			if (write) this.whiteLabelPending--;
@@ -554,6 +559,7 @@ class TypeRelay {
 		return a.permissions?.edit === b.permissions?.edit && a.permissions?.manage === b.permissions?.manage;
 	}
 	async open(id, { snippet, revision, current: wanted = () => true } = {}) {
+		this.formVersion = (this.formVersion || 0) + 1;
 		const version = ++this.openVersion;
 		const initial = this.libraries.get(id);
 		const currentRequest = () => version === this.openVersion && wanted();
@@ -677,7 +683,8 @@ class TypeRelay {
 		if (this.submitting) return false;
 		const version = this.formVersion = (this.formVersion || 0) + 1;
 		const template = document.createElement('template');
-		template.innerHTML = await this.request('forms/' + kind + '?' + new URLSearchParams(params), 'GET', null, true);
+		try { template.innerHTML = await this.request('forms/' + kind + '?' + new URLSearchParams(params), 'GET', null, true); }
+		catch (error) { if (version === this.formVersion) throw error; return false; }
 		if (version !== this.formVersion || this.submitting) return false;
 		const [title, feature, section] = {
 			library: ['Library', 'libraries', 'library_form'],

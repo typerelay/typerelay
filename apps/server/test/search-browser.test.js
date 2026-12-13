@@ -129,3 +129,26 @@ test('a personal abbreviation from polling updates open search and invalidates t
 	assert.equal(dom.window.document.querySelector('#search-results').textContent, 'mine');
 	assert.deepEqual(paths, ['search?q=mine', 'sync?cursor=0', 'search?q=mine']);
 });
+
+for (const action of ['library', 'search']) test('a delayed snippet form cannot cover newer navigation to ' + action, async t => {
+	const { dom, client } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const { document, Event } = dom.window;
+	document.body.insertAdjacentHTML('beforeend', '<div id="libraries"></div><div id="editor"></div>');
+	const modal = document.querySelector('#search-modal');
+	const instance = { hide() { modal.dispatchEvent(new Event('hide.bs.modal')); modal.classList.remove('show'); modal.dispatchEvent(new Event('hidden.bs.modal')); }, show() { modal.classList.add('show'); } };
+	dom.window.bootstrap = { Modal: { getInstance: () => instance, getOrCreateInstance: () => instance } };
+	const form = Promise.withResolvers(), started = Promise.withResolvers();
+	client.request = async path => {
+		if (path.startsWith('forms/snippet')) { started.resolve(); return form.promise; }
+		const id = path.split('/')[1].split('?')[0];
+		return { library: { _id: id, state: 'active', revision: 1, permissions: { edit: true }, snippets: [{ id: 'one' }] }, html: '<div>' + id + '</div>', card: '<button data-id="' + id + '"></button>' };
+	};
+	const opening = client.openSearchResult('first', 'one');
+	await started.promise;
+	if (action === 'library') await client.open('second'); else client.openSearch();
+	form.resolve('<div>Late form</div>'); await opening;
+	assert.equal(client.submit, null);
+	assert.equal(document.querySelector('#editor').textContent, action === 'library' ? 'second' : 'first');
+	assert.equal(modal.classList.contains('show'), action === 'search');
+});

@@ -128,6 +128,7 @@ export class MobileApp {
     if (Auth.version !== version) return;
     const applied = await MobileApp.load();
     if (applied) MobileApp.$('sync-status').textContent = `${MobileApp.state.pending} pending · Sync unavailable`;
+    if (applied && MobileApp.screen === 'settings') await MobileApp.refreshTrash();
     if (Auth.version === version) throw error;
    }
   })().finally(() => { if (MobileApp.syncJob === job) MobileApp.syncJob = null; });
@@ -644,6 +645,7 @@ export class MobileApp {
    const key = JSON.stringify([item.type, item.library, item.id]);
    const existing = rows.get(key);
    rows.delete(key);
+   existing?.removeAttribute('data-removed');
    const row = existing?.querySelector<HTMLElement>('[data-target]')?.dataset.target === JSON.stringify(item) ? existing : MobileApp.fragment(trashRow({ item }));
    if (row !== next) {
     const active = document.activeElement as HTMLElement | null;
@@ -654,7 +656,10 @@ export class MobileApp {
    }
    next = row.nextElementSibling;
   }
-  for (const row of rows.values()) if (!row.querySelector('button:disabled')) row.remove();
+  for (const row of rows.values()) {
+   if (row.querySelector('button:disabled')) row.setAttribute('data-removed', '');
+   else row.remove();
+  }
   body.querySelector<HTMLElement>('.empty-state')!.hidden = !!body.querySelector('[data-trash-id]');
  }
  static async showTrash() {
@@ -674,7 +679,7 @@ export class MobileApp {
    const row = button.closest<HTMLElement>('[data-trash-id]')!;
    void MobileApp.busy(button, async () => {
     const action = button.dataset.trashAction!; const target = JSON.parse(button.dataset.target!);
-    if (action === 'purge') { const confirmation = await Swal.fire({ title: 'Delete permanently?', text: target.name, icon: 'warning', showCancelButton: true, confirmButtonText: 'Delete permanently' }); if (!confirmation.isConfirmed) return; }
+    if (action === 'purge') { const confirmation = await Swal.fire({ title: 'Delete permanently?', text: target.name, icon: 'warning', showCancelButton: true, confirmButtonText: 'Delete permanently' }); if (!confirmation.isConfirmed || !row.isConnected || row.hasAttribute('data-removed')) return; }
     Auth.assert(session);
     await Native.call('trash_action', { trash_action: action, target, operation_id: button.dataset.operation ||= crypto.randomUUID() });
     if (session !== Auth.version) return;
@@ -685,6 +690,10 @@ export class MobileApp {
     await Promise.all([MobileApp.load(), MobileApp.refreshTrash()]);
     if (session !== Auth.version) return;
     MobileApp.toast(action === 'restore' ? 'Item restored' : 'Item permanently deleted'); void MobileApp.sync().catch(MobileApp.error);
+   }).finally(() => {
+    if (!row.hasAttribute('data-removed') || row.querySelector('button:disabled')) return;
+    row.remove();
+    body.querySelector<HTMLElement>('.empty-state')!.hidden = !!body.querySelector('[data-trash-id]');
    });
   };
   MobileApp.$('detail-content').replaceChildren(panel);

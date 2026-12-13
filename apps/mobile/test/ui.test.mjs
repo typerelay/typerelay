@@ -992,7 +992,7 @@ test('independent Trash actions update rows in place as results arrive out of or
    const deferred = Promise.withResolvers(); actions.set(request.target.library, { ...deferred, request });
    return deferred.promise;
   } },
-  busy: (button, operation) => { button.disabled = true; jobs.push(operation().finally(() => { button.disabled = false; })); },
+  busy: (button, operation) => { button.disabled = true; const job = operation().finally(() => { button.disabled = false; }); jobs.push(job); return job; },
  });
  try {
   dom.window.eval(stripTypeScriptTypes('window.MobileApp = class MobileApp { static detailRequest = 0; static trashRequest = 0; static $(id) { return document.getElementById(id); } static fragment(html) { return new DOMParser().parseFromString(html, "text/html").body.firstElementChild; } static busy = window.busy; static async load() {} static toast() {} static async sync() {} ' + methods + '}'));
@@ -1185,4 +1185,30 @@ test('sync refreshes visible Trash rows and count, retaining the last good resul
  assert.equal(app.$('trash-count').textContent, '');
  assert.equal(body.querySelectorAll('article').length, 0);
  assert.equal(body.querySelector('.empty-state').hidden, false);
+});
+
+for (const isConfirmed of [false, true]) test('partial sync removes a Trash row while purge confirmation is pending: ' + isConfirmed, async t => {
+ const { app, window } = await mobileEditorFixture(t);
+ const decision = Promise.withResolvers();
+ let rows = [{ type: 'snippet', id: 'id', library: 'library', name: 'Removed', revision: 2, can_purge: true }];
+ const calls = [];
+ window.Swal.fire = () => decision.promise;
+ window.Native.call = async action => {
+  calls.push(action);
+  if (action === 'sync') throw Error('Partial sync');
+  if (action === 'trash') return rows;
+  assert.fail(action);
+ };
+ app.screen = 'settings';
+ await app.showTrash();
+ const button = window.document.querySelector('[data-trash-action="purge"]');
+ button.click();
+ assert.ok(button.disabled);
+ rows = [];
+ await assert.rejects(app.sync(), /Partial sync/);
+ decision.resolve({ isConfirmed }); await new Promise(resolve => setImmediate(resolve));
+ assert.deepEqual(calls, ['trash', 'sync', 'trash']);
+ assert.equal(button.isConnected, false);
+ assert.equal(app.$('trash-count').textContent, '');
+ assert.equal(window.document.querySelector('[data-trash-list] .empty-state').hidden, false);
 });
