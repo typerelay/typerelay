@@ -49,7 +49,7 @@ export class AdminSettings {
 		const template = await AdminSettings.template(key);
 		const values = { ...variables };
 		if (template.variables.includes('name') && !values.name) values.name = (await User.findOne({ email: to }).select('name').lean())?.name || 'there';
-		return Auth.mail.sendMail({ to, ...AdminSettings.render(template, values) });
+		return Auth.mail.sendMail({ to, ...AdminSettings.render(template, values) }, key);
 	}
 	static key() { const raw = process.env.GIT_ENCRYPTION_KEY || ''; const key = /^[a-f0-9]{64}$/i.test(raw) ? Buffer.from(raw, 'hex') : Buffer.from(raw); Support.assert(key.length === 32, 'Configure GIT_ENCRYPTION_KEY with 32 bytes or 64 hex characters', 503); return key; }
 	static encrypt(value) { const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', AdminSettings.key(), iv); const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]); return [iv, cipher.getAuthTag(), data].map(item => item.toString('hex')).join(':'); }

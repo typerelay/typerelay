@@ -9,7 +9,7 @@ const prices = [];
 const configurations = [];
 try {
 	product = await stripe.products.create({ name: 'TypeRelay temporary portal verification', metadata: { purpose: 'billing-test' } });
-	for (const unit_amount of [800, 400]) prices.push(await stripe.prices.create({ product: product.id, unit_amount, currency: 'usd', recurring: { interval: 'month' }, metadata: { catalog: Billing.catalogName, catalog_version: Billing.catalogVersion, plan_key: 'pro' } }));
+	for (const plan of [Billing.plans.team, Billing.plans.pro]) prices.push(await stripe.prices.create(StripeProvisioner.priceParams(product, plan)));
 	process.env.STRIPE_PRO_PRICE_ID = prices[1].id;
 	customer = await stripe.customers.create({ name: 'TypeRelay temporary portal verification' });
 	subscription = await stripe.subscriptions.create({ customer: customer.id, items: [{ price: prices[0].id, quantity: 1 }], trial_period_days: 7 });

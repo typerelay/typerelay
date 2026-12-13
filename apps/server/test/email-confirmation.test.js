@@ -89,14 +89,14 @@ test('failed confirmation releases the send lock, retries with a fresh token, an
 	t.mock.method(Ticket, 'create', async ([ticket]) => { tickets.push({ ...ticket, _id: tickets.length }); return [tickets.at(-1)]; });
 	t.mock.method(Ticket, 'updateOne', async ({ _id }, update) => {
 		for (const key in update.$unset) delete tickets[_id].data[key.slice(5)];
-		if (update.$set) tickets[_id].data.sent_at = update.$set['data.sent_at'];
+		for (const key in update.$set) tickets[_id].data[key.slice(5)] = update.$set[key];
 	});
 	t.mock.method(AdminSettings, 'send', async (key, email, { url }) => {
 		tokens.push(new URL(url).searchParams.get('token'));
-		if (tokens.length === 1) throw new Error('SMTP failed');
+		if (tokens.length === 1) throw Object.assign(new Error('SMTP failed'), { responseCode: 451 });
 	});
 	await assert.rejects(Auth.deliverConfirmation(await Auth.queueConfirmation(user, {})), /SMTP failed/);
-	assert.equal(tickets[0].data.sending, undefined);
+	assert.equal(tickets[0].data.sending, false);
 	assert.equal(tickets[0].data.sent_at, undefined);
 	assert.ok(tickets[0].data.next_attempt_at > new Date());
 	t.mock.method(Ticket, 'findOneAndUpdate', () => ({ lean: async () => tickets.length === 1 ? tickets[0] : null }));

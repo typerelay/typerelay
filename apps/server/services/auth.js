@@ -48,7 +48,7 @@ export class Auth {
 	}
 	static smtpIndex = 0;
 	static smtpTransports = new Map();
-	static mail = { sendMail: message => Auth.sendMail(message) };
+	static mail = { sendMail: (message, template) => Auth.sendMail(message, template) };
 	static smtpServers(env = process.env) {
 		const configured = String(env.SMTP_SERVERS || '').trim();
 		if (!configured) return [{ name: 'mail', host: 'mail', port: 1025, secure: false, user: '', pass: '', from: env.SMTP_FROM || 'TypeRelay <noreply@localhost>' }];
@@ -67,7 +67,10 @@ export class Auth {
 		Auth.smtpIndex = (Auth.smtpIndex + 1) % servers.length;
 		return server;
 	}
-	static async sendMail(message) {
+	static smtpRejected(error) {
+		return (error.responseCode >= 400 && error.responseCode < 600) || ['ECONNREFUSED', 'ENOTFOUND', 'EDNS', 'EAUTH'].includes(error.code);
+	}
+	static async sendMail(message, template) {
 		const servers = Auth.smtpServers();
 		const start = Auth.smtpIndex; Auth.nextSmtpServer(servers);
 		let failure;
@@ -76,7 +79,10 @@ export class Auth {
 			const server = servers[(start + attempt) % servers.length];
 			const key = `${server.name}:${server.host}:${server.port}:${server.user}`;
 			if (!Auth.smtpTransports.has(key)) Auth.smtpTransports.set(key, nodemailer.createTransport({ host: server.host, port: server.port, secure: server.secure, auth: server.user ? { user: server.user, pass: server.pass } : undefined }));
-			try { return await Auth.smtpTransports.get(key).sendMail({ ...message, from: server.from }); } catch (error) { failure = error; console.warn(`SMTP ${server.name} failed: ${error.message}`); }
+			try { return await Auth.smtpTransports.get(key).sendMail({ ...message, from: server.from }); } catch (error) {
+				if (template === 'email-confirmation' && !Auth.smtpRejected(error)) throw error;
+				failure = error; console.warn(`SMTP ${server.name} failed: ${error.message}`);
+			}
 		}
 		throw failure;
 	}
@@ -170,7 +176,7 @@ export class Auth {
 			});
 		} catch (error) { if (error.code === 11000) return null; throw error; }
 		if (!created) return null;
-		await Auth.deliverConfirmation(created.confirmation).catch(() => console.error('Email confirmation message deferred'));
+		await Auth.deliverConfirmation(created.confirmation).catch(() => console.error('Email confirmation delivery not confirmed'));
 		await Billing.initializeAccount(created.account, created.user).catch(error => console.error(`Stripe setup failed for new TypeRelay account: ${error.message}`));
 		return created.user;
 	}
@@ -185,7 +191,8 @@ export class Auth {
 		try {
 			await AdminSettings.send('email-confirmation', ticket.email, { url: Auth.origin + '/auth/confirm-email?token=' + token, name });
 		} catch (error) {
-			await Ticket.updateOne(claim, { $unset: { 'data.sending': 1, ...(ticket.data.attempts >= SignupNotifications.maxAttempts && { 'data.next_attempt_at': 1 }) } });
+			// A timeout may follow acceptance. Only a definite rejection releases the claim for retry.
+			if (Auth.smtpRejected(error)) await Ticket.updateOne(claim, ticket.data.attempts < SignupNotifications.maxAttempts ? { $set: { 'data.sending': false } } : { $unset: { 'data.sending': 1, 'data.next_attempt_at': 1 } });
 			throw error;
 		}
 		await Ticket.updateOne(claim, { $set: { 'data.sent_at': new Date() }, $unset: { 'data.sending': 1, 'data.next_attempt_at': 1 } });
@@ -208,8 +215,8 @@ export class Auth {
 		for (let index = 0; index < 25; index++) {
 			const confirmation = await mongoose.connection.transaction(async session => {
 				const now = new Date();
-				// Retire the claim but keep its link valid if SMTP accepted it before the sender disappeared.
-				const previous = await Ticket.findOneAndUpdate({ kind: 'email-confirm', 'data.next_attempt_at': { $lte: now }, 'data.attempts': { $lt: SignupNotifications.maxAttempts }, expires: { $gt: now } }, { $unset: { 'data.sending': 1, 'data.next_attempt_at': 1 } }, { sort: { 'data.next_attempt_at': 1, _id: 1 }, session, returnDocument: 'after' }).lean();
+				// Expiry permits a manual resend only. Legacy and unacknowledged sends have no explicit rejection.
+				const previous = await Ticket.findOneAndUpdate({ kind: 'email-confirm', 'data.sending': false, 'data.next_attempt_at': { $lte: now }, 'data.attempts': { $lt: SignupNotifications.maxAttempts }, expires: { $gt: now } }, { $unset: { 'data.sending': 1, 'data.next_attempt_at': 1 } }, { sort: { 'data.next_attempt_at': 1, _id: 1 }, session, returnDocument: 'after' }).lean();
 				if (!previous) return null;
 				const user = await User.findOneAndUpdate({ _id: previous.data.user, email: previous.email, 'deletion.requested_at': null, email_confirm_by: { $ne: null }, $or: [{ email_confirm_by: { $gt: now } }, { email_confirmation_retained: true }] }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).lean();
 				if (!user) return;
