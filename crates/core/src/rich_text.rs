@@ -122,14 +122,14 @@ impl RichText {
         }}Ok(serde_json::json!(images))})();result.unwrap_or_else(|error|serde_json::json!({"error":error})).to_string()}
 
     fn validate_actions(markdown: &str) -> Result<(), String> {
-        let mut top_level_tabs = BTreeSet::new();
-        if markdown.contains("{{key:tab}}") {
+        let mut top_level_actions = BTreeSet::new();
+        if markdown.contains("{{key:tab}}") || markdown.contains("{{key:enter}}") {
             let mut depth = 0;
             for (event, range) in Parser::new_ext(markdown, Self::options()).into_offset_iter() {
                 match event {
                     Event::Start(tag) => {
-                        if depth == 0 && matches!(tag, Tag::Paragraph) && markdown[range.clone()].trim() == "{{key:tab}}" {
-                            top_level_tabs.insert(range.start);
+                        if depth == 0 && matches!(tag, Tag::Paragraph) && matches!(markdown[range.clone()].trim(), "{{key:tab}}" | "{{key:enter}}") {
+                            top_level_actions.insert(range.start);
                         }
                         depth += 1;
                     }
@@ -143,7 +143,7 @@ impl RichText {
             for (marker, key) in [("{{key:enter}}", "Enter"), ("{{key:tab}}", "Tab")] {
                 for (offset, _) in line.match_indices(marker) {
                     let escaped = line[..offset].bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 != 0;
-                    if !escaped && (line.trim() != marker || (key == "Tab" && !top_level_tabs.contains(&(line_start + offset)))) {
+                    if !escaped && (line.trim() != marker || !top_level_actions.contains(&(line_start + offset))) {
                         return Err(format!("Rich-text {key} actions must be on their own line between blocks"));
                     }
                 }
@@ -232,7 +232,7 @@ impl RichText {
             match step {
                 Step::Enter => steps.push(RichStep::Enter),
                 Step::Tab => steps.push(RichStep::Tab),
-                Step::Text { text } if rendered.tab_actions > 0 && text.trim().is_empty() => (),
+                Step::Text { text } if (rendered.enter_actions > 0 || rendered.tab_actions > 0) && text.trim().is_empty() => (),
 				Step::Text { text: source } => {
                     // Resolved HTML is valid Markdown; retain the original Markdown only on the saved document.
 					let (text, html, rtf, assets, count) = Self::render_fragment(source, &request.assets, &replacements)?;let markdown=html.clone();
@@ -316,6 +316,15 @@ mod tests {
         assert!(!value.html.contains("<strong>bold</strong>"));
         assert_eq!(value.enter_actions, 1);
         assert!(RichText::render(RichRequest { markdown: "Before {{key:enter}} after".into(), ..Default::default() }).is_err());
+    }
+    #[test]
+    fn enter_requires_a_top_level_paragraph_and_skips_action_separators() {
+        for markdown in ["```text\n{{key:enter}}\n```", "<pre>\n{{key:enter}}\n</pre>", "Before\n{{key:enter}}\nAfter", "    {{key:enter}}"] {
+            assert!(RichText::render(RichRequest { markdown: markdown.into(), ..Default::default() }).is_err(), "{markdown}");
+        }
+        assert_eq!(render(r"Literal \{{key:enter}}").enter_actions, 0);
+        let value = render("\n{{key:enter}}\n\n{{key:enter}}\n");
+        assert!(matches!(&value.steps[..], [RichStep::Enter, RichStep::Enter]));
     }
     #[test]
     fn tab_actions_separate_rich_fragments() {
