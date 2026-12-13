@@ -205,7 +205,9 @@ async function finishConnect(tabId, callback, browserAuth, version) {
 		version = await clear();
 		await connection.write(version, () => chrome.storage.local.set({ tokens: issued, account: issued.account }));
 		issued = null;
+		connection.assert(version);
 		await chrome.tabs.remove(tabId).catch(() => undefined);
+		connection.assert(version);
 		await sync();
 	} catch (error) {
 		if (issued) await revoke(server, issued).catch(() => undefined);
@@ -329,14 +331,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 				return { connected: !!data.tokens, account: data.tokens?.account, count: data.items?.length || 0, lastSync: data.lastSync, bridgeVerified: platform.os === 'cros' || await claim(false), prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
 			}
 			case 'cancel-connect': {
-				connectJob = null;
-				const completing = !!completionJob;
-				completionJob = null;
-				const version = invalidateConnection(completing);
-				await connection.write(version, async () => {
-					if (completing) await clearStorage();
-					await chrome.storage.session.remove(['browserAuth', 'browserAuthError']);
-				});
+				if (completionJob) await disconnect();
+				else {
+					connectJob = null;
+					await connection.write(invalidateConnection(), () => chrome.storage.session.remove(['browserAuth', 'browserAuthError']));
+				}
 				return { cancelled: true };
 			}
 			case 'snapshot': { const data = await chrome.storage.local.get(['items', 'prefix']); return { items: data.items || [], prefix: data.prefix || ';' }; }

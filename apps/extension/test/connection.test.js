@@ -169,6 +169,8 @@ for (const action of ['disconnect', 'cancel-connect']) test(`${action} waits for
 	const fixture = await Fixture.start(); const reached = Fixture.deferred(); const release = Fixture.deferred();
 	delete fixture.data.tokens;
 	fixture.session.browserAuth = { startedAt: Date.now(), state: 'state', verifier: 'verifier', redirect: 'https://app.typerelay.com/oauth/browser-callback' };
+	const revocations = [];
+	fixture.revoke = async options => { revocations.push([options.method, options.headers.Authorization]); return Response.json({}); };
 	fixture.beforeTokens = async () => { reached.resolve(); await release.promise; };
 	fixture.update(1, { url: 'https://app.typerelay.com/oauth/browser-callback?state=state&code=code' });
 	await reached.promise;
@@ -177,6 +179,7 @@ for (const action of ['disconnect', 'cancel-connect']) test(`${action} waits for
 	release.resolve();
 	assert.equal((await cancelling).ok, true);
 	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(revocations, [['DELETE', 'Bearer renewed']]);
 	await fixture.signedOut();
 });
 
