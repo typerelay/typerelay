@@ -533,7 +533,7 @@ impl Database {
             let id = library["_id"].as_str().context("Missing library ID")?;
             let records = self.records_with_personal(id, &library, &personal)?;
             let canonical = Self::entries(&records)?;
-            Bridge::validate(&canonical)?;
+            Bridge::snapshot(&canonical, true)?;
             let size = serde_json::to_vec(&canonical)?.len();
             ensure!(size <= 1048576, SnapshotLimit("Library exceeds 1 MiB"));
             total += size;
@@ -549,7 +549,7 @@ impl Database {
                 entries.push(entry);
             }
         }
-        let mut snapshot = Bridge::validate(&entries)?;
+        let mut snapshot = Bridge::snapshot(&entries, true)?;
         for (library, records, _) in libraries {
             for record in records.iter().filter(|record| record["state"] == "active" && !collisions.contains(record["effective_trigger"].as_str().unwrap_or(""))) {
                 for asset in record["content"]["assets"].as_array().into_iter().flatten() {
@@ -729,6 +729,7 @@ impl Database {
         let records = self.records(&file.id)?;
         let old = records.iter().find(|record| record["id"] == id).cloned();
         if let Some(entry) = &entry && old.as_ref().is_none_or(|old| old["trigger"] != entry.trigger) { self.validate_new_abbreviations([(entry.trigger.as_str(), id.as_str())])?; }
+        if let Some(entry) = &entry && entry.kind == "rich_text" { Bridge::validate(std::slice::from_ref(entry))?; }
         let base = old.as_ref().and_then(|record| record["revision"].as_i64());
         let value = entry.as_ref().map(|entry| entry.value());
         if let (Some(old), Some(value)) = (&old, &value) && Self::same_edit(old, value) { return Ok(current); }
@@ -843,6 +844,7 @@ impl Database {
                     }
                     next["trigger"] = value["trigger"].clone();
                     next["content"] = value["content"].clone(); next["title"] = value["title"].clone();
+                    if next["content"]["type"] == "rich_text" { Bridge::validate(&Self::entries(std::slice::from_ref(&next))?)?; }
                 }
                 self.put_record(id, &next)?;
             } else {
@@ -2179,6 +2181,31 @@ mod tests {
         db.connection.execute("DELETE FROM meta WHERE key='personal_abbreviations'",[]).unwrap();assert!(version()>before);
     }
     use super::*;
+    #[test]
+    fn legacy_unsafe_rich_enter_pauses_only_its_trigger_and_remains_repairable() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let file = db.import("Legacy", "matches: [{trigger: bad, replace: Placeholder}, {trigger: good, replace: Original}]").unwrap();
+        let mut record = db.record(&file.id, &file.ids[0]).unwrap().unwrap();
+        let markdown = "```\n{{key:enter}}\n```";
+        record["content"] = json!({"version":2,"type":"rich_text","markdown":markdown,"text":""});
+        db.put_record(&file.id, &record).unwrap();
+        let file = db.editor("Legacy").unwrap();
+        assert_eq!(file.entries[0].replace, markdown);
+        let file = db.edit(&file, Some(1), Some(Fixture::entry("good","Edited"))).unwrap();
+        let mut engine = typerelay_core::Engine::new(db.snapshot().unwrap());
+        for c in ";bad".chars() { engine.feed(typerelay_core::Input::Character(c)); }
+        assert!(engine.feed(typerelay_core::Input::Space).is_none());
+        for c in ";good".chars() { engine.feed(typerelay_core::Input::Character(c)); }
+        assert_eq!(engine.feed(typerelay_core::Input::Space).unwrap().text, "Edited");
+        let unsafe_entry = file.entries[0].clone();
+        assert!(db.edit(&file, Some(0), Some(unsafe_entry.clone())).is_err());
+        let destination = db.create("Other").unwrap();
+        assert!(db.edit_move(&file, 0, unsafe_entry.clone(), &destination.id).is_err());
+        let fixed = Match { replace: "Before\n{{key:enter}}\nAfter".into(), ..unsafe_entry };
+        db.edit(&file, Some(0), Some(fixed)).unwrap();
+        assert_eq!(db.snapshot().unwrap().len(), 2);
+    }
     #[test]
     fn personal_abbreviations_are_offline_overlays_with_independent_revisions() {
         let fixture=Fixture::new(); let db=fixture.db();
