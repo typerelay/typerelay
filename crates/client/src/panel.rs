@@ -128,6 +128,15 @@ impl Panel {
 mod tests {
     use super::*;
     #[test]
+    fn rich_trailing_newline_does_not_duplicate_confirmation_enter() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path()).unwrap();
+        db.import("Actions", "matches:\n- trigger: submit\n  type: rich_text\n  replace: |\n    **First**\n\n    {{key:enter}}\n").unwrap();
+        let hit = Panel::search(root.path(), "submit", None).unwrap().remove(0);
+        let steps = Panel::steps_at(root.path(), &hit, Default::default(), false, (0,0)).unwrap();
+        assert!(matches!(ClipboardStep::with_confirmation(steps, true).as_slice(), [ClipboardStep::Payload(first), ClipboardStep::Enter] if first.plain == "First"));
+    }
+    #[test]
     fn panel_converts_template_and_rich_tab_actions_in_order() {
         let root=tempfile::tempdir().unwrap();
         let db=Database::open(root.path()).unwrap();
