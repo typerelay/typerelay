@@ -152,3 +152,59 @@ for (const action of ['library', 'search']) test('a delayed snippet form cannot 
 	assert.equal(document.querySelector('#editor').textContent, action === 'library' ? 'second' : 'first');
 	assert.equal(modal.classList.contains('show'), action === 'search');
 });
+
+test('removing an unrelated library reruns an interrupted search and ignores the canceled reply', async t => {
+	const { dom, client, search } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const stale = Promise.withResolvers();
+	search.value = 'keep';
+	let calls = 0;
+	client.request = async path => {
+		assert.equal(path, 'search?q=keep');
+		return ++calls === 1 ? stale.promise : '<div>Current</div>';
+	};
+	const pending = client.filter();
+	await client.apply({ library: { _id: 'other', revision: 2, deleted: true } });
+	stale.resolve('<div>Old</div>');
+	await pending;
+	assert.equal(calls, 2);
+	assert.equal(dom.window.document.querySelector('#search-results').textContent, 'Current');
+});
+
+test('a failed personal search refresh is retried on the next unchanged poll', async t => {
+	const { dom, client, search } = await Fixture.open();
+	t.after(() => dom.window.close());
+	client.libraries.set('one', { shared: true, snippets: [{ id: 'entry', trigger: 'team' }] });
+	search.value = 'mine';
+	let searches = 0;
+	client.toast = () => {};
+	client.request = async path => {
+		if (path.startsWith('sync?')) return { accessible: ['one'], cursor: 2, updates: [], conflicts: [], personal_abbreviations: [{ snippet: 'entry', trigger: 'mine', revision: 1 }] };
+		if (++searches === 1) throw Error('Offline');
+		return '<div>Found</div>';
+	};
+	await client.poll();
+	await client.poll();
+	await client.poll();
+	assert.equal(searches, 2);
+	assert.equal(dom.window.document.querySelector('#search-results').textContent, 'Found');
+});
+
+test('one sync response applies multiple libraries and refilters just once', async t => {
+	const { dom, client, search } = await Fixture.open();
+	t.after(() => dom.window.close());
+	dom.window.document.body.insertAdjacentHTML('beforeend', '<div id="libraries"></div>');
+	const updates = Array.from({ length: 6 }, (_, index) => ({ library: { _id: String(index), state: 'active', shared: true, revision: 3, snippets: [{ id: 'item' + index, trigger: 'team' }] }, html: '<article data-id="' + index + '"></article>', fragments: [] }));
+	const calls = [];
+	search.value = 'mine';
+	client.request = async path => {
+		calls.push(path);
+		if (path.startsWith('sync?')) return { updates, accessible: updates.map(item => item.library._id), cursor: 1, conflicts: [], personal_abbreviations: [{ snippet: 'item1', trigger: 'mine', revision: 1 }] };
+		return '<div>Found</div>';
+	};
+	await client.poll();
+	assert.deepEqual(calls, ['sync?cursor=0', 'search?q=mine']);
+	assert.equal(client.libraries.size, 6);
+	assert.equal(client.libraries.get('1').snippets[0].effective_trigger, 'mine');
+	assert.equal(client.libraries.get('2').snippets[0].abbreviation_collision, true);
+});

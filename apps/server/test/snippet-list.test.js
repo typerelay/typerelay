@@ -738,3 +738,41 @@ test('a slow conflict response cannot restore a control removed by unsharing', a
 	await poll;
 	assert.equal(document.querySelector('[data-conflict]'), null);
 });
+
+test('changing a draft after losing a save response reuses the saved snippet and guards the next edit', async t => {
+	const { client, window, library } = await SyncFixture.create(t);
+	client.submitting = true;
+	client.formOperation = window.crypto.randomUUID();
+	const initial = client.formOperation;
+	const saved = { id: 'entry', revision: 1, title: 'First', content: { type: 'plain_text', text: 'First' } };
+	const requests = [];
+	client.request = async (path, method, body) => {
+		if (!body) {
+			assert.equal(path, 'operations/' + initial);
+			return { found: true, saved_revision: 1, library: { ...library, snippets: [saved] } };
+		}
+		requests.push(body);
+		throw Error('Lost reply');
+	};
+	for (const title of ['First', 'Second', 'Second']) await assert.rejects(client.snippet('entry', { title }, library, null), /Lost reply/);
+	assert.notEqual(requests[1].operation_id, initial);
+	assert.equal(requests[1].changes[0].base_revision, 1);
+	assert.equal(requests[1].changes[0].base.content.text, 'First');
+	assert.deepEqual(requests[1], requests[2]);
+});
+
+test('a receipt lookup cannot silently rebase a draft on a different user’s later revision', async t => {
+	const { client, window, library } = await SyncFixture.create(t);
+	client.submitting = true;
+	client.formOperation = window.crypto.randomUUID();
+	let writes = 0;
+	client.poll = async () => {};
+	client.request = async (path, method, body) => {
+		if (!body) return { found: true, saved_revision: 2, library: { ...library, snippets: [{ id: 'entry', revision: 3 }] } };
+		writes++;
+		throw Error('Lost reply');
+	};
+	await assert.rejects(client.snippet('entry', { title: 'First' }, library, null), /Lost reply/);
+	await assert.rejects(client.snippet('entry', { title: 'Second' }, library, null), /previous save completed/);
+	assert.equal(writes, 1);
+});

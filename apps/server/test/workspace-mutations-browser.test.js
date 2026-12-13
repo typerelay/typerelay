@@ -173,3 +173,20 @@ for (const action of ['restore', 'empty']) test(`Trash ${action} clears committe
 	assert.equal(document.querySelector('#empty-trash').textContent, 'Empty Trash (1)');
 	assert.equal(document.querySelector('[data-trash-id=snippet-retained]'), unaffected);
 });
+
+test('a delayed group save cannot restore a removed option or roll back its revision', async t => {
+	const group = { _id: 'group', name: 'Sales', revision: 2, users: ['user'] };
+	const render = () => pug.renderFile('./views/ajax/group.pug', { group, team: { members: [{ user: 'user', profile: { email: 'user@example.test' } }] }, ctx: { role: 'owner' } });
+	const { client, document } = await Fixture.open(t, '<ul id="groups">' + render() + '</ul><div data-member="member"><button data-remove-member="member"></button></div>');
+	const pending = Promise.withResolvers();
+	client.confirm = async () => true;
+	client.refreshBilling = async () => {};
+	client.request = async path => path === 'team/groups/group' ? pending.promise : { removed: { user: 'user', groups: [{ id: 'group', revision: 4 }] } };
+	const save = client.onSubmit({ target: document.querySelector('[data-group-form]'), preventDefault() {} });
+	await client.onClick({ target: document.querySelector('[data-remove-member]') });
+	group.revision = 3;
+	pending.resolve({ group, html: render() });
+	await save;
+	assert.equal(document.querySelector('[data-group]').dataset.revision, '4');
+	assert.equal(document.querySelector('option[value=user]'), null);
+});

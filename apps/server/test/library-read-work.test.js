@@ -150,3 +150,25 @@ test('incremental sync reuses the library snapshot for visible Trash entries', a
 	]);
 	assert.equal(findLibraries.mock.callCount(), 1);
 });
+
+test('web responses omit duplicate records, keep copy data and preserve the native protocol', async t => {
+	const { Server } = await import('../app.js');
+	const text = 'x'.repeat(32000);
+	const item = { id: 'entry', title: 'A', revision: 1, state: 'active', content: { version: 1, type: 'plain_text', text }, replace: text };
+	const value = library('one', { permissions: { edit: true }, snippets: [item], records: [item] });
+	t.mock.method(Libraries, 'personalize', async (ctx, libraries) => libraries);
+	const response = {};
+	const run = async headers => Server.result({ req: { headers }, json(result) { response.value = result; } }, ctx, { libraries: [value] });
+	await run({ 'x-typerelay-web': '1' });
+	const { library: compact, html, fragments } = response.value.updates[0];
+	assert.equal(response.value.libraries, undefined);
+	assert.equal(compact.records, undefined);
+	assert.equal(compact.snippets[0].content.text, text);
+	assert.equal(compact.snippets[0].replace, undefined);
+	assert.doesNotMatch(html, /data-record=/);
+	assert.ok(fragments[0].html.includes(text));
+	assert.ok(JSON.stringify(response.value).length < 3 * text.length);
+	await run({});
+	assert.equal(response.value.libraries[0].records[0].content.text, text);
+	assert.equal(response.value.updates[0].library.snippets[0].replace, text);
+});

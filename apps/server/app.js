@@ -208,7 +208,7 @@ export class Server {
 			await AdminSettings.application(req, res, profile, ctx);
 			const whiteLabelSettings = Support.admin(ctx) ? WhiteLabel.domainSettings(account) : WhiteLabel.serialize(account);
 			for (const record of accounts) delete record.white_label?.claim_token;
-			res.render('app', { productUpdatesEnabled: ProductUpdates.eligible(req), news: req.path === '/news', product_updates: req.path === '/news' ? await ProductUpdates.listProductUpdates() : null, importFormats: Libraries.importFormats, accounts, account, ctx, libraries: await Libraries.list(ctx), team: await Team.list(ctx), profile, avatarStyles, ...Billing.locals(account, ctx, usage), whiteLabelSettings });
+			res.render('app', { productUpdatesEnabled: ProductUpdates.eligible(req), news: req.path === '/news', product_updates: req.path === '/news' ? await ProductUpdates.listProductUpdates() : null, importFormats: Libraries.importFormats, accounts, account, ctx, libraries: await Libraries.list(ctx), webLibrary: Server.webLibrary, team: await Team.list(ctx), profile, avatarStyles, ...Billing.locals(account, ctx, usage), whiteLabelSettings });
 		});
 		app.get('/snippet-assets/:account/:id', async (req, res) => { const ctx = await Security.context(req, req.params.account); const asset = await Assets.get(ctx, req.params.id, true); res.set({ 'Content-Type': asset.mime_type, 'Content-Length': String(asset.size), ETag: `"${asset.id}"`, 'Cache-Control': 'private, max-age=31536000, immutable' }).send(asset.data); });
 		app.use('/api/v1', (req, res) => res.status(426).json({ error: 'Upgrade TypeRelay: rich text requires sync protocol 6', protocol: 6 }));
@@ -350,6 +350,11 @@ export class Server {
 		app.get('/api/v2/sync', async (req, res) => {
 			const result = await Libraries.download(req.ctx, Number(req.query.cursor || 0), req.headers['x-typerelay-personal-abbreviations'] === '1');
 			Libraries.assertTabCompatibility(req.ctx, result);
+			if (req.headers['x-typerelay-web'] === '1') {
+				const { accessible, cursor, personal_abbreviations, conflicts, libraries } = result;
+				const updates = libraries.map(library => library.deleted ? { library: { _id: library._id, revision: library.revision, deleted: true } } : Server.presentation(library, true));
+				return res.json({ accessible, cursor, personal_abbreviations, updates, conflicts: conflicts.map(({ _id, library }) => ({ _id, library })) });
+			}
 			res.json({ ...result, statistics_identity: { account: req.ctx.account, user: req.ctx.user, device: req.ctx.device || null } });
 		});
 		app.post('/api/v2/conflicts/:id', async (req, res) => Server.result(res, req.ctx, await Libraries.mutateV2(req, (ctx, session) => Libraries.resolve(ctx, req.params.id, req.body, session), { conflict: req.params.id })));
@@ -381,7 +386,10 @@ export class Server {
 		app.get('/api/v2/forms/:kind', Server.form);
 		app.get('/api/v2/editor/:id', async (req, res) => {
 			const library = Libraries.view(req.ctx, await Libraries.get(req.ctx, req.params.id));
-			if (req.query.format === 'json') return res.json({ library, html: Support.render('./views/ajax/editor.pug', { library }), card: Support.render('./views/ajax/library.pug', { library }) });
+			if (req.query.format === 'json') {
+				const compact = req.headers['x-typerelay-web'] === '1';
+				return res.json({ library: compact ? Server.webLibrary(library) : library, html: Support.render('./views/ajax/editor.pug', { library }), card: Support.render('./views/ajax/library.pug', { library, compact }) });
+			}
 			res.render('ajax/editor', { library });
 		});
 		app.get('/api/v2/fragments/:type/:id', async (req, res) => {
@@ -479,16 +487,23 @@ export class Server {
 		const team = kind === 'library' && library && ctx.entitlements.capabilities.sharing ? await Team.list(ctx) : null;
 		res.render('ajax/form', { kind, importFormat: Libraries.importFormats[kind === 'snippetslab' ? 'snippetslab' : query.format], destinations, library, conflict, current, snippet: conflict?.local ? Libraries.entry(conflict.local) : current, team, ctx });
 	}
-	static presentation(library) {
-		return { library, html: Support.render('./views/ajax/library.pug', { library }), fragments: library.snippets.map(snippet => ({ id: snippet.id, revision: snippet.revision, html: Support.render('./views/ajax/snippet.pug', { snippet, library }) })) };
+	static webLibrary({ records, snippets, ...library }) {
+		return { ...library, snippets: snippets.map(({ rich_html, replace, ...snippet }) => snippet) };
+	}
+	static presentation(library, compact = false) {
+		return { library: compact ? Server.webLibrary(library) : library, html: Support.render('./views/ajax/library.pug', { library, compact }), fragments: library.snippets.map(snippet => ({ id: snippet.id, revision: snippet.revision, html: Support.render('./views/ajax/snippet.pug', { snippet, library }) })) };
 	}
 	static async result(res, ctx, result) {
 		Libraries.assertTabCompatibility(ctx, result);
 		if (result.import_summary) result.import_summary_html = Support.render('./views/ajax/import-summary.pug', result.import_summary);
 		if (result.libraries) result.libraries = await Libraries.personalize(ctx, result.libraries);
 		if (result.library) [result.library] = await Libraries.personalize(ctx, [result.library]);
-		if (result.libraries) return res.json({ ...result, updates: result.libraries.map(Server.presentation) });
-		res.json(result.library ? { ...result, ...Server.presentation(result.library) } : result);
+		const compact = res.req?.headers?.['x-typerelay-web'] === '1';
+		if (result.libraries) {
+			const { libraries, ...rest } = result;
+			return res.json({ ...(compact ? rest : result), updates: libraries.map(library => Server.presentation(library, compact)) });
+		}
+		res.json(result.library ? { ...result, ...Server.presentation(result.library, compact) } : result);
 	}
 }
 if (process.env.NODE_ENV !== 'test') {

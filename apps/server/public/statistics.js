@@ -7,7 +7,7 @@ export class Statistics {
 		this.trend = this.modal.querySelector('#statistics-trend'); this.trendObserver = new ResizeObserver(() => { if (this.report) this.chart(); }); this.trendObserver.observe(this.trend);
 		this.modal.addEventListener('show.bs.modal', () => { void this.load().catch(error => client.toast(error.message, 'error')); this.timer = setInterval(() => void this.load().catch(() => undefined), 30000); });
 		this.modal.addEventListener('hidden.bs.modal', () => { ++this.version; clearInterval(this.timer); });
-		this.filters.addEventListener('change', event => { document.querySelectorAll('[data-statistics-custom]').forEach(node => { node.hidden = this.filters.elements.range.value !== 'custom'; }); if (event.target.name === 'scope') { this.preferences.inert = true; this.dirty = false; void this.submit(this.filters, event.target); } });
+		this.filters.addEventListener('change', event => { document.querySelectorAll('[data-statistics-custom]').forEach(node => { node.hidden = this.filters.elements.range.value !== 'custom'; }); if (event.target.name === 'scope') { this.preferences.inert = true; void this.submit(this.filters, event.target); } });
 		this.preferences.addEventListener('input', () => { this.dirty = true; });
 		for (const form of [this.filters, this.preferences]) form.addEventListener('submit', event => { event.preventDefault(); event.stopPropagation(); void this.submit(form, event.submitter); });
 		document.querySelector('#statistics-export').addEventListener('click', () => void this.export());
@@ -30,7 +30,18 @@ export class Statistics {
 		} catch (error) { this.client.toast(error.message, 'error'); } finally { if (button) button.disabled = false; }
 	}
 	async load() {
-		const version = ++this.version; const query = this.query().toString(); const report = await this.client.request('statistics?' + query);
+		const version = ++this.version; const query = this.query().toString();
+		let report;
+		try { report = await this.client.request('statistics?' + query); }
+		catch (error) {
+			if (version !== this.version) return;
+			const scope = this.filters.elements.scope;
+			if (this.report && this.report.scope !== scope.value) {
+				scope.value = this.report.scope;
+				this.preferences.inert = false;
+			}
+			throw error;
+		}
 		if (version !== this.version || query !== this.query().toString()) return;
 		if (report.scope !== this.filters.elements.scope.value) return;
 		if (this.preferences.inert || (this.report && this.report.scope !== report.scope)) this.dirty = false;
@@ -105,7 +116,14 @@ export class Statistics {
 				this.flushRequested = false;
 				const keys = Object.keys(localStorage).filter(key => key.startsWith(prefix));
 				for (let offset = 0; offset < keys.length; offset += 100) {
-					const events = keys.slice(offset, offset + 100).map(key => JSON.parse(localStorage.getItem(key))).filter(Boolean);
+					const events = [];
+					for (const key of keys.slice(offset, offset + 100)) {
+						const raw = localStorage.getItem(key);
+						let event;
+						try { event = JSON.parse(raw); } catch { /* Drop only the damaged record. */ }
+						if (event?.event_id && prefix + event.event_id === key) events.push(event);
+						else if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+					}
 					if (!events.length) continue;
 					const result = await this.client.request('statistics/events', 'POST', { events });
 					for (const id of [...result.accepted, ...result.discarded]) localStorage.removeItem(prefix + id);

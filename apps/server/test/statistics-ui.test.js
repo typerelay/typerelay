@@ -150,3 +150,36 @@ test('changing reports blocks edits until the new preferences arrive', async t =
 	assert.equal(rate.value, '30');
 	assert.equal(view.dirty, false);
 });
+
+test('failed scope change restores the visible report scope and its preference controls', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const scope = statistics.filters.elements.scope;
+	statistics.report = Fixture.report();
+	statistics.preferences.inert = true;
+	scope.value = 'team';
+	statistics.client.request = async () => { throw Error('Offline'); };
+	statistics.client.toast = message => assert.equal(message, 'Offline');
+	await statistics.submit(statistics.filters, scope);
+	assert.equal(scope.value, 'personal');
+	assert.equal(statistics.preferences.inert, false);
+	assert.equal(scope.disabled, false);
+});
+
+test('malformed usage data cannot block other events or remove another user’s data', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	const storage = dom.window.localStorage;
+	statistics.queuePrefix = () => 'me:';
+	storage.setItem('me:broken', '{');
+	storage.setItem('me:other', '{"event_id":"good"}');
+	storage.setItem('me:good', '{"event_id":"good"}');
+	storage.setItem('someone:broken', '{');
+	statistics.client.request = async (path, method, { events }) => {
+		assert.equal(events.length, 1);
+		assert.equal(events[0].event_id, 'good');
+		return { accepted: ['good'], discarded: [] };
+	};
+	await statistics.flush();
+	assert.deepEqual(Object.keys(storage), ['someone:broken']);
+});

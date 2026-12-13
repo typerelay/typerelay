@@ -1140,3 +1140,17 @@ test('unsharing by another admin commits, returns only the access removal and sa
 	assert.equal(current.snippets.length, library.snippets.length);
 	assert.deepEqual(await disable(), expected);
 });
+
+test('a web receipt keeps the committed snippet revision even when the latest library has advanced', async () => {
+	const ctx = Fixture.owner;
+	const { library } = await Fixture.create(ctx);
+	const snippet = library.snippets[0];
+	const body = { operation_id: randomUUID(), base_revision: library.revision, changes: [Fixture.change(snippet, 'First revision')] };
+	const req = { ctx, body, method: 'POST', route: { path: '/api/v2/libraries/:id/snippets' }, params: { id: library._id } };
+	const result = await Libraries.mutateV2(req, (fresh, session) => Libraries.upload(fresh, library._id, body, session));
+	const edited = result.library.snippets.find(item => item.id === snippet.id);
+	await Fixture.upload(ctx, result.library, [Fixture.change(edited, 'Newer revision')]);
+	const receipt = await Libraries.receipt(ctx, (await Libraries.operation(ctx, body.operation_id)).result);
+	assert.equal(receipt.saved_revision, edited.revision);
+	assert.equal(receipt.library.snippets.find(item => item.id === snippet.id).revision, edited.revision + 1);
+});

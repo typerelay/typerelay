@@ -609,6 +609,13 @@ export class Libraries {
 			result = await action(ctx, session);
 			Libraries.assertTabCompatibility(requested, result);
 			const stored = { ...result };
+			// Receipts otherwise return the latest state, which can include another editor's changes.
+			if (options.v2?.route === '/api/v2/libraries/:id/snippets' && body.changes.length === 1 && !result.conflicts.length) stored.saved_revision = result.library.snippets.find(row => row.id === body.changes[0].id)?.revision;
+			if (options.v2?.route === '/api/v2/libraries/:id') stored.saved_revision = result.library?.revision;
+			if (result.personal_snippet) {
+				const row = result.personal_abbreviations.find(row => row.snippet === result.personal_snippet);
+				if (row && !row.conflicts?.some(item => item.id === operation)) stored.saved_revision = row.revision;
+			}
 			if (result.library) { stored.library_id = result.library._id; delete stored.library; }
 			if (stored.libraries) { stored.library_ids = stored.libraries.map(library => library._id); delete stored.libraries; }
 			delete stored.html;
