@@ -233,17 +233,20 @@ test('a late deletion poll cannot put a displaced row back on the current page',
 	} finally { dom.window.close(); }
 });
 
-test('a completed deletion fills the vacant account row and corrects the pager', async () => {
+for (const page of [1, 2]) test(`a completed deletion redirects page ${page} to the last available page without losing filters`, async () => {
 	const deleting = Fixture.result('old', 1, 'Old', 'deleting');
-	const dom = await Fixture.browser('accounts', { accounts: [deleting.account], total: 51, pages: 2 });
+	const query = { plan: 'free', page };
+	const dom = await Fixture.browser('accounts', { accounts: [deleting.account], total: 51, pages: 2, page, query }, '?' + new URLSearchParams(query) + '#accounts');
 	const { document, AdminUI } = dom.window;
 	try {
-		const pager_html = pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 1, query: {} });
-		AdminUI.request = async path => path.endsWith('/deletion') ? { deleted: 'old' } : { rows: [Fixture.result('replacement', 1)], total: 50, pager_html };
+		const pager_html = pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 1, query });
+		const rows = Array.from({ length: 50 }, (_, index) => Fixture.result('remaining-' + index, 1));
+		AdminUI.request = async path => path.endsWith('/deletion') ? { deleted: 'old' } : { rows, page: 1, total: 50, pager_html };
 		await AdminUI.poll();
 		assert.equal(document.querySelector('#account-old'), null);
-		assert.ok(document.querySelector('#account-replacement'));
+		assert.equal(document.querySelector('#admin-accounts').rows.length, 50);
 		assert.equal(document.querySelector('#account-total').textContent, '50');
 		assert.equal(document.querySelector('#account-pager span').textContent, 'Page 1 of 1');
+		assert.equal(dom.window.location.href, 'https://app.example.test/admin?plan=free&page=1#accounts');
 	} finally { dom.window.close(); }
 });

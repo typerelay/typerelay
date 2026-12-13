@@ -55,7 +55,7 @@ export class Admin {
 			const { format, ...query } = req.query;
 			if (format !== 'fragments') return res.json(await AdminAccounts.list(req.query));
 			const result = await AdminAccounts.list(query);
-			res.json({ rows: result.accounts.map(Admin.fragment), total: result.total, pager_html: Support.render('./views/ajax/admin-account-pager.pug', result) });
+			res.json({ rows: result.accounts.map(Admin.fragment), page: result.page, total: result.total, pager_html: Support.render('./views/ajax/admin-account-pager.pug', result) });
 		});
 		router.get('/api/accounts/new/form', (req, res) => res.render('ajax/admin-account-form', { account: null, password: Security.generatedPassword() }));
 		router.get('/api/accounts/:id/form', async (req, res) => res.render('ajax/admin-account-form', { account: await AdminAccounts.get(req.params.id) }));

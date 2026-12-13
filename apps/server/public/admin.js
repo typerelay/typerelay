@@ -78,8 +78,13 @@ export class AdminUI {
 		const version = ++AdminUI.accountsVersion;
 		const query = new URLSearchParams(search);
 		query.set('format', 'fragments');
-		const { rows, total, pager_html } = await AdminUI.request('/admin/api/accounts?' + query);
+		const { rows, page, total, pager_html } = await AdminUI.request('/admin/api/accounts?' + query);
 		if (version !== AdminUI.accountsVersion || search !== location.search) return;
+		if (page && page !== Number(query.get('page') || 1)) {
+			const url = new URL(location.href);
+			url.searchParams.set('page', page);
+			history.replaceState(history.state, '', url);
+		}
 		const range = document.createRange(); range.selectNodeContents(container);
 		const focused = document.activeElement;
 		const focusedRow = focused.closest('tr[data-account-id]');

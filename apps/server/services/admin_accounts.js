@@ -43,9 +43,13 @@ export class AdminAccounts {
 			const owners = await Models.Member.find({ user: { $in: users.map(user => user._id) }, role: 'owner' }).select('account').lean();
 			filter.$or = [{ name: regex }, { _id: { $in: owners.map(owner => owner.account) } }, ...(/^[a-f0-9]{24}$/.test(q) ? [{ _id: q }] : [])];
 		}
-		const page = Math.max(1, Math.min(100000, Number.parseInt(query.page, 10) || 1));
-		const [accounts, total] = await Promise.all([Models.Account.find(filter).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * 50).limit(50).lean(), Models.Account.countDocuments(filter)]);
-		return { accounts: await AdminAccounts.decorate(accounts), page, total, pages: Math.ceil(total / 50), query };
+		const requested = Math.max(1, Math.min(100000, Number.parseInt(query.page, 10) || 1));
+		const load = page => Models.Account.find(filter).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * 50).limit(50).lean();
+		const [rows, total] = await Promise.all([load(requested), Models.Account.countDocuments(filter)]);
+		const pages = Math.ceil(total / 50);
+		const page = Math.min(requested, Math.max(1, pages));
+		const accounts = requested === page || !total ? rows : await load(page);
+		return { accounts: await AdminAccounts.decorate(accounts), page, total, pages, query };
 	}
 	static ownerVersion(owner) { return Support.hash(JSON.stringify([owner._id, owner.name, owner.email])); }
 	static async get(id) {
