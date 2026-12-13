@@ -133,7 +133,7 @@ const SnippetAsset = mongoose.model('SnippetAsset', snippetAssetSchema);
 const Migration = mongoose.model('Migration', new mongoose.Schema({ key: { type: String, unique: true }, completed: Boolean }, { 'read': 'secondaryPreferred' }));
 const MigrationBackup = mongoose.model('MigrationBackup', new mongoose.Schema({ key: { type: String, unique: true }, source_collection: String, payload: mixed }, { 'read': 'secondaryPreferred' }));
 const Device = mongoose.model('Device', new mongoose.Schema({ account: objectid, user: objectid, name: String, oauth_client: { type: String, enum: ['typerelay-desktop', 'typerelay-mobile', 'typerelay-browser'] }, client_type: { type: String, enum: ['desktop', 'cli', 'mobile', 'browser'] }, os: { type: String, enum: ['macos', 'windows', 'linux', 'ios', 'android', 'web'] }, last_active: Date, access: String, access_expires: Date, refresh: String, refresh_expires: Date, revoked: { type: Boolean, default: false } }, { timestamps: true, 'read': 'secondaryPreferred' }));
-Device.schema.add({ sso_revision: Number });
+Device.schema.add({ sso_revision: Number, pending_replacement_for: objectid });
 const change = new mongoose.Schema({ account: objectid, sequence: Number, library: objectid, kind: String, departures: [String] }, { 'read': 'secondaryPreferred' });
 change.index({ account: 1, sequence: 1 }, { unique: true });
 const Change = mongoose.model('Change', change);

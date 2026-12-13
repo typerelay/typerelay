@@ -165,6 +165,27 @@ test('resuming a legacy or conflicted draft never adopts the current record key'
  } finally { dom.window.close(); }
 });
 
+test('a stale or pre-upgrade draft cannot change libraries through the editor selector', async () => {
+ const { dom, app, state, library, a, document } = await detailFixture();
+ try {
+  app.input = app.$;
+  library.permissions.edit = true;
+  state.libraries.push({ ...library, _id: 'other', name: 'Other' });
+  for (const record_key of [undefined, 'stale']) {
+   const editing = { id: a.id, operation_id: 'existing', library: library._id, record_revision: a.revision, record_key };
+   state.draft = { editing, fields: { trigger: 'original', replace: 'Offline draft' } };
+   await app.resumeDraft();
+   const selector = document.querySelector('#edit-library');
+   assert.equal(selector.disabled, true);
+   assert.ok(document.querySelector('#save-as-new'));
+   selector.value = 'other';
+   selector.dispatchEvent(new dom.window.Event('change'));
+   assert.equal(app.editing.id, a.id);
+   assert.equal(app.editing.library, library._id);
+  }
+ } finally { dom.window.close(); }
+});
+
 test('fill fields preserve an initial newline in a multiline default', async () => {
  const { dom, app, document, library, a } = await detailFixture();
  try {
@@ -346,6 +367,7 @@ test('a resumed stale draft saves as new without overwriting the original or dup
   finishEdit(); await assert.rejects(attempt, /This snippet changed/); assert.equal(dom.window.document.getElementById('editor-content').inert, false); assert.equal(app.editorSaving, false); assert.equal(saves[0].id, 'original'); assert.equal(saves[0].record_revision, 1);
   const copy = app.saveAsNew(); await app.saveAsNew(); await assert.rejects(copy, /Connection unavailable/);
   assert.equal(dom.window.document.querySelector('#save').disabled, false); assert.equal(saves.length, 2); const pending = saves[1]; assert.equal(pending.id, undefined); assert.equal(pending.record_revision, undefined); assert.notEqual(pending.operation_id, 'old-operation');
+  assert.equal(pending.source_library, 'library');
   assert.equal(pending.entry.trigger, ''); assert.equal(pending.entry.replace, 'Hello {{name}}'); assert.equal(pending.entry.variables.name.required, true);
   assert.equal(draft.fields.replace, 'Hello {{name}}'); assert.equal(draft.fields.trigger, '');
   await app.save(); assert.equal(dom.window.document.getElementById('editor-content').inert, false); assert.equal(app.editorSaving, false); assert.equal(saves[2].operation_id, pending.operation_id); assert.equal(copies.size, 1); assert.equal(draft, null);

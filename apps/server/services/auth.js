@@ -289,24 +289,32 @@ export class Auth {
 				await Security.credential(ctx, ticket.data);
 				Support.assert(Boolean(ticket.data.reconnect) === Boolean(reconnect), 'Invalid reconnect request', 401);
 				if (reconnect) {
-					const previous = await Support.transactionRead(Device.findOne({ _id: Support.id(body.reconnect_device), account: ticket.account, user: ticket.data.user, oauth_client: 'typerelay-mobile', client_type: 'mobile', os: ticket.data.os, refresh: Support.hash(reconnect) }).lean(), session);
+					const owner = { account: ticket.account, user: ticket.data.user, oauth_client: 'typerelay-mobile', client_type: 'mobile', os: ticket.data.os };
+					const previous = await Support.transactionRead(Device.findOne({ ...owner, _id: Support.id(body.reconnect_device), refresh: Support.hash(reconnect) }).lean(), session);
 					Support.assert(previous, 'Could not verify this mobile device. Check the account and sign in again.', 401);
-					if (!previous.revoked && previous.refresh_expires > new Date()) {
-						await Security.credential(ctx, previous);
-						await Billing.assertDevice(ctx, previous, session);
-						device = previous;
-					} else {
-						// Fresh PKCE approval can enroll a replacement. Never revive a revoked or expired grant.
-						if (!previous.revoked) {
-							Support.assert(previous.access_expires <= new Date(), 'Wait for the current device session to expire and reconnect again.', 409);
-							await Device.updateOne({ _id: previous._id }, { $set: { revoked: true } }, { session });
+					// Support.context fences the account in this transaction. A retry can claim only an unused replacement.
+					if (previous.revoked) replaced = String(previous._id);
+					const candidate = replaced ? await Support.transactionRead(Device.findOne({ ...owner, pending_replacement_for: previous._id, revoked: false }).lean(), session) : previous;
+					if (candidate) {
+						let staleSso = false;
+						if (candidate.sso_revision !== ticket.data.sso_revision) {
+							const account = await Billing.account(ctx.account, session);
+							try { Security.checkSso(account, candidate.sso_revision); }
+							catch (error) { if (error.status !== 401 && error.code !== 'sso_required') throw error; staleSso = true; }
 						}
-						replaced = String(previous._id);
+						if (!staleSso && candidate.refresh_expires > new Date()) {
+							await Billing.assertDevice(ctx, candidate, session);
+							device = candidate;
+						} else {
+							Support.assert(staleSso || candidate.access_expires <= new Date(), 'Wait for the current device session to expire and reconnect again.', 409);
+							await Device.updateOne({ _id: candidate._id }, { $set: { revoked: true } }, { session });
+							replaced = String(previous._id);
+						}
 					}
 				}
 				if (!device) {
 					await Billing.assertDeviceEnrollment(ctx, session, body.client_id);
-					[device] = await Device.create([{ account: ticket.account, user: ticket.data.user, name: ticket.data.name, sso_revision: ticket.data.sso_revision, client_type: ticket.data.client_type, os: ticket.data.os, oauth_client: ticket.data.client || 'typerelay-desktop' }], { session });
+					[device] = await Device.create([{ account: ticket.account, user: ticket.data.user, name: ticket.data.name, sso_revision: ticket.data.sso_revision, ...(replaced && { pending_replacement_for: replaced }), client_type: ticket.data.client_type, os: ticket.data.os, oauth_client: ticket.data.client || 'typerelay-desktop' }], { session });
 				}
 				await Ticket.deleteOne({ _id: ticket._id }, { session });
 			} else {
@@ -321,7 +329,7 @@ export class Auth {
 			// Keep the current refresh grant usable if the reconnect response or native credential write fails.
 			const credentials = { access: Support.hash(access), access_expires: new Date(Date.now() + 900000) };
 			if (!reconnect || replaced) Object.assign(credentials, { refresh: Support.hash(refresh), refresh_expires: new Date(Date.now() + 90 * 86400000) });
-			await Device.updateOne({ _id: device._id }, { $set: credentials, $max: { last_active: new Date() } }, { session });
+			await Device.updateOne({ _id: device._id }, { $set: credentials, $max: { last_active: new Date() }, ...(!replaced && device.pending_replacement_for && { $unset: { pending_replacement_for: 1 } }) }, { session });
 		});
 		return { access_token: access, refresh_token: reconnect && !replaced ? reconnect : refresh, ...(replaced && { replaced_device: replaced }), token_type: 'Bearer', expires_in: 900, account: String(device.account), device: String(device._id), ...(device.oauth_client === 'typerelay-browser' ? {} : { user: String(device.user) }) };
 	}
@@ -332,7 +340,10 @@ export class Auth {
 		await Security.credential(ctx, device);
 		await Billing.assertDevice(ctx, device);
 		// Minute precision is enough for "last active"; skip the write on every other request.
-		if (!device.last_active || +device.last_active < Date.now() - 60000) await Device.updateOne({ _id: device._id, revoked: false }, { $max: { last_active: new Date() } }, { timestamps: false });
+		if (device.pending_replacement_for) {
+			const claim = await Device.updateOne({ _id: device._id, access: device.access, revoked: false }, { $unset: { pending_replacement_for: 1 }, $max: { last_active: new Date() } }, { timestamps: false });
+			Support.assert(claim.matchedCount, 'Device authentication expired or revoked', 401);
+		} else if (!device.last_active || +device.last_active < Date.now() - 60000) await Device.updateOne({ _id: device._id, revoked: false }, { $max: { last_active: new Date() } }, { timestamps: false });
 		return { ...ctx, device: String(device._id), sso_revision: device.sso_revision };
 	}
 	static scopes = scopes;
