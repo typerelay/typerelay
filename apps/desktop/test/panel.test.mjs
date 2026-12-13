@@ -739,3 +739,40 @@ test('copy, cancellation and failed exports keep image Recovery protected until 
   assert.equal(f.calls.findLast(call=>call.name==='dismiss_recovery').args.id,item.id);
  }finally{f.dom.window.close();}
 });
+
+test('manual and background sync update blank search after the first and last snippet',async()=>{
+ const f=await Fixture.create();try{
+  const {panel,callbacks}=f;
+  const empty=f.dom.window.document.querySelector('#empty-state');
+  let snippets=0;
+  const original=panel.invoke;
+  panel.invoke=async(name,args)=>name==='libraries'?[{id:'mine',name:'Mine',snippets}]:original(name,args);
+  panel.query.focus();
+  await callbacks['sync-notice']({payload:{running:false}});
+  assert.equal(empty.hidden,false);
+  snippets=1;
+  await callbacks['background-sync']();
+  assert.equal(empty.hidden,true);
+  snippets=0;
+  await callbacks['background-sync']();
+  assert.equal(empty.hidden,false);
+  assert.equal(f.dom.window.document.activeElement,panel.query);
+  assert.equal(f.pending.length,0);
+ }finally{f.dom.window.close();}
+});
+
+test('background sync refreshes open results without ending an explicit sync',async()=>{
+ const f=await Fixture.create();try{
+  const {panel,callbacks,pending}=f;
+  panel.connection('connected');
+  panel.query.value='example';panel.rows=[Fixture.hit('old')];panel.render();panel.query.focus();
+  callbacks['sync-notice']({payload:{running:true}});
+  const refresh=callbacks['background-sync']();
+  assert.equal(pending[0].query,'example');
+  pending[0].resolve([]);await refresh;
+  assert.equal(panel.rows.length,0);
+  assert.equal(panel.syncRunning,true);
+  assert.equal(f.dom.window.document.querySelector('#sync').disabled,true);
+  assert.equal(f.dom.window.document.activeElement,panel.query);
+ }finally{f.dom.window.close();}
+});

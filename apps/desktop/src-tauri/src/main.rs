@@ -17,7 +17,7 @@ use typerelay_client::clipboard_payload::ClipboardPayload;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 #[derive(Default)]
-struct Runtime { generation:AtomicU64, prompt_transition:Mutex<()>, root:PathBuf, #[cfg(any(target_os="windows",target_os="macos"))] usage:Option<std::sync::mpsc::SyncSender<(Hit,&'static str,usize)>>, target:Mutex<Option<platform::Target>>, last:Mutex<Option<platform::Target>>, erase:Mutex<usize>, confirm_enter:Mutex<bool>, #[cfg(target_os="macos")] deferred:Mutex<Option<platform::DeferredInput>>, #[cfg(target_os="windows")] cancelled:Mutex<Option<std::sync::Arc<AtomicBool>>>, busy:AtomicBool, syncing:AtomicBool, authenticating:AtomicBool, cancel_auth:AtomicBool, auth_error:Mutex<String>, prompting:AtomicBool, prompt_hit:Mutex<Option<Hit>>, settings:AtomicBool, suggestions:AtomicBool, status:Mutex<String>, capture_status:Mutex<String>, #[cfg(any(target_os="windows",target_os="macos"))] expansion_started:AtomicBool, #[cfg(target_os="linux")] registration:Mutex<Option<typerelay_client::desktop::Registration>>, #[cfg(target_os="linux")] engine:Mutex<Option<std::process::Child>>, #[cfg(target_os="linux")] closing:AtomicBool, #[cfg(target_os="linux")] linux_setup:AtomicBool, #[cfg(target_os="linux")] keyboard_change:Mutex<()> }
+struct Runtime { generation:AtomicU64, prompt_transition:Mutex<()>, root:PathBuf, #[cfg(any(target_os="windows",target_os="macos"))] usage:Option<std::sync::mpsc::SyncSender<(Hit,&'static str,usize)>>, target:Mutex<Option<platform::Target>>, last:Mutex<Option<platform::Target>>, erase:Mutex<usize>, confirm_enter:Mutex<bool>, #[cfg(target_os="macos")] deferred:Mutex<Option<platform::DeferredInput>>, #[cfg(target_os="windows")] cancelled:Mutex<Option<std::sync::Arc<AtomicBool>>>, busy:AtomicBool, syncing:AtomicBool, sync_stamp:Mutex<Option<std::time::SystemTime>>, authenticating:AtomicBool, cancel_auth:AtomicBool, auth_error:Mutex<String>, prompting:AtomicBool, prompt_hit:Mutex<Option<Hit>>, settings:AtomicBool, suggestions:AtomicBool, status:Mutex<String>, capture_status:Mutex<String>, #[cfg(any(target_os="windows",target_os="macos"))] expansion_started:AtomicBool, #[cfg(target_os="linux")] registration:Mutex<Option<typerelay_client::desktop::Registration>>, #[cfg(target_os="linux")] engine:Mutex<Option<std::process::Child>>, #[cfg(target_os="linux")] closing:AtomicBool, #[cfg(target_os="linux")] linux_setup:AtomicBool, #[cfg(target_os="linux")] keyboard_change:Mutex<()> }
 impl Runtime {
     fn active_generation(&self,generation:u64)->Result<()> {ensure!(self.generation.load(Ordering::SeqCst)==generation,"Panel was dismissed");Ok(())}
 	#[cfg(target_os="linux")]
@@ -137,7 +137,17 @@ impl Runtime {
         let result={let mut notice=notify_rust::Notification::new();notice.appname("TypeRelay").summary(if error{"TypeRelay — Error"}else{"TypeRelay"}).body(message);if error{notice.urgency(notify_rust::Urgency::Critical).timeout(notify_rust::Timeout::Never).action("dismiss","Dismiss");}#[cfg(target_os="windows")]notice.app_id(&app.config().identifier);notice.show().map(|_|()).map_err(anyhow::Error::from)};
         if let Err(failure)=result{eprintln!("TypeRelay notification unavailable: {failure:#}");app.dialog().message(format!("{message}\n\nNative notifications are unavailable: {failure:#}")).title("TypeRelay").kind(tauri_plugin_dialog::MessageDialogKind::Error).show(|_|{});}
     }
+    // Sync atomically replaces this file after each cycle, even when another process owns the worker.
+    fn sync_stamp(root:&std::path::Path)->Option<std::time::SystemTime>{
+        std::fs::metadata(root.join("sync/status")).and_then(|file|file.modified()).ok()
+    }
+    fn sync_changed(&self)->bool{
+        let mut previous=self.sync_stamp.lock().unwrap();
+        let Some(current)=Self::sync_stamp(&self.root) else {return false;};
+        previous.replace(current)!=Some(current)
+    }
     fn sync_notice(app:&tauri::AppHandle,message:&str,running:bool) {
+        if !running {app.state::<Runtime>().sync_changed();}
         let _=app.emit("sync-notice",json!({"running":running}));
         Self::notice(app,message,message.starts_with("Sync failed")||message.contains("need attention"));
     }
@@ -659,9 +669,10 @@ fn main() {
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
         let root=Paths::config_dir()?; Database::open(&root.join("snippets"))?;
         {use tauri_plugin_deep_link::DeepLinkExt;#[cfg(target_os="linux")]app.deep_link().register_all()?;let callback_root=root.clone();app.deep_link().on_open_url(move|event|for url in event.urls(){let _=Sync::receive_callback(&callback_root,url.as_str());});if let Some(urls)=app.deep_link().get_current()?{for url in urls{let _=Sync::receive_callback(&root,url.as_str());}}}
+        let sync_stamp=Runtime::sync_stamp(&root);
         Sync::worker(root.clone(),root.join("snippets"));
         let config=Panel::settings(&root)?;
-		app.manage(Runtime{generation:AtomicU64::new(0),prompt_transition:Mutex::new(()),root:root.clone(),#[cfg(any(target_os="windows",target_os="macos"))] usage:Some(Panel::usage_recorder(root.join("snippets"))),target:Mutex::new(None),last:Mutex::new(None),erase:Mutex::new(0),confirm_enter:Mutex::new(false),#[cfg(target_os="macos")] deferred:Mutex::new(None),#[cfg(target_os="windows")] cancelled:Mutex::new(None),busy:AtomicBool::new(false),syncing:AtomicBool::new(false),authenticating:AtomicBool::new(false),cancel_auth:AtomicBool::new(false),auth_error:Mutex::new(String::new()),prompting:AtomicBool::new(false),prompt_hit:Mutex::new(None),settings:AtomicBool::new(false),suggestions:AtomicBool::new(false),status:Mutex::new(String::new()),capture_status:Mutex::new(String::new()),#[cfg(any(target_os="windows",target_os="macos"))] expansion_started:AtomicBool::new(false),#[cfg(target_os="linux")] registration:Mutex::new(None),#[cfg(target_os="linux")] engine:Mutex::new(None),#[cfg(target_os="linux")] closing:AtomicBool::new(false),#[cfg(target_os="linux")] linux_setup:AtomicBool::new(false), #[cfg(target_os="linux")] keyboard_change:Mutex::new(())});
+		app.manage(Runtime{generation:AtomicU64::new(0),prompt_transition:Mutex::new(()),root:root.clone(),#[cfg(any(target_os="windows",target_os="macos"))] usage:Some(Panel::usage_recorder(root.join("snippets"))),target:Mutex::new(None),last:Mutex::new(None),erase:Mutex::new(0),confirm_enter:Mutex::new(false),#[cfg(target_os="macos")] deferred:Mutex::new(None),#[cfg(target_os="windows")] cancelled:Mutex::new(None),busy:AtomicBool::new(false),syncing:AtomicBool::new(false),sync_stamp:Mutex::new(sync_stamp),authenticating:AtomicBool::new(false),cancel_auth:AtomicBool::new(false),auth_error:Mutex::new(String::new()),prompting:AtomicBool::new(false),prompt_hit:Mutex::new(None),settings:AtomicBool::new(false),suggestions:AtomicBool::new(false),status:Mutex::new(String::new()),capture_status:Mutex::new(String::new()),#[cfg(any(target_os="windows",target_os="macos"))] expansion_started:AtomicBool::new(false),#[cfg(target_os="linux")] registration:Mutex::new(None),#[cfg(target_os="linux")] engine:Mutex::new(None),#[cfg(target_os="linux")] closing:AtomicBool::new(false),#[cfg(target_os="linux")] linux_setup:AtomicBool::new(false), #[cfg(target_os="linux")] keyboard_change:Mutex::new(())});
 		app.manage(update::UpdateState::default());
 		if observation::Observation::start(app.handle()).is_err(){*app.state::<Runtime>().status.lock().unwrap()="Snippet suggestions are unavailable: local storage could not be opened".into();}
 		#[cfg(target_os="macos")]
@@ -680,7 +691,21 @@ fn main() {
 		#[cfg(target_os="linux")]
 		Runtime::setup_linux(app.handle().clone(),false);
         let handle=app.handle().clone();
-        std::thread::spawn(move||loop { if Runtime::capture_supported()&&let Some(window)=handle.get_webview_window("panel")&& !window.is_visible().unwrap_or(false)&& let Ok(target)=platform::Target::capture(){*handle.state::<Runtime>().last.lock().unwrap()=Some(target);} std::thread::sleep(std::time::Duration::from_millis(150)); });
+        std::thread::spawn(move||{
+            let mut last_check=std::time::Instant::now();
+            loop {
+                if let Some(window)=handle.get_webview_window("panel") {
+                    let state=handle.state::<Runtime>();
+                    if window.is_visible().unwrap_or(false) {
+                        if last_check.elapsed()>=std::time::Duration::from_secs(1) {
+                            last_check=std::time::Instant::now();
+                            if !state.syncing.load(Ordering::SeqCst)&&state.sync_changed(){let _=handle.emit("background-sync",());}
+                        }
+                    }else if Runtime::capture_supported()&&let Ok(target)=platform::Target::capture(){*state.last.lock().unwrap()=Some(target);}
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        });
         #[cfg(target_os="linux")]
         {
             app.manage(typerelay_client::panel_ipc::PanelIpc::register()?);
@@ -753,6 +778,20 @@ mod tests {
 
 #[cfg(test)]
 mod generation_tests {
+    #[test]
+    fn completed_sync_changes_only_publish_once_even_with_unchanged_status_text() {
+        let temp=tempfile::tempdir().unwrap();
+        let runtime=super::Runtime{root:temp.path().to_owned(),..Default::default()};
+        let path=temp.path().join("sync/status");
+        assert!(!runtime.sync_changed());
+        super::Paths::atomic_write(&path,b"Synced",false).unwrap();
+        assert!(runtime.sync_changed());
+        assert!(!runtime.sync_changed());
+        let modified=std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified+std::time::Duration::from_secs(2)).unwrap();
+        assert!(runtime.sync_changed());
+        assert!(!runtime.sync_changed());
+    }
     #[test]
     fn dismissed_generation_cannot_dispatch_after_reopen() {
         let runtime=super::Runtime::default();
