@@ -985,3 +985,27 @@ test('an expired incomplete checkout does not block an unused trial or its next 
 	assert.equal(trial.billing.stripe_subscription_id, undefined);
 	assert.equal(Billing.hasSubscription(trial), false);
 });
+
+test('a mobile reconnect recovers an unclaimed replacement once at the Free machine limit', async () => {
+	const account = await Account.create({ name: 'Reconnect at quota' });
+	const user = String(Fixture.owner._id);
+	await Member.create({ user, account: account._id, role: 'owner' });
+	const connect = async previous => {
+		const verifier = Support.token();
+		const body = { client_id: 'typerelay-mobile', client_type: 'mobile', os: 'ios', account: String(account._id), redirect_uri: 'com.typerelay.mobile://oauth/callback', code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'), state: Support.token(), ...(previous && { reconnect: '1' }) };
+		const callback = new URL(await Auth.authorize(user, body));
+		return Auth.exchange({ grant_type: 'authorization_code', client_id: body.client_id, redirect_uri: body.redirect_uri, code_verifier: verifier, code: callback.searchParams.get('code'), ...(previous && { reconnect_device: previous.device, reconnect_token: previous.refresh_token }) });
+	};
+	const original = await connect();
+	const active = await connect(original);
+	assert.equal(active.device, original.device);
+	await Device.updateOne({ _id: active.device }, { $set: { revoked: true } });
+	const lost = await connect(active);
+	const recovered = await connect(active);
+	assert.notEqual(recovered.device, active.device);
+	assert.equal(recovered.device, lost.device);
+	await assert.rejects(Auth.bearer(lost.access_token), /expired or revoked/);
+	assert.equal((await Auth.bearer(recovered.access_token)).device, recovered.device);
+	await assert.rejects(connect(active), { code: 'plan_limit' });
+	assert.equal(await Device.countDocuments({ account: account._id, revoked: false }), 1);
+});
