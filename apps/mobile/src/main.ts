@@ -56,7 +56,7 @@ export class MobileApp {
  static editorDirty = false;
  static editorCloseJob: Promise<void> = Promise.resolve();
  static detailRequest = 0;
- static trashCountRequest = 0;
+ static trashRequest = 0;
  static detailSelection: SnippetSelection | null = null;
  static detailClosing: Promise<void> | null = null;
  static $(id: string) { return document.getElementById(id)!; }
@@ -117,7 +117,7 @@ export class MobileApp {
    const access_token = await Auth.access(force); Auth.assert(version);
    const request = ++MobileApp.stateRequest;
    const state = await Native.call('sync', { server, access_token });
-   MobileApp.applyState(state, version, request);
+   if (MobileApp.applyState(state, version, request) && MobileApp.screen === 'settings') await MobileApp.refreshTrash();
   };
   const job = (async () => {
    MobileApp.$('sync-status').textContent = 'Syncing…';
@@ -172,7 +172,7 @@ export class MobileApp {
     if (detail.classList.contains('show')) detail.addEventListener('shown.bs.modal', hideEmptyDetail, { once: true });
    } else if (MobileApp.$('edit-from-detail')) MobileApp.$('edit-from-detail').hidden = !current.library.permissions.edit;
   }
-  if (!Auth.tokens) MobileApp.$('email-confirmation').hidden = true;
+  if (!Auth.tokens) { MobileApp.$('email-confirmation').hidden = true; MobileApp.$('trash-count').textContent = ''; }
   MobileApp.$('settings-pending').textContent = String(state.pending);
   MobileApp.$('settings-conflicts').textContent = String(state.conflicts.length);
   MobileApp.$('settings-server').textContent = Auth.server || 'Not signed in';
@@ -211,6 +211,7 @@ export class MobileApp {
   ++MobileApp.detailRequest;
   const version = Auth.version;
   await MobileApp.editorCloseJob; if (MobileApp.clearingDraft) await MobileApp.draftJob; Auth.assert(version);
+  if (MobileApp.editing || MobileApp.editorSaving) return;
   if (!MobileApp.library(library._id).permissions.edit) throw new Error('Library is read-only');
   if (replacedOperation) {
    const original = MobileApp.state.draft?.editing;
@@ -227,13 +228,14 @@ export class MobileApp {
    const current = MobileApp.library(library._id);
    if (!current.permissions.edit || current.audience !== destination.audience) throw new Error('Library access changed. Review the destination again.');
   }
+  if (MobileApp.editing || MobileApp.editorSaving) return;
   MobileApp.richView?.destroy(); MobileApp.richView = null;
   MobileApp.$('editor-content').replaceChildren(MobileApp.fragment(edit({ libraries: MobileApp.state.libraries, library, snippet, draft })));
   MobileApp.editing = { ...(draft?.editing || { library: library._id, id: snippet?.id, revision: library.editor_revision, record_revision: snippet?.revision, record_key: snippet?.record_key, operation_id: crypto.randomUUID() }), destination_audience: destination.audience };
   MobileApp.editorDirty = Boolean(draft);
   if (draft) { for (const id of ['title', 'trigger', 'replace']) if (id in draft.fields) MobileApp.input(id).value = draft.fields[id]; MobileApp.$('template-options').dataset.variables = JSON.stringify(draft.variables || {}); }
   MobileApp.template = new TemplateEditor(MobileApp);
-  MobileApp.configureEditor();
+  MobileApp.configureEditor(draft?.richSource === false ? undefined : draft?.fields?.replace);
   const typeLabels: Record<string, string> = { plain_text: 'Text', code: 'Code', rich_text: 'Rich text' };
   const typeButton = MobileApp.$('snippet-type-button'); const typeMenu = MobileApp.$('snippet-type-menu');
   typeButton.onclick = () => MobileApp.toggleAnchoredMenu(MobileApp.$('type-picker'), typeMenu, typeButton);
@@ -263,7 +265,7 @@ export class MobileApp {
   MobileApp.$('form-modal').classList.add('is-drawer');
   Modal.getOrCreateInstance(MobileApp.$('form-modal')).show();
  }
- static configureEditor() {
+ static configureEditor(sourceMarkdown?: string) {
   MobileApp.richView?.destroy(); MobileApp.richView = null;
   const rich = MobileApp.input('snippet-type').value === 'rich_text'; MobileApp.$('rich-options').hidden = !rich;
   if (rich) MobileApp.richView = new RichEditor(MobileApp.input('replace'), MobileApp.$('rich-editor'), MobileApp.$('rich-toolbar'), {
@@ -272,6 +274,11 @@ export class MobileApp {
    remote: (url: string) => MobileApp.remoteImage('assets/remote', { url }),
    refresh: (id: string) => MobileApp.remoteImage(`assets/${id}/refresh`, {}),
   });
+  if (MobileApp.richView && sourceMarkdown !== undefined) {
+   // Enter source mode before template preview can normalize the saved Markdown.
+   MobileApp.richView.toggleSource();
+   MobileApp.input('replace').value = sourceMarkdown;
+  }
   MobileApp.template.attach();
   MobileApp.observer?.disconnect();
   MobileApp.assetURLs = new Map();
@@ -305,7 +312,7 @@ export class MobileApp {
   MobileApp.richView?.content();
   const fields = Object.fromEntries(['title','trigger','snippet-type','language','replace','edit-library'].map(id => [id, MobileApp.input(id).value]));
   const original = MobileApp.template?.original;
-  await MobileApp.writeDraft({ editing: MobileApp.editing, fields, original: ['plain_text', 'template'].includes(original?.type) ? original : undefined, variables: MobileApp.template?.variables || {} });
+  await MobileApp.writeDraft({ editing: MobileApp.editing, fields, richSource: !!MobileApp.richView?.source, original: ['plain_text', 'template'].includes(original?.type) ? original : undefined, variables: MobileApp.template?.variables || {} });
  }
  static writeDraft(draft: object | null) {
   MobileApp.draftJob = MobileApp.draftJob.catch(() => undefined).then(() => Native.call('draft', { draft }));
@@ -313,15 +320,18 @@ export class MobileApp {
  }
  static async clearDraft() {
   clearTimeout(MobileApp.draftTimer);
+  const owner = MobileApp.editing;
   MobileApp.clearingDraft = true;
   const editor = MobileApp.$('editor-content'); editor.inert = true;
   try {
    await MobileApp.writeDraft(null);
+   if (owner !== MobileApp.editing) return false;
    MobileApp.editing = null; MobileApp.editorDirty = false;
+   return true;
   } finally { MobileApp.clearingDraft = false; editor.inert = MobileApp.editorSaving; }
  }
  static saveAsNew = async () => {
-  const save = MobileApp.$('save') as HTMLButtonElement; if (save.disabled || !MobileApp.editing?.id) return;
+  const save = MobileApp.$('save') as HTMLButtonElement; if (save.disabled || MobileApp.editorSaving || MobileApp.clearingDraft || !MobileApp.editing?.id) return;
   MobileApp.editing = { library: MobileApp.editing.library, source_library: MobileApp.editing.source_library || MobileApp.editing.library, destination_audience: MobileApp.editing.destination_audience, revision: MobileApp.editing.revision, operation_id: crypto.randomUUID() };
   MobileApp.input('trigger').value = ''; MobileApp.editorDirty = true;
   MobileApp.$('save-as-new').hidden = true; MobileApp.$('delete-editor-item').hidden = true;
@@ -329,6 +339,7 @@ export class MobileApp {
   try { await MobileApp.save(); } finally { save.disabled = false; }
  };
  static save = async () => {
+  if (MobileApp.editorSaving || MobileApp.clearingDraft) return;
   const editor = MobileApp.$('editor-content'); editor.inert = true; MobileApp.editorSaving = true;
   try {
    if (MobileApp.richView) await Promise.all(MobileApp.richView.pending);
@@ -522,7 +533,7 @@ export class MobileApp {
   MobileApp.$('reconnect').onclick = () => { void MobileApp.busy(MobileApp.$('reconnect') as HTMLButtonElement, () => Auth.begin(Auth.server)); };
   MobileApp.$('keyboard-settings').onclick = () => { void Native.plugin.keyboardSettings().catch(MobileApp.error); };
   MobileApp.configureSwipeSettings();
-  void MobileApp.refreshTrashCount();
+  void MobileApp.refreshTrash();
   MobileApp.$('logout').onclick = () => { void MobileApp.busy(MobileApp.$('logout') as HTMLButtonElement, MobileApp.signOut); };
  }
  static async signOut() {
@@ -593,51 +604,85 @@ export class MobileApp {
  }
  static async deleteSnippet(library: Library, snippet: Snippet, closeEditor = false) {
   if (!library.permissions.edit) throw new Error('This library is read-only.');
-  const revision = closeEditor ? MobileApp.editing?.record_revision : snippet.revision;
-  const record_key = closeEditor ? MobileApp.editing?.record_key : snippet.record_key;
+  const owner = closeEditor ? MobileApp.editing : null;
+  if (closeEditor && (!owner || owner.library !== library._id || owner.id !== snippet.id || MobileApp.editorSaving || MobileApp.clearingDraft)) return false;
+  const revision = owner ? owner.record_revision : snippet.revision;
+  const record_key = owner ? owner.record_key : snippet.record_key;
   const session = Auth.version;
   if (!record_key || record_key !== snippet.record_key || revision !== snippet.revision) throw new Error('This snippet changed. Your draft is kept. Reopen the current snippet to move it to Trash.');
   const result = await Swal.fire({ title: 'Move snippet to Trash?', text: snippet.title || snippet.trigger || 'Untitled snippet', icon: 'warning', showCancelButton: true, confirmButtonText: 'Move to Trash' });
   if (!result.isConfirmed) return false;
   Auth.assert(session);
+  if (owner && (owner !== MobileApp.editing || MobileApp.editorSaving || MobileApp.clearingDraft)) return false;
   const key = JSON.stringify([session, library._id, snippet.id, record_key]);
   const request = MobileApp.pendingDeletes.get(key) || { library: library._id, id: snippet.id, record_key, record_revision: snippet.revision, operation_id: crypto.randomUUID() };
   MobileApp.pendingDeletes.set(key, request);
-  await Native.call('delete', request); Auth.assert(session);
-  if (closeEditor) { await MobileApp.clearDraft(); Modal.getInstance(MobileApp.$('form-modal'))?.hide(); }
+  let cleared = false;
+  const editor = owner && MobileApp.$('editor-content');
+  if (editor) { editor.inert = true; MobileApp.editorSaving = true; }
+  try {
+   await Native.call('delete', request); Auth.assert(session);
+   if (owner && owner === MobileApp.editing) cleared = await MobileApp.clearDraft();
+  } finally {
+   if (editor) { editor.inert = false; MobileApp.editorSaving = false; }
+  }
+  Auth.assert(session);
+  if (cleared && !MobileApp.editing) Modal.getInstance(MobileApp.$('form-modal'))?.hide();
   await MobileApp.load(); Auth.assert(session); MobileApp.pendingDeletes.delete(key); MobileApp.toast('Snippet moved to Trash'); void MobileApp.sync().catch(MobileApp.error);
   return true;
  }
- static async refreshTrashCount() {
-  const request = ++MobileApp.trashCountRequest; const session = Auth.version;
-  const count = await Native.call('trash').then(items => items.length, () => 0);
-  if (request === MobileApp.trashCountRequest && session === Auth.version) MobileApp.$('trash-count').textContent = count ? String(count) : '';
+ static async refreshTrash() {
+  const request = ++MobileApp.trashRequest; const session = Auth.version;
+  const items = await Native.call('trash').catch(() => null);
+  if (!items || request !== MobileApp.trashRequest || session !== Auth.version) return;
+  MobileApp.$('trash-count').textContent = items.length ? String(items.length) : '';
+  const body = document.querySelector<HTMLElement>('#detail-modal.show [data-trash-list]');
+  if (!body) return;
+  let next = body.querySelector('[data-trash-id]');
+  const rows = new Map([...body.querySelectorAll<HTMLElement>('[data-trash-id]')].map(row => [row.dataset.trashId!, row]));
+  for (const item of items) {
+   const key = JSON.stringify([item.type, item.library, item.id]);
+   const existing = rows.get(key);
+   rows.delete(key);
+   const row = existing?.querySelector<HTMLElement>('[data-target]')?.dataset.target === JSON.stringify(item) ? existing : MobileApp.fragment(trashRow({ item }));
+   if (row !== next) {
+    const active = document.activeElement as HTMLElement | null;
+    const action = active && existing?.contains(active) && active.dataset.trashAction;
+    body.insertBefore(row, next);
+    if (existing !== row) existing?.remove();
+    if (action) row.querySelector<HTMLElement>(`[data-trash-action="${action}"]`)?.focus({ preventScroll: true });
+   }
+   next = row.nextElementSibling;
+  }
+  for (const row of rows.values()) if (!row.querySelector('button:disabled')) row.remove();
+  body.querySelector<HTMLElement>('.empty-state')!.hidden = !!body.querySelector('[data-trash-id]');
  }
  static async showTrash() {
   const version = ++MobileApp.detailRequest; const session = Auth.version;
-  const items = await Native.call('trash');
-  if (version !== MobileApp.detailRequest || session !== Auth.version) return;
+  let request, items;
+  do {
+   request = ++MobileApp.trashRequest;
+   items = await Native.call('trash');
+   if (version !== MobileApp.detailRequest || session !== Auth.version) return;
+  } while (request !== MobileApp.trashRequest);
+  MobileApp.$('trash-count').textContent = items.length ? String(items.length) : '';
   const panel = MobileApp.fragment(trash({ items })) as HTMLElement;
   const body = panel.querySelector('.modal-body')!;
   panel.onclick = event => {
    const button = (event.target as Element).closest<HTMLButtonElement>('[data-trash-action]');
    if (!button || button.disabled) return;
-   const id = button.closest<HTMLElement>('[data-trash-id]')!.dataset.trashId;
+   const row = button.closest<HTMLElement>('[data-trash-id]')!;
    void MobileApp.busy(button, async () => {
     const action = button.dataset.trashAction!; const target = JSON.parse(button.dataset.target!);
     if (action === 'purge') { const confirmation = await Swal.fire({ title: 'Delete permanently?', text: target.name, icon: 'warning', showCancelButton: true, confirmButtonText: 'Delete permanently' }); if (!confirmation.isConfirmed) return; }
     Auth.assert(session);
-    const result = await Native.call('trash_action', { trash_action: action, target, operation_id: button.dataset.operation ||= crypto.randomUUID() });
+    await Native.call('trash_action', { trash_action: action, target, operation_id: button.dataset.operation ||= crypto.randomUUID() });
     if (session !== Auth.version) return;
     if (version === MobileApp.detailRequest) {
-     const affected = [...body.querySelectorAll<HTMLElement>('[data-trash-id]')].find(row => row.dataset.trashId === id);
-     if (affected && action === 'restore' && target.type === 'library') {
-      for (const item of result.items) if (item.type === 'snippet' && item.library === target.library) affected.before(MobileApp.fragment(trashRow({ item })));
-     }
-     affected?.remove();
+     row.remove();
      body.querySelector<HTMLElement>('.empty-state')!.hidden = !!body.querySelector('[data-trash-id]');
     }
-    await Promise.all([MobileApp.load(), MobileApp.refreshTrashCount()]);
+    await Promise.all([MobileApp.load(), MobileApp.refreshTrash()]);
     if (session !== Auth.version) return;
     MobileApp.toast(action === 'restore' ? 'Item restored' : 'Item permanently deleted'); void MobileApp.sync().catch(MobileApp.error);
    });
@@ -646,18 +691,29 @@ export class MobileApp {
   MobileApp.$('detail-modal').classList.add('is-drawer'); Modal.getOrCreateInstance(MobileApp.$('detail-modal')).show();
  }
  static async discardDraft(closeEditor = false) {
+  const owner = MobileApp.editing; const session = Auth.version;
+  if (!!owner !== closeEditor) return;
   const result = await Swal.fire({ title: 'Discard draft?', text: 'The unsaved snippet draft will be removed from this device.', icon: 'warning', showCancelButton: true, confirmButtonText: 'Discard draft' });
-  if (!result.isConfirmed) return;
-  await MobileApp.clearDraft();
+  if (!result.isConfirmed || owner !== MobileApp.editing || MobileApp.editorSaving || MobileApp.clearingDraft) return;
+  Auth.assert(session);
+  if (!await MobileApp.clearDraft()) return;
   if (closeEditor) Modal.getInstance(MobileApp.$('form-modal'))?.hide();
   await MobileApp.load(); MobileApp.toast('Draft discarded');
  }
  static async finishEditorClose() {
-  MobileApp.observer?.disconnect(); MobileApp.assetURLs = new Map();
   const editing = MobileApp.editing;
-  if (editing && MobileApp.editorDirty) await MobileApp.persistDraft(); else MobileApp.editing = null;
+  if (editing && MobileApp.editorDirty) {
+   try {
+    await MobileApp.persistDraft();
+    await MobileApp.load();
+   } catch (error) {
+    if (MobileApp.editing === editing) Modal.getOrCreateInstance(MobileApp.$('form-modal')).show();
+    throw error;
+   }
+  }
+  MobileApp.editing = null; MobileApp.editorDirty = false;
+  MobileApp.observer?.disconnect(); MobileApp.assetURLs = new Map();
   MobileApp.richView?.destroy(); MobileApp.richView = null; MobileApp.selectObserver?.disconnect();
-  if (editing) await MobileApp.load();
  }
  static restoreLoginServer() {
   const advanced = MobileApp.$('advanced-server') as HTMLDetailsElement;

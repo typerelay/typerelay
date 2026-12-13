@@ -373,24 +373,13 @@ impl Mobile {
     fn state(db: &Database) -> Result<Value> {
         let transaction = db.connection.unchecked_transaction()?;
         let mut libraries = Vec::new();
-        let collisions = db.abbreviation_collisions()?;
         let identity = db.meta("mobile_identity")?.or(db.meta("statistics_identity")?).unwrap_or_default();
-        for mut library in db.libraries()? {
-            if library["state"] != "active" || library["permissions"]["read"] != true { continue; }
-            let id = library["_id"].as_str().context("Missing library ID")?;
-            let file = db.editor_id(id)?;
-            let synced=db.synced(id)?;
-            let mut records = db.effective_records(id)?;
-            records.retain(|record| record["state"] == "active");
+        for (mut library, mut records) in db.editor_libraries()? {
             for record in &mut records {
                 record["record_key"] = json!(Self::record_key(&identity, &library, record)?);
-                record["abbreviation_collision"] = json!(collisions.contains(record["effective_trigger"].as_str().unwrap_or("")));
             }
             library["records"] = Value::Array(records);
-            library["name"] = json!(file.name);
-            library["editor_revision"] = json!(file.revision);
             library["audience"] = json!(Database::audience(&library));
-            library["synced"] = json!(synced);
             libraries.push(library);
         }
         let snapshot_libraries = libraries.iter().cloned().map(|mut library| { library.as_object_mut().unwrap().remove("editor_revision"); library }).collect::<Vec<_>>();
