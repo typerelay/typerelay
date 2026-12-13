@@ -17,7 +17,7 @@ If you are over the Free snippet limit after a downgrade, you can edit existing 
 
 Both paid plans start at one purchased seat. Pending invitations reserve seats. Purchase enough seats in Subscription before inviting or adding people. An active Pro trial allows up to five users. Seat reductions and Team-to-Pro changes take effect at renewal after current members and invitations fit the target.
 
-Scheduled reductions reserve the future capacity immediately. Cancel a scheduled change in Subscription before choosing another plan or seat count. Stripe confirms upgrades using the exact plan and seat count selected in TypeRelay. The general customer portal manages invoices, payment details, billing details, and cancellation; plan and seat selection starts in TypeRelay.
+Scheduled reductions reserve the future capacity immediately. Cancel a scheduled change in Subscription before choosing another plan or seat count. If Stripe already applied the change at renewal, check the current plan and seat count. Canceling the schedule leaves that renewal in place. Stripe confirms upgrades using the exact plan and seat count selected in TypeRelay. The general customer portal manages invoices, payment details, billing details, and cancellation; plan and seat selection starts in TypeRelay.
 
 If someone edits the schedule directly in Stripe, TypeRelay leaves those changes in place. Review the schedule in Stripe before changing your plan or seat count again. A pending change still needs confirmation. A canceled request does not change your plan.
 

@@ -9,6 +9,8 @@ Open the chart button beside **New library** in the web app. Desktop settings, b
 
 Personal statistics cover your own usage of synchronized libraries. Owners and admins with team access can select **Team** for shared-library totals and member breakdowns. Private libraries never contribute to team reports. Local-only libraries remain on the device and do not contribute to web reports.
 
+Save changes to the typing speed, hourly rate or currency before you switch reports. Wait for the new report to load before editing its settings.
+
 ## What counts
 
 A successful abbreviation expansion, picker/keyboard insertion, or explicit snippet copy counts as one **Use**. Reports combine these actions into one count. Previews, searches, cancellations, rejected insertions, and internal clipboard preparation do not count. Operating systems do not always confirm that another application accepted text; TypeRelay records completion of the platform insertion operation.

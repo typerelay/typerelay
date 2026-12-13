@@ -7,6 +7,8 @@ description: "Build, load, sign in to, and test the Type Relay Chrome extension 
 
 The Chrome extension expands synced snippets in editable web fields. It keeps a local snapshot for offline use. If you keep typing while Chrome prepares a snippet, your new text and selection stay in place after expansion. If expansion fails and the abbreviation is still in the focused field, Chrome restores the space or, in a multiline field, the newline. The toolbar searches snippets on demand; account, sync, prefix, and web app links are in extension settings. Internal browser pages, the address bar, and native apps are outside its reach.
 
+Switching accounts closes any open fill-in prompt. The toolbar and statistics links open the connected account. If an image is missing from the offline cache, choose **Sync now** in Settings to download it again.
+
 ## Build and load
 
 For development testing on NadaMini, run `dbh-run urls` first and build for its reported app origin, for example `pnpm --filter @typerelay/extension exec node build.mjs --origin=https://tr.n.lan`. Open `chrome://extensions`, enable Developer mode, and load `apps/extension/dist` unpacked. After changing the build origin, reload the extension there and accept the new site permission if Chrome asks. The default `pnpm --filter @typerelay/extension build` targets `https://app.typerelay.com` and requires the browser OAuth server changes to be deployed there.

@@ -30,6 +30,8 @@ Set a label, default answer, required/optional status and single-line/multiline 
 
 On the iOS and Android keyboards, your answers stay in place when other snippets sync. If the selected snippet or your access changes, reopen the snippet and review the new version before filling it in.
 
+Renaming a plain text snippet keeps any markers in its text literal. When you edit the expansion, use one backslash before a marker to insert it as text. For example, `\{{name}}` inserts `{{name}}`. Two backslashes before a marker insert one backslash and leave the marker active.
+
 Answers are literal. You can enter `{{key:enter}}` or `{{key:tab}}` as field text. There are no scripts, conditions, loops or nested evaluation.
 
 Rich text answers preserve literal character references such as `&copy;`. Answers inside inline or fenced code keep their punctuation without added backslashes.
@@ -52,7 +54,7 @@ Chrome text fields and Android use exact text offsets. Chrome leaves single-line
 
 When you expand a snippet containing a Tab action with Enter, TypeRelay consumes the trigger key. Add an explicit `{{key:enter}}` wherever the target app should receive Enter. If focus leaves the original window, TypeRelay stops the remaining steps.
 
-In **Rich text**, put each action on its own line between blocks. Separate Tab actions from other content with a blank line. Literal tabs and newlines are text. On web and desktop, **Copy** and **Fill and copy** omit keypresses and report the omission. Chrome and mobile keyboard expansion cannot perform these actions. Desktop sync for active Tab snippets requires TypeRelay 1.4.2 or later. Older clients receive an upgrade message and keep their local edits. Sync resumes after upgrading or after the last active Tab snippet or its library moves to Trash.
+In **Rich text**, put each action on its own line between blocks. Leave a blank line before and after each action. Older snippets can still use Enter on a separate line in an ordinary paragraph. Move actions out of code blocks, lists and HTML before saving. Literal tabs and newlines are text. On web and desktop, **Copy** and **Fill and copy** omit keypresses and report the omission. Chrome and mobile keyboard expansion cannot perform these actions. Desktop sync for active Tab snippets requires TypeRelay 1.4.2 or later. Older clients receive an upgrade message and keep their local edits. Sync resumes after upgrading or after the last active Tab snippet or its library moves to Trash.
 
 In the desktop panel, complete the fields and choose **Insert**. Ctrl+Enter also confirms; Escape cancels. On Omarchy, a prompted abbreviation stays in the original application while the form opens. Confirmation removes it before inserting; cancel leaves it unchanged. If the panel is unavailable, the abbreviation remains unchanged. Date/time-only templates expand without a form.
 

@@ -45,6 +45,10 @@ F9 cycles Text, Code and Rich text. Text and Rich text support variables through
 
 Ctrl+M or F8 chooses another editable library with the same sync status. A save-and-move is one operation. Local-only and synchronized libraries cannot be mixed in an offline move because their server identities differ.
 
+In the image dialog, press Tab or F2 to move between fields. Press Ctrl+S to insert the image or Esc to cancel. Then save or close the snippet.
+
+When you resolve a conflict, Ctrl+S updates the original snippet. If you select another library, use **Save as New** to create a copy there.
+
 ## Variables
 
 F11 opens the variable picker/settings. Ctrl+S inserts the selected variable; F4 saves settings for an existing variable without inserting a duplicate reference. Copy opens **Fill and copy** when the snippet needs values. In the fill form, Tab/F2 changes fields, Ctrl+T inserts a tab and Ctrl+C copies the result.

@@ -83,6 +83,12 @@
             }
           },
           {
+            "name": "reconnect",
+            "in": "query",
+            "description": "Use 1 to reconnect a saved mobile device. Supply its credentials only in the token request body.",
+            "schema": { "const": "1" }
+          },
+          {
             "name": "device_name",
             "in": "query",
             "schema": {
@@ -127,6 +133,15 @@
                       },
                       "code": {
                         "type": "string"
+                      },
+                      "reconnect_device": {
+                        "type": "string",
+                        "description": "Saved device ID. Required when reconnecting."
+                      },
+                      "reconnect_token": {
+                        "type": "string",
+                        "writeOnly": true,
+                        "description": "Saved refresh token. Required when reconnecting."
                       },
                       "code_verifier": {
                         "type": "string",
@@ -194,6 +209,10 @@
                     "user": {
                       "type": "string",
                       "description": "User ID for the device. Check this together with the account and server before opening local data."
+                    },
+                    "replaced_device": {
+                      "type": "string",
+                      "description": "Previous device ID when a new enrollment replaces a verified expired or revoked device."
                     },
                     "device": {
                       "type": "string"
