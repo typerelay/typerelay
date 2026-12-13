@@ -280,3 +280,22 @@ for (const page of [1, 2]) test(`a completed deletion redirects page ${page} to 
 		assert.equal(dom.window.location.href, 'https://app.example.test/admin?plan=free&page=1#accounts');
 	} finally { dom.window.close(); }
 });
+
+test('a failed page refresh still confirms that a purge retry was queued', async () => {
+	const failed = Fixture.result('one', 1, 'One', 'failed');
+	const dom = await Fixture.browser('accounts', { accounts: [failed.account], total: 1, query: { status: 'failed' } }, '?status=failed');
+	const { document, AdminUI, Swal } = dom.window;
+	try {
+		const alerts = [];
+		Swal.fire = options => alerts.push(options);
+		AdminUI.request = async (path, method) => {
+			if (method === 'POST') return Fixture.result('one', 2, 'One', 'deleting');
+			throw new Error('Refresh unavailable');
+		};
+		await AdminUI.click({ target: document.querySelector('[data-admin-retry]') });
+		assert.equal(alerts.length, 1);
+		assert.equal(alerts[0].icon, 'warning');
+		assert.equal(alerts[0].title, 'Purge retry queued');
+		assert.match(alerts[0].text, /list could not be updated/);
+	} finally { dom.window.close(); }
+});
