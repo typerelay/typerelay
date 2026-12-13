@@ -29,7 +29,7 @@ async function refresh() {
 	if (serial !== refreshSerial) return;
 	connected = state.connected;
 	const workspace = state.origin + '/' + (state.account ? '?account=' + encodeURIComponent(state.account) : '');
-	$('#statistics-link').href = workspace + '#statistics';
+	$('#statistics-link').href = workspace + (state.account ? '&view=statistics' : '') + '#statistics';
 	$('#account-state').textContent = state.connected ? `Signed in to ${state.origin}` : state.authPending ? 'Finish sign-in in the Chrome tab.' : '';
 	$('#auth-error').textContent = state.authError || '';
 	$('#auth-error').hidden = !state.authError;

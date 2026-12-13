@@ -16,7 +16,7 @@ test('template answers preserve names inherited by ordinary JavaScript objects',
   assert.equal(JSON.stringify(await pending), JSON.stringify(Object.fromEntries(fields.map(name => [name, `Answer for ${name}`]))));
  } finally { dom.window.close(); }
 });
-for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'Escape', 'change focus', 'switch account', 'refresh token']) test(`template ${action} retains focus ${dialog ? 'inside a Bootstrap modal' : 'on an ordinary page'}`, async () => {
+for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'Escape', 'change focus', 'switch account', 'switch after submit', 'refresh token']) test(`template ${action} retains focus ${dialog ? 'inside a Bootstrap modal' : 'on an ordinary page'}`, async () => {
  const markup = dialog ? '<div id="dialog" class="modal" role="dialog" tabindex="-1"><div class="modal-dialog"><div class="modal-content"><textarea></textarea></div></div></div>' : '<textarea></textarea>';
  const dom = new JSDOM(markup, { url: 'https://example.test', runScripts: 'outside-only' });
  try {
@@ -33,7 +33,7 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
    if (message.type === 'snapshot') return { ok: true, value: { items: [item], prefix: ';' } };
    if (message.type === 'match') return { ok: true, value: { trigger: item.trigger, erase: 4 } };
    if (message.type === 'prepare' && !message.preview) answers++;
-   if (message.type === 'prepare' && !message.preview && action === 'change focus') await new Promise(resolve => { finish = resolve; });
+   if (message.type === 'prepare' && !message.preview && ['change focus', 'switch after submit'].includes(action)) await new Promise(resolve => { finish = resolve; });
    if (message.type === 'prepare') return { ok: true, value: { item, rendered: { fields: message.preview ? ['name'] : [], template: { variables: { name: { default: 'Sam', label: 'Customer', required: false, multiline: true } } }, text: message.preview ? 'Hello [name]' : 'Hello ' + message.values.name } } };
    return { ok: true, value: { items: [], verified: true } };
   } } };
@@ -52,11 +52,15 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
   assert.equal(host.shadowRoot, null); assert.equal(host.parentElement, dialog ? document.querySelector('#dialog') : document.documentElement);
   assert.equal(shadow.activeElement, field); assert.equal(document.activeElement, host);
   if (action === 'refresh token' || action === 'switch account') changed({ tokens: { oldValue: { account: 'one' }, newValue: { account: action === 'switch account' ? 'two' : 'one', access_token: 'new' } }, items: { newValue: [item] } }, 'local');
-  if (action === 'submit' || action === 'change focus' || action === 'refresh token' || action === 'switch account') { field.value = 'Ada'; shadow.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); }
+  if (['submit', 'change focus', 'refresh token', 'switch account', 'switch after submit'].includes(action)) { field.value = 'Ada'; shadow.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); }
   else if (action === 'cancel') shadow.querySelector('[data-cancel]').click();
   else field.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   await tick();
   assert.equal(host.isConnected, false); assert.equal(document.activeElement, editor);
+  if (action === 'switch after submit') {
+   changed({ tokens: { oldValue: { account: 'one' }, newValue: { account: 'two' } }, items: { newValue: [item] } }, 'local');
+   finish(); await tick();
+  }
   if (action === 'change focus') {
    const other = document.createElement('input'); editor.after(other); other.focus();
    finish(); await tick();

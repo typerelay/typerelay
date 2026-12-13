@@ -187,7 +187,7 @@ export class Security {
 		return Security.establish(req, key.user, true);
 	}
 	static loginContinuation(path) {
-		return typeof path === 'string' && (path.startsWith('/oauth/authorize?') || path.startsWith('/integrations/authorize?') || path.startsWith('/account/delete') || Auth.recoveryPath(path) || Auth.invitationToken(path)) ? path : undefined;
+		return typeof path === 'string' && (path.startsWith('/oauth/authorize?') || path.startsWith('/integrations/authorize?') || path.startsWith('/account/delete') || Auth.recoveryPath(path) || Auth.invitationToken(path) || Auth.workspacePath(path)) ? path : undefined;
 	}
 	static async login(req, res, { accountId, returnTo, showRegions = false } = {}) {
 		if (req.boundAccount && accountId) Support.assert(req.boundAccount === String(accountId), 'Account access denied', 403);

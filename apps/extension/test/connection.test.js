@@ -10,7 +10,7 @@ class Fixture {
 		fixture.session = {}; fixture.cache = new Map(); fixture.requests = [];
 		fixture.snapshot = { protocol: 6, cursor: 1, libraries: [{ _id: 'library', name: 'Private', state: 'active', snippets: [{ id: 'snippet', state: 'active', title: 'Private', content: { type: 'plain_text', text: 'Private text' } }] }] };
 		const storage = data => ({ get: async keys => keys === null ? { ...data } : Object.fromEntries((typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async values => { if (values.items) await fixture.beforeItems?.(); if (values.tokens) await fixture.beforeTokens?.(); if (Object.keys(values).some(key => key.startsWith('usage-'))) await fixture.beforeUsage?.(); Object.assign(data, values); }, remove: async keys => { if (data === fixture.session) await fixture.beforeSessionRemove?.(); for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key]; } });
-		globalThis.chrome = { storage: { local: storage(fixture.data), session: storage(fixture.session) }, runtime: { onMessage: { addListener: listener => { fixture.listener = listener; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }, getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { onUpdated: { addListener: listener => { fixture.update = listener; } }, remove: async () => {}, query: async () => [] }, alarms: { onAlarm: { addListener() {} } } };
+		globalThis.chrome = { storage: { local: storage(fixture.data), session: storage(fixture.session) }, runtime: { onMessage: { addListener: listener => { fixture.listener = listener; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }, getPlatformInfo: async () => ({ os: 'cros' }) }, tabs: { onUpdated: { addListener: listener => { fixture.update = listener; } }, remove: async () => {}, query: async () => [] }, alarms: { onAlarm: { addListener: handler => { fixture.alarm = handler; } } } };
 		globalThis.caches = { delete: async () => { fixture.cache.clear(); }, open: async () => ({ match: async key => fixture.cache.get(key), put: async (key, value) => { await fixture.beforeCache?.(); fixture.cache.set(key, value); }, keys: async () => [...fixture.cache.keys()].map(url => ({ url })), delete: async key => { await fixture.beforeDelete?.(); return fixture.cache.delete(key.url ?? key); } }) };
 		globalThis.fetch = async (url, options) => {
 			fixture.requests.push(url);
@@ -325,7 +325,7 @@ for (const action of ['cancel-connect', 'disconnect']) test(action + ' allows a 
 	assert.equal(fixture.session.browserAuth.state, new URL(opened[0]).searchParams.get('state'));
 });
 
-test('manual sync repairs an evicted image without a new cursor or snippet changes', async () => {
+for (const background of [false, true]) test('manual sync repairs an evicted image even with an unchanged cursor, background sync ' + background, async () => {
  const f = await Fixture.start();
  const id = 'a'.repeat(64);
  f.snapshot.libraries[0].snippets[0].content.assets = [id];
@@ -333,7 +333,15 @@ test('manual sync repairs an evicted image without a new cursor or snippet chang
  assert.equal(f.cache.size, 1);
  f.cache.clear();
  f.snapshot.libraries = [];
- assert.equal((await f.send('sync')).ok, true);
+ const reached = Fixture.deferred(); const release = Fixture.deferred();
+ if (background) {
+  f.response = async () => { reached.resolve(); await release.promise; return Response.json(f.snapshot); };
+  f.alarm({ name: 'sync' }); await reached.promise;
+ }
+ const manual = f.send('sync');
+ await new Promise(resolve => setImmediate(resolve));
+ release.resolve();
+ assert.equal((await manual).ok, true);
  assert.equal(f.cache.size, 1);
  assert.equal(f.requests.filter(url => url.endsWith('/' + id)).length, 2);
  f.data.tokens.account = 'workspace';

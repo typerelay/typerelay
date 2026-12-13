@@ -89,14 +89,15 @@ async function promptFields(rendered, editor, saved, version) {
 	const shadow = host.attachShadow({ mode: 'closed' });
 	const html = await fetch(chrome.runtime.getURL('prompt.html')).then(response => response.text());
 	const css = await fetch(chrome.runtime.getURL('prompt.css')).then(response => response.text());
-	if (session !== version) return null;
+	if (session !== version || promptCancel || document.activeElement !== editor || !document.hasFocus()) return null;
 	const style = document.createElement('style');
 	style.textContent = css;
 	shadow.append(style);
 	const panel = document.createElement('div');
 	panel.innerHTML = html;
 	shadow.append(panel);
-	promptCancel = shadow.querySelector('[data-cancel]');
+	const cancel = shadow.querySelector('[data-cancel]');
+	promptCancel = cancel;
 	(editor.closest('dialog, [role="dialog"], [aria-modal="true"]') || document.documentElement).append(host);
 	try {
 		const { promptFields } = await import(chrome.runtime.getURL('prompt.js'));
@@ -105,7 +106,7 @@ async function promptFields(rendered, editor, saved, version) {
 	} finally {
 		const focused = document.activeElement === host && document.hasFocus();
 		host.remove();
-		promptCancel = null;
+		if (promptCancel === cancel) promptCancel = null;
 		if (focused && editor.isConnected) restore(editor, selectionFor(editor) || saved);
 	}
 }
@@ -240,7 +241,7 @@ document.addEventListener('keydown', event => {
 		if (document.activeElement !== editor || !document.hasFocus()) throw new Error('The original field lost focus; abbreviation left unchanged');
 		if (!result || result.trigger !== item.trigger || result.erase !== match[0].length) throw new Error('Abbreviation changed');
 		return expand(editor, saved, item, match[0], result.erase, version);
-	}).catch(error => { reinsertDelimiter(editor, saved, event.key, match[0]); notice(error.message); }).finally(() => { expansionEditors.delete(editor); });
+	}).catch(error => { if (session !== version) return; reinsertDelimiter(editor, saved, event.key, match[0]); notice(error.message); }).finally(() => { expansionEditors.delete(editor); });
 }, true);
 
 })();

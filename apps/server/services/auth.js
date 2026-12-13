@@ -105,8 +105,9 @@ export class Auth {
 		});
 		await AdminSettings.send(name ? 'signup' : 'login', email, { url: origin + '/auth/callback?token=' + token, name: data.name });
 	}
+	static workspacePath(value) { return typeof value === 'string' && /^\/\?account=[a-f0-9]{24}(?:#statistics)?$/.test(value); }
 	static continuation(value) {
-		if (Auth.recoveryPath(value) || Auth.invitationToken(value)) return value;
+		if (Auth.workspacePath(value) || Auth.recoveryPath(value) || Auth.invitationToken(value)) return value;
 		if (typeof value === 'string' && /^\/account\/delete(?:\?user=[a-f0-9]{24})?$/.test(value)) return value;
 		Support.assert(typeof value === 'string' && (value.startsWith('/oauth/authorize?') || value.startsWith('/integrations/authorize?')), 'Invalid sign-in continuation');
 		const url = new URL(value, Auth.origin);

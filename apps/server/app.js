@@ -189,9 +189,13 @@ export class Server {
 		app.get(['/', '/news'], async (req, res) => {
 			if (req.path === '/news' && !req.session.user) { req.session.return_to = req.originalUrl; return Security.login(req, res); }
 			if (req.path === '/news' && !ProductUpdates.eligible(req)) return res.redirect('/');
-			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return Security.login(req, res, { showRegions: !req.query.invite }); }
+			if (!req.session.user) {
+				if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite);
+				else if (typeof req.query.account === 'string' && /^[a-f0-9]{24}$/.test(req.query.account)) req.session.return_to = '/?account=' + req.query.account + (req.query.view === 'statistics' ? '#statistics' : '');
+				return Security.login(req, res, { showRegions: !req.query.invite });
+			}
 			const accounts = (await Server.availableAccounts(req, `${Billing.reviewFields} +white_label.claim_token`)).map(Billing.forReview);
-			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount ? accounts[0] : null);
+			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount && !req.query.account ? accounts[0] : null);
 			if (!account && req.query.invite && !req.boundAccount && !req.session.sso) return res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).render('team-invite', { token: Support.text(req.query.invite, 256), operation: Support.token() });
 			Support.assert(account, 'Account access denied', 403);
 			const ctx = await Security.context(req, String(account._id));

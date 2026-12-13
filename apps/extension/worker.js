@@ -193,8 +193,13 @@ async function finishConnect(tabId, callback, browserAuth, version) {
 }
 
 async function sync(checkAssets = false) {
-	if (syncJob) return syncJob;
 	const version = connection.version;
+	if (syncJob) {
+		if (!checkAssets || syncJob.checkAssets) return syncJob;
+		await syncJob;
+		connection.assert(version);
+		return sync(true);
+	}
 	syncJob = (async () => {
 		const stored = await chrome.storage.local.get(['items', 'cursor', 'prunedAssetCursor']);
 		const cursor = resolveCursor(stored);
@@ -224,6 +229,7 @@ async function sync(checkAssets = false) {
 		await connection.write(version, () => chrome.storage.session.remove('browserAuthError'));
 		return { count: items.length, cursor: snapshot.cursor };
 	})().finally(() => { if (version === connection.version) syncJob = null; });
+	syncJob.checkAssets = checkAssets;
 	return syncJob;
 }
 

@@ -118,3 +118,12 @@ test('branded consent and recovery cannot access a different account', async t =
 	assert.equal(guard.mock.callCount() + recovery.mock.callCount(), 0);
 	assert.equal(Auth.continuation('/integrations/authorize?state=retain'), '/integrations/authorize?state=retain');
 });
+
+test('extension workspace links survive sign-in with only the requested account and statistics view', () => {
+	const workspace = '/?account=' + 'a'.repeat(24);
+	for (const path of [workspace, workspace + '#statistics']) assert.equal(Auth.continuation(Security.loginContinuation(path)), path);
+	for (const path of [workspace + '&redirect=elsewhere', workspace + '#unexpected', '/?account=', 'https://elsewhere.test' + workspace]) {
+		assert.equal(Security.loginContinuation(path), undefined);
+		assert.throws(() => Auth.continuation(path), /Invalid sign-in continuation/);
+	}
+});
