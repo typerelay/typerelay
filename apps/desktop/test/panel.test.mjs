@@ -113,6 +113,39 @@ test('search results have no abbreviation editor and Clear keeps focus',async()=
   f.panel.rows=[{...Fixture.hit('one'),can_personal:true}];f.panel.query.value='meeting';f.panel.render();assert.equal(f.dom.window.document.querySelector('.result-personal,#personal-view'),null);assert.equal(f.dom.window.document.querySelector('.result-library').tagName,'SPAN');f.dom.window.document.querySelector('#clear-search').click();assert.equal(f.panel.query.value,'');assert.equal(f.dom.window.document.activeElement,f.panel.query);assert.equal(f.panel.rows.length,0);
  }finally{f.dom.window.close();}
 });
+test('Enter activates the focused search button',async()=>{
+ const f=await Fixture.create();try{
+  const {document,KeyboardEvent}=f.dom.window;
+  f.panel.query.value='match';f.panel.rows=[Fixture.hit('match')];f.panel.render();
+  for(const id of ['copy','clear-search']){
+   const button=document.getElementById(id);
+   button.focus();assert.equal(document.activeElement,button);
+   assert.equal(button.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})),true);
+   // jsdom leaves key activation to the test after an uncancelled event.
+   button.click();await new Promise(resolve=>setTimeout(resolve,0));
+  }
+  assert.equal(f.calls.filter(call=>call.name==='copy_snippet').length,1);
+  assert.equal(f.calls.some(call=>call.name==='insert'),false);
+  assert.equal(f.panel.query.value,'');assert.equal(document.activeElement,f.panel.query);
+ }finally{f.dom.window.close();}
+});
+test('IME Enter and Escape pass through before ordinary panel shortcuts resume',async()=>{
+ const f=await Fixture.create();try{
+  const {KeyboardEvent}=f.dom.window;
+  f.panel.query.value='match';f.panel.rows=[Fixture.hit('match')];f.panel.render();f.panel.query.focus();
+  const press=(key,options)=>f.panel.query.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...options}));
+  for(const key of ['Enter','Escape']){
+   assert.equal(press(key,{isComposing:true}),true);
+   assert.equal(press(key,{keyCode:229}),true);
+  }
+  assert.equal(f.calls.some(call=>['prepare_template','dismiss'].includes(call.name)),false);
+  assert.equal(press('Enter'),false);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(f.calls.find(call=>call.name==='insert').args.hit.id,'match');
+  assert.equal(press('Escape'),false);
+  assert.ok(f.calls.some(call=>call.name==='dismiss'));
+ }finally{f.dom.window.close();}
+});
 test('stale search cannot insert an old result; Enter waits for current query',async()=>{
  const f=await Fixture.create();try {
   f.panel.query.value='old';const old=f.panel.search(0);f.pending[0].resolve([Fixture.hit('old')]);await old;
@@ -551,7 +584,10 @@ test('desktop conflict review renders both records and submits an edited merge i
   let rows=[{_id:'conflict-one',library:'library-one',base_revision:6,library_name:'My snippets',base:{trigger:'same',title:'Base',content:{version:1,type:'plain_text',text:'Base'}},local:{trigger:'same',title:'Local',content:{version:1,type:'plain_text',text:'Local'}},server:{trigger:'same',title:'Server',content:{version:1,type:'plain_text',text:'Server'}}}];
   const original=f.panel.invoke;f.panel.invoke=async(name,args)=>{if(name==='conflicts')return structuredClone(rows);if(name==='resolve_conflict'){f.calls.push({name,args});rows=[];return 'Conflict resolved. Sync again to refresh local data.';}return original(name,args);};
   await f.panel.refreshConflicts();const section=f.dom.window.document.querySelector('#conflict-section');assert.equal(section.hidden,false);const row=section.querySelector('[data-id="conflict-one"]');row.querySelector('.conflict-open').click();assert.match(row.querySelector('.conflict-local').textContent,/Local/);assert.match(row.querySelector('.conflict-server').textContent,/Server/);
-	  rows[0].library='library-two';rows[0].base_revision=7;await f.panel.refreshConflicts();row.querySelector('.conflict-body').value='Merged';await f.panel.resolveConflict(row,row.querySelector('.conflict-form button[type="submit"]'));
+  row.querySelector('.conflict-body').value='Merged';
+  rows[0].library='library-two';rows[0].base_revision=7;await f.panel.refreshConflicts();row.querySelector('.conflict-open').click();
+  assert.equal(row.querySelector('.conflict-body').value,'Merged');
+  await f.panel.resolveConflict(row,row.querySelector('.conflict-form button[type="submit"]'));
   assert.match(f.calls.findLast(call=>call.name==='notify').args.message,/Conflict resolved.*Sync again/);
   const call=f.calls.findLast(call=>call.name==='resolve_conflict');assert.equal(call.args.baseLibrary,'library-one');assert.equal(call.args.baseRevision,6);assert.equal(call.args.choice,'merged');assert.equal(call.args.value.content.text,'Merged');assert.equal(section.querySelector('[data-id="conflict-one"]'),null);assert.equal(section.hidden,true);
  }finally{f.dom.window.close();}

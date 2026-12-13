@@ -23,7 +23,6 @@ const connection = {
 	},
 };
 let bridge;
-let bridgeVerified = false;
 let bridgeSequence = 0;
 const bridgeReplies = new Map();
 
@@ -291,18 +290,18 @@ async function prepared(id, values, preview) {
 	});
 }
 
-async function claim(active = true) {
+async function claim() {
 	const platform = await chrome.runtime.getPlatformInfo();
 	if (platform.os === 'cros') return true;
 	if (!bridge) {
 		try {
 			bridge = chrome.runtime.connectNative('com.typerelay.bridge');
-			bridge.onMessage.addListener(message => { if (message?.sequence && bridgeReplies.has(message.sequence)) { bridgeReplies.get(message.sequence)(message.ok === true); bridgeReplies.delete(message.sequence); bridgeVerified = message.ok === true; } });
-			bridge.onDisconnect.addListener(() => { bridge = null; bridgeVerified = false; for (const resolve of bridgeReplies.values()) resolve(false); bridgeReplies.clear(); });
+			bridge.onMessage.addListener(message => { if (message?.sequence && bridgeReplies.has(message.sequence)) { bridgeReplies.get(message.sequence)(message.ok === true); bridgeReplies.delete(message.sequence); } });
+			bridge.onDisconnect.addListener(() => { bridge = null; for (const resolve of bridgeReplies.values()) resolve(false); bridgeReplies.clear(); });
 		} catch { return false; }
 	}
 	const sequence = ++bridgeSequence;
-	return new Promise(resolve => { bridgeReplies.set(sequence, resolve); bridge.postMessage({ sequence, active }); setTimeout(() => { if (bridgeReplies.has(sequence)) { bridgeReplies.delete(sequence); resolve(false); } }, 600); });
+	return new Promise(resolve => { bridgeReplies.set(sequence, resolve); bridge.postMessage({ sequence, active: true }); setTimeout(() => { if (bridgeReplies.has(sequence)) { bridgeReplies.delete(sequence); resolve(false); } }, 600); });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
@@ -328,7 +327,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 				}
 				const data = await chrome.storage.local.get(['tokens', 'items', 'lastSync', 'prefix']);
 				const platform = await chrome.runtime.getPlatformInfo();
-				return { connected: !!data.tokens, account: data.tokens?.account, count: data.items?.length || 0, lastSync: data.lastSync, bridgeVerified: platform.os === 'cros' || await claim(false), prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
+				return { connected: !!data.tokens, account: data.tokens?.account, count: data.items?.length || 0, lastSync: data.lastSync, prefix: data.prefix || ';', origin, platform: platform.os, authPending: !!completionJob || auth.browserAuth?.startedAt > Date.now() - 900000, authError: auth.browserAuthError };
 			}
 			case 'cancel-connect': {
 				if (completionJob) await disconnect();
