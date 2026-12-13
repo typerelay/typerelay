@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import pug from 'pug';
+import { TemplateRuntime } from '../public/template-runtime.js';
 import { AiProvider } from '../ai/index.js';
 
 class BrowserFixture {
@@ -25,6 +26,7 @@ class BrowserFixture {
 		const library = { _id: 'library', name: 'Library', shared: false, permissions: { edit: true } };
 		const form = fixture.document.createElement('form'); form.id = 'record-form'; form.innerHTML = pug.renderFile('views/ajax/form.pug', { kind: 'snippet', library, snippet, destinations: [] }); fixture.document.body.append(form);
 		const style = fixture.document.createElement('style'); style.textContent = readFileSync('public/ai.css', 'utf8'); fixture.document.head.append(style);
+		fixture.window.TemplateRuntime = TemplateRuntime;
 		fixture.window.eval(readFileSync('public/app.js', 'utf8').replace(/^import .*;$/gm, '').replace('const client = new TypeRelay();', '').replace('export { client };', 'window.TypeRelay = TypeRelay;'));
 		const web = Object.create(fixture.window.TypeRelay.prototype); web.ai = fixture.client; web.templateEditor = { variables: {} }; web.form = async () => {}; web.codeEditor = async () => {};
 		await web.editSnippet(library, snippet?.id);
