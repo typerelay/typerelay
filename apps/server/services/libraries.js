@@ -952,14 +952,14 @@ export class Libraries {
 		}
 		return summary;
 	}
-	static async download(ctx, cursor, personal = false) {
-		Support.assert(Number.isSafeInteger(cursor) && cursor >= 0, 'Invalid cursor');
+	static async download(requested, since, personal = false) {
+		Support.assert(Number.isSafeInteger(since) && since >= 0, 'Invalid cursor');
 		let result;
 		await mongoose.connection.transaction(async session => {
-			ctx = await Support.context(ctx.user, ctx.account, session);
+			const ctx = await Support.context(requested.user, requested.account, session);
 			const account = await Account.findById(ctx.account).session(session).read('primary').lean();
-			const resync = cursor > 0 && (account.sync_history_version !== 1 || cursor < Math.max(account.sync_floor || 0, account.sequence - Support.changeHistory) || cursor > account.sequence);
-			if (resync) cursor = 0;
+			const resync = since > 0 && (account.sync_history_version !== 1 || since < Math.max(account.sync_floor || 0, account.sequence - Support.changeHistory) || since > account.sequence);
+			const cursor = resync ? 0 : since;
 			const changes = cursor === 0 ? [] : await Change.find({ account: ctx.account, sequence: { $gt: cursor, $lte: account.sequence } }).session(session).read('primary').lean();
 			const all = await Library.find({ account: ctx.account, state: { $ne: 'purged' } }).session(session).read('primary').lean();
 			const visible = all.filter(library => Support.access(ctx, library).read);

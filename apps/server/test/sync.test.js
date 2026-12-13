@@ -998,7 +998,15 @@ test('expired incremental cursors receive full deletion state and cannot restore
 	const history = Support.changeHistory; Support.changeHistory = 2; t.after(() => { Support.changeHistory = history; });
 	for (let index = 0; index < 3; index++) await mongoose.connection.transaction(session => Support.change(ctx.account, library._id, 'snippets', session));
 	assert.ok(await Change.countDocuments({ account: ctx.account }) <= 2);
-	const snapshot = await Libraries.download(ctx, old); assert.equal(snapshot.resync, true); assert.ok(snapshot.libraries.some(row => row._id === library._id)); assert.ok(snapshot.tombstones.some(row => row.id === record.id));
+	// A retried callback must still compare the original client cursor with the history floor.
+	const transaction = mongoose.connection.transaction.bind(mongoose.connection);
+	const retry = t.mock.method(mongoose.connection, 'transaction', async (read, options) => {
+		await transaction(read, options);
+		return transaction(read, options);
+	}, { times: 1 });
+	const snapshot = await Libraries.download(ctx, old);
+	retry.mock.restore();
+	assert.equal(snapshot.resync, true); assert.ok(snapshot.libraries.some(row => row._id === library._id)); assert.ok(snapshot.tombstones.some(row => row.id === record.id));
 	assert.deepEqual((await Libraries.download(ctx, snapshot.cursor)).tombstones, []);
 	await assert.rejects(Fixture.upload(ctx, snapshot.libraries.find(row => row._id === library._id), [{ id: record.id, base_revision: record.revision, value: { trigger: record.trigger, replace: 'Old offline edit' } }]), error => error.status === 410);
 	await Account.updateOne({ _id: ctx.account }, { $unset: { sync_history_version: 1, sync_floor: 1 } });
