@@ -22,6 +22,10 @@ class TypeRelay {
 	polling = false;
 	trashItems = [];
 	searchVersion = 0;
+	settingsVersion = 0;
+	settingsPending = 0;
+	billingVersion = 0;
+	billingPending = 0;
 	tokensVersion = 0;
 	oauthConsentsVersion = 0;
 	oauthClientsVersion = 0;
@@ -52,7 +56,9 @@ class TypeRelay {
 			this.renderImportPage(Math.floor([...document.querySelectorAll('#import-preview [data-import-entry]')].indexOf(row) / 15));
 			event.target.focus();
 		}, true);
-		document.querySelector('#settings')?.addEventListener('hidden.bs.modal', () => { for (const secret of document.querySelectorAll('[data-secret-value]')) secret.value = ''; document.querySelector('#access-token-secret')?.replaceChildren(); document.querySelector('#oauth-client-secret')?.replaceChildren(); });
+		const settings = document.querySelector('#settings');
+		settings?.addEventListener('hide.bs.modal', event => { if (this.settingsPending) event.preventDefault(); });
+		settings?.addEventListener('hidden.bs.modal', () => { this.settingsVersion++; for (const secret of settings.querySelectorAll('[data-secret-value]')) secret.value = ''; settings.querySelector('#access-token-secret')?.replaceChildren(); settings.querySelector('#oauth-client-secret')?.replaceChildren(); });
 		document.addEventListener('click', event => this.onClick(event).catch(error => this.toast(error.message, 'error')));
 		document.querySelector('#search')?.addEventListener('input', () => {
 			this.searchVersion++;
@@ -343,8 +349,22 @@ class TypeRelay {
 		if (id === 'subscription') this.refreshBilling().catch(error => this.toast(error.message, 'error'));
 		if (id === 'sso') document.dispatchEvent(new Event('sso-settings-open'));
 	}
-	applyBilling(result) {
-		if (result.subscription_html && document.querySelector('#settings-pane-subscription')) this.update('#subscription-content', '#settings-pane-subscription', result.subscription_html);
+	applyBilling(result, submitted) {
+		const pane = document.querySelector('#settings-pane-subscription');
+		if (result.subscription_html && pane) {
+			const old = pane.querySelector('#subscription-content');
+			const focused = document.activeElement;
+			const focusedForm = focused.form;
+			this.update('#subscription-content', '#settings-pane-subscription', result.subscription_html);
+			for (const form of old?.querySelectorAll('[data-billing-change], [data-billing-checkout]') || []) {
+				const next = document.getElementById(form.id);
+				if (!next || next.dataset.plan !== form.dataset.plan) continue;
+				const seats = form.elements.seats;
+				if (seats.value !== seats.defaultValue && (form !== submitted?.form || seats.value !== submitted.value)) next.elements.seats.value = seats.value;
+				if (form.hasAttribute('data-billing-checkout')) next.hidden = form.hidden;
+				if (focusedForm === form && !next.hidden) [...next.elements][[...form.elements].indexOf(focused)]?.focus({ preventScroll: true });
+			}
+		}
 		if (result.trial_html) this.update('#billing-nav-action', 'header .d-flex', result.trial_html);
 		this.trialCountdown.refresh();
 		const teamControl = document.querySelector('#team-add-container');
@@ -361,7 +381,21 @@ class TypeRelay {
 		if (Object.hasOwn(result, 'tokens_form_html')) { if (result.tokens_form_html && !document.querySelector('#access-token-form')) document.querySelector('#access-token-form-container')?.replaceChildren(this.fragment(result.tokens_form_html)); else if (!result.tokens_form_html) document.querySelector('#access-token-form')?.remove(); }
 		if (Object.hasOwn(result, 'oauth_client_form_html')) { if (result.oauth_client_form_html && !document.querySelector('#oauth-client-form')) document.querySelector('#oauth-client-form-container')?.replaceChildren(this.fragment(result.oauth_client_form_html)); else if (!result.oauth_client_form_html) document.querySelector('#oauth-client-form')?.remove(); }
 	}
-	async refreshBilling() { if (document.querySelector('#settings-pane-subscription')) this.applyBilling(await this.request('billing/fragments')); }
+	async refreshBilling() {
+		if (!document.querySelector('#settings-pane-subscription') || this.billingPending) return;
+		const version = ++this.billingVersion;
+		const result = await this.request('billing/fragments');
+		if (version === this.billingVersion) this.applyBilling(result);
+	}
+	async changeBilling(path, body, submitted) {
+		this.billingVersion++;
+		this.billingPending++;
+		try {
+			const result = await this.request(path, 'POST', body);
+			if (!result.url) this.applyBilling(result, submitted);
+			return result;
+		} finally { this.billingPending--; }
+	}
 	applyWhiteLabel(result, savedHostname) {
 		const hostname = document.querySelector('#white-label-hostname');
 		const draft = hostname && hostname.value !== (savedHostname ?? hostname.defaultValue) ? hostname.value : null;
@@ -394,6 +428,11 @@ class TypeRelay {
 	}
 	async tokens() {
 		await this.rows('access-tokens', 'data-access-token', '#access-tokens', 'tokensVersion');
+	}
+	showSettingsSecret(form, version, container, html) {
+		if (version !== this.settingsVersion || !form.isConnected || !form.closest('#settings.show')) return;
+		document.querySelector(container).replaceChildren(...(html ? [this.fragment(html)] : []));
+		form.reset();
 	}
 	async rows(path, attribute, container, versionName) {
 		if (!document.querySelector(container)) return;
@@ -634,20 +673,22 @@ class TypeRelay {
 		const trackSubmitFocus = event => { if (event.target !== button && event.target !== document.body) restoreSubmitFocus = false; };
 		if (restoreSubmitFocus) document.addEventListener('focusin', trackSubmitFocus);
 		if (button) button.disabled = true;
+		const credentialForm = form.matches('#access-token-form, #oauth-client-form');
+		if (credentialForm) this.settingsPending++;
 		try {
 			if (record && !form.querySelector('#merge-fields:disabled') && this.richView?.pending) await Promise.all(this.richView.pending);
 			const data = new FormData(form);
 			if (billingForm) {
 				const checkout = form.hasAttribute('data-billing-checkout');
-				const result = await this.request(checkout ? 'billing/checkout' : 'billing/change', 'POST', { plan: form.dataset.plan, seats: Number(data.get('seats')), ...(!checkout ? { version: form.dataset.version } : {}) });
+				const result = await this.changeBilling(checkout ? 'billing/checkout' : 'billing/change', { plan: form.dataset.plan, seats: Number(data.get('seats')), ...(!checkout ? { version: form.dataset.version } : {}) }, { form, value: data.get('seats') });
 				if (result.url) location.assign(result.url);
-				else { this.applyBilling(result); this.toast(result.canceled ? 'Change canceled' : result.scheduled_change?.pending ? 'Change pending' : result.scheduled_change ? 'Change scheduled' : 'Billing updated'); }
+				else this.toast(result.canceled ? 'Change canceled' : result.scheduled_change?.pending ? 'Change pending' : result.scheduled_change ? 'Change scheduled' : 'Billing updated');
 				return;
 			}
 			if (form.id === 'white-label-domain-form') { await this.whiteLabelRequest('white-label/domain', 'PUT', { hostname: data.get('hostname'), version: form.dataset.version }); this.toast('Domain saved'); return; }
 			if (form.id === 'login') { await this.request('/auth/login', 'POST', { email: data.get('email') }); document.querySelector('#magic-link-form').classList.add('d-none'); document.querySelector('#magic-link-sent').classList.remove('d-none'); }
-			if (form.id === 'access-token-form') { ++this.tokensVersion; const row = await this.request('access-tokens', 'POST', { name: form.elements.name.value }); ++this.tokensVersion; this.update('[data-access-token="' + row.id + '"]', '#access-tokens', row.html); document.querySelector('#access-token-secret').replaceChildren(this.fragment(row.secret_html)); form.reset(); return; }
-			if (form.id === 'oauth-client-form') { ++this.oauthClientsVersion; const row = await this.request('oauth/clients', 'POST', { client_name: data.get('client_name'), client_uri: data.get('client_uri') || undefined, redirect_uris: String(data.get('redirect_uris')).split(/\n|,/).map(value => value.trim()).filter(Boolean), token_endpoint_auth_method: data.get('token_endpoint_auth_method') }); ++this.oauthClientsVersion; this.update('[data-oauth-client="' + row.id + '"]', '#oauth-clients', row.html, document.querySelector('#oauth-clients').firstElementChild); document.querySelector('#oauth-client-secret').replaceChildren(...(row.secret_html ? [this.fragment(row.secret_html)] : [])); form.reset(); return; }
+			if (form.id === 'access-token-form') { const version = this.settingsVersion; ++this.tokensVersion; const row = await this.request('access-tokens', 'POST', { name: form.elements.name.value }); ++this.tokensVersion; this.update('[data-access-token="' + row.id + '"]', '#access-tokens', row.html); this.showSettingsSecret(form, version, '#access-token-secret', row.secret_html); return; }
+			if (form.id === 'oauth-client-form') { const version = this.settingsVersion; ++this.oauthClientsVersion; const row = await this.request('oauth/clients', 'POST', { client_name: data.get('client_name'), client_uri: data.get('client_uri') || undefined, redirect_uris: String(data.get('redirect_uris')).split(/\n|,/).map(value => value.trim()).filter(Boolean), token_endpoint_auth_method: data.get('token_endpoint_auth_method') }); ++this.oauthClientsVersion; this.update('[data-oauth-client="' + row.id + '"]', '#oauth-clients', row.html, document.querySelector('#oauth-clients').firstElementChild); this.showSettingsSecret(form, version, '#oauth-client-secret', row.secret_html); return; }
 			if (form.id === 'profile-form') {
 				const result = await this.request('profile', 'PATCH', { name: data.get('name'), email: data.get('email'), avatar_style: data.get('avatar_style') || undefined });
 				this.avatarStyle = result.avatar_style || 'initials';
@@ -687,7 +728,7 @@ class TypeRelay {
 				if (outcome?.warning) this.toast(outcome.warning, 'warning'); else this.toast('Saved');
 			}
 		} catch (error) { const warning = form.querySelector('#import-error'); if (warning) { warning.textContent = error.message; warning.hidden = false; warning.scrollIntoView?.({ block: 'nearest' }); } this.toast(error.message, 'error'); }
-		finally { if (record) { this.submitting = false; modal.inert = false; } if (form.id === 'profile-form') this.profileSaving = false; if (button) button.disabled = false; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
+		finally { if (record) { this.submitting = false; modal.inert = false; } if (credentialForm) this.settingsPending--; if (form.id === 'profile-form') this.profileSaving = false; if (button) button.disabled = false; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
 	}
 	async confirm(title) { return (await Swal.fire({ title, icon: 'warning', showCancelButton: true, allowOutsideClick: false, allowEscapeKey: false, confirmButtonText: 'Confirm' })).isConfirmed; }
 	async snippet(id, value, library = this.libraries.get(this.selected), previous = library.snippets.find(snippet => snippet.id === id)) {
@@ -787,16 +828,15 @@ class TypeRelay {
 			return;
 		}
 		if (button.dataset.settingsOpen) { bootstrap.Modal.getOrCreateInstance(document.querySelector('#settings')).show(); this.settingsTab(button.dataset.settingsOpen); return; }
-		if (button.hasAttribute('data-start-trial')) { button.disabled = true; try { this.applyBilling(await this.request('billing/trial', 'POST', {})); this.toast('Pro trial started'); } finally { button.disabled = false; } return; }
+		if (button.hasAttribute('data-start-trial')) { button.disabled = true; try { await this.changeBilling('billing/trial', {}); this.toast('Pro trial started'); } finally { button.disabled = false; } return; }
 		if (button.dataset.checkoutPlan) { for (const form of document.querySelectorAll('[data-billing-checkout]')) form.hidden = form.dataset.plan !== button.dataset.checkoutPlan; document.querySelector(`#checkout-${button.dataset.checkoutPlan}-seats`).focus(); return; }
 		if (button.hasAttribute('data-billing-portal')) { button.disabled = true; try { location.assign((await this.request('billing/portal', 'POST', {})).url); } finally { button.disabled = false; } return; }
 		if (button.hasAttribute('data-cancel-checkout')) { button.closest('[data-billing-checkout]').hidden = true; return; }
-		if (button.hasAttribute('data-cancel-pending-checkout') && await this.confirm('Cancel the open checkout?')) { button.disabled = true; try { this.applyBilling(await this.request('billing/checkout/cancel', 'POST', { version: button.dataset.cancelPendingCheckout })); this.toast('Checkout canceled'); } finally { button.disabled = false; } return; }
+		if (button.hasAttribute('data-cancel-pending-checkout') && await this.confirm('Cancel the open checkout?')) { button.disabled = true; try { await this.changeBilling('billing/checkout/cancel', { version: button.dataset.cancelPendingCheckout }); this.toast('Checkout canceled'); } finally { button.disabled = false; } return; }
 		if (button.hasAttribute('data-cancel-billing-change') && await this.confirm('Cancel the scheduled subscription change?')) {
 			button.disabled = true;
 			try {
-				const result = await this.request('billing/change/cancel', 'POST', { version: button.dataset.cancelBillingChange });
-				this.applyBilling(result);
+				const result = await this.changeBilling('billing/change/cancel', { version: button.dataset.cancelBillingChange });
 				if (result.warning) this.toast(result.warning, 'warning');
 				else this.toast('Scheduled change canceled');
 			} finally { button.disabled = false; }

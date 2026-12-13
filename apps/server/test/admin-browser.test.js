@@ -104,6 +104,36 @@ test('failed account save preserves form and rows; success updates immediately w
 	} finally { dom.window.close(); }
 });
 
+for (const [query, name, status] of [
+	[{ q: 'Account', plan: 'free', page: 2 }, 'Renamed', 'active'],
+	[{ status: 'active', plan: 'free', page: 2 }, 'Account', 'suspended'],
+]) test(`an edit that leaves the ${query.q ? 'search' : 'status'} filter reconciles pagination`, async () => {
+	const original = Fixture.result('original', 1);
+	const search = '?' + new URLSearchParams(query);
+	const dom = await Fixture.browser('accounts', { accounts: [original.account], total: 51, page: 2, pages: 2, query }, search + '#accounts');
+	const { document, AdminUI } = dom.window;
+	try {
+		const container = document.getElementById('admin-accounts');
+		const rows = Array.from({ length: 50 }, (_, index) => Fixture.result('remaining-' + index, 1));
+		const pager_html = pug.renderFile('./views/ajax/admin-account-pager.pug', { page: 1, pages: 1, query });
+		const calls = [];
+		AdminUI.request = (path, method) => { calls.push([path, method]); return method === 'PUT' ? Fixture.result(original.id, 2, name, status) : { rows, total: 50, page: 1, pager_html }; };
+		Object.assign(original.account, { domain: {}, override: {}, members: [] });
+		document.getElementById('admin-modal-body').innerHTML = pug.renderFile('./views/ajax/admin-account-form.pug', { account: original.account });
+		const form = document.querySelector('[data-admin-account]');
+		await AdminUI.submit({ target: form, submitter: form.querySelector('[type="submit"]'), preventDefault() {} });
+		assert.deepEqual(calls, [['/admin/api/accounts/original', 'PUT'], ['/admin/api/accounts' + search + '&format=fragments', undefined]]);
+		assert.equal(document.getElementById('admin-accounts'), container);
+		assert.equal(container.rows.length, 50);
+		assert.equal(document.getElementById('account-original'), null);
+		assert.equal(document.getElementById('account-total').textContent, '50');
+		assert.equal(document.getElementById('account-empty').hidden, true);
+		assert.equal(document.querySelector('#account-pager span').textContent, 'Page 1 of 1');
+		assert.equal(dom.window.location.search, '?' + new URLSearchParams({ ...query, page: 1 }));
+		assert.equal(dom.window.location.hash, '#accounts');
+	} finally { dom.window.close(); }
+});
+
 test('new account form keeps generated password readonly, copies it and normalizes creation fields', async () => {
 	const dom = await Fixture.browser(); const { document, AdminUI } = dom.window;
 	try {

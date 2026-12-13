@@ -700,6 +700,7 @@ test('token settings use the normal session and update individual rows without r
 		client.toast = () => {}; client.confirm = async () => true;
 		client.poll = client.loadTrash = () => assert.fail('No page or section reload');
 		const pane = document.querySelector('#settings-pane-tokens');
+		document.querySelector('#settings').classList.add('show');
 		const form = document.querySelector('#access-token-form');
 		form.elements.name.value = 'CLI';
 		const sessions = await mongoose.connection.collection('web_sessions').find({}).toArray();
@@ -733,6 +734,7 @@ test('OAuth settings manage metadata, authorized apps and confidential clients i
 		dom.window.fetch = (path, options) => fetch(Fixture.origin + path, { ...options, headers: { ...options.headers, Cookie: browser.cookie }, redirect: 'manual' }); dom.window.eval((await BrowserSource.script()).replace('export { client };', 'window.testClient = client;'));
 		const client = dom.window.testClient; client.account = browser.account; client.toast = () => {}; client.confirm = async () => true; client.poll = client.loadTrash = () => assert.fail('No page or section reload');
 		await client.oauth(); assert.equal(document.querySelector('#oauth-issuer').textContent, Auth.origin); assert.match(document.querySelector('#oauth-mcp-endpoint').textContent, /\/mcp$/);
+		document.querySelector('#settings').classList.add('show');
 		const form = document.querySelector('#oauth-client-form'); form.elements.client_name.value = 'Dashboard client'; form.elements.client_uri.value = 'https://example.test/'; form.elements.redirect_uris.value = 'https://example.test/callback'; form.elements.token_endpoint_auth_method.value = 'client_secret_post';
 		await client.onSubmit({ target: form, preventDefault() {}, submitter: form.querySelector('button[type=submit]') });
 		const clientRow = document.querySelector('[data-oauth-client]'); const secret = document.querySelector('#oauth-client-secret [data-secret-value]').value; assert.ok(clientRow); assert.ok(secret); assert.ok(!JSON.stringify(await browser.json('/api/v2/oauth/clients', 'GET', null)).includes(secret));

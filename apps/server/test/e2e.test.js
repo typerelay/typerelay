@@ -780,6 +780,7 @@ test('public API edits reach two SQLite clients and token settings update indivi
 		const script = (await BrowserSource.script()).replace('export { client };', 'window.testClient = client;');
 		dom.window.eval(script); const client = dom.window.testClient;
 		client.request = async () => token; client.toast = () => {};
+		document.querySelector('#settings').classList.add('show');
 		const form = document.querySelector('#access-token-form'); form.elements.name.value = 'Test';
 		await client.onSubmit({ target: form, preventDefault() {}, submitter: form.querySelector('button[type=submit]') });
 		assert.equal(document.querySelector('#settings-pane-tokens'), pane);
