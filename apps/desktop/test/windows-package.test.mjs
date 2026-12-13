@@ -58,9 +58,10 @@ test('Windows cancels ordinary Space expansions when another key arrives before 
 	assert.match(windows, /if let Some\(pending\)=&self\.pending\{pending\.store\(true/);
 	assert.match(expand, /from_millis\(75\)\);\s*#\[cfg\(target_os="windows"\)\]\s*if cancelled\.load\(Ordering::SeqCst\)/);
 	assert.match(expand, /let current=\|_\|!cancelled\.load\(Ordering::SeqCst\)/);
-	assert.match(windows, /let suppress = matched_enter \|\| expansion\.template\.is_some\(\)/);
-	assert.match(expand, /let erase = expansion\.erase \+ usize::from\(cfg!\(target_os="windows"\) && !confirm_enter\)/);
-	assert.match(expand, /insert_step\(&target,erase,ClipboardStep::Payload\(ClipboardPayload::text\(expansion\.text\)\),\|\|current\(false\)\)/);
+	// An Edit field full at "A;abc" cannot accept Space. A fifth backspace would erase the leading A.
+	assert.match(windows, /self\.suppress_delimiter = Some\(\(physical,release\)\);\s*return true/);
+	assert.doesNotMatch(expand, /expansion\.erase\s*\+/);
+	assert.match(expand, /insert_step\(&target,expansion\.erase,ClipboardStep::Payload\(ClipboardPayload::text\(expansion\.text\)\),\|\|current\(false\)\)/);
 	const insert = windows.slice(windows.indexOf('pub fn insert('), windows.indexOf('pub fn fallback_allowed'));
 	assert.equal(insert.match(/send\(&/g)?.length, 1);
 	assert.doesNotMatch(insert, /sleep/);
