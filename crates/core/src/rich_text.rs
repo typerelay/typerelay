@@ -125,13 +125,19 @@ impl RichText {
         let mut top_level_actions = BTreeSet::new();
         if markdown.contains("{{key:tab}}") || markdown.contains("{{key:enter}}") {
             let mut depth = 0;
+            let mut paragraph = false;
             for (event, range) in Parser::new_ext(markdown, Self::options()).into_offset_iter() {
                 match event {
                     Event::Start(tag) => {
-                        if depth == 0 && matches!(tag, Tag::Paragraph) && matches!(markdown[range.clone()].trim(), "{{key:tab}}" | "{{key:enter}}") {
-                            top_level_actions.insert(range.start);
+                        if depth == 0 {
+                            paragraph = matches!(tag, Tag::Paragraph);
+                            if paragraph && markdown[range.clone()].trim() == "{{key:tab}}" { top_level_actions.insert(range.start); }
                         }
                         depth += 1;
+                    }
+                    // Legacy Enter lines can share a paragraph with adjacent text.
+                    Event::Text(_) if paragraph && depth == 1 => {
+                        top_level_actions.extend(markdown[range.clone()].match_indices("{{key:enter}}").map(|(offset, _)| range.start + offset));
                     }
                     Event::End(_) => depth -= 1,
                     _ => ()
@@ -319,10 +325,12 @@ mod tests {
     }
     #[test]
     fn enter_requires_a_top_level_paragraph_and_skips_action_separators() {
-        for markdown in ["```text\n{{key:enter}}\n```", "<pre>\n{{key:enter}}\n</pre>", "Before\n{{key:enter}}\nAfter", "    {{key:enter}}"] {
+        for markdown in ["```text\n{{key:enter}}\n```", "<pre>\n{{key:enter}}\n</pre>", "- List\n  {{key:enter}}", "    {{key:enter}}", "*Before\n{{key:enter}}\nAfter*"] {
             assert!(RichText::render(RichRequest { markdown: markdown.into(), ..Default::default() }).is_err(), "{markdown}");
         }
         assert_eq!(render(r"Literal \{{key:enter}}").enter_actions, 0);
+        let legacy = render("Before\n{{key:enter}}\nAfter");
+        assert!(matches!(&legacy.steps[..], [RichStep::Content { text: before, .. }, RichStep::Enter, RichStep::Content { text: after, .. }] if before == "Before" && after == "After"));
         let value = render("\n{{key:enter}}\n\n{{key:enter}}\n");
         assert!(matches!(&value.steps[..], [RichStep::Enter, RichStep::Enter]));
     }
