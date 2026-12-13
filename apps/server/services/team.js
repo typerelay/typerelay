@@ -13,7 +13,8 @@ export class Team {
 	static async list(ctx) {
 		const members = await Member.find({ account: ctx.account }).lean();
 		const users = await User.find({ _id: { $in: members.map(member => member.user) } }).select(Team.profileFields).lean();
-		return { invitations: Support.admin(ctx) ? await Ticket.find({ account: ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email expires').lean() : [], members: members.map(member => ({ ...member, profile: users.find(user => Support.equal(user._id, member.user)) })), groups: (await Group.find({ account: ctx.account }).lean()).map(group => ({ revision: 0, ...group })) };
+		const profiles = new Map(users.map(user => [String(user._id), user]));
+		return { invitations: Support.admin(ctx) ? await Ticket.find({ account: ctx.account, kind: 'invite', expires: { $gt: new Date() } }).select('_id email expires').lean() : [], members: members.map(member => ({ ...member, profile: profiles.get(String(member.user)) })), groups: (await Group.find({ account: ctx.account }).lean()).map(group => ({ revision: 0, ...group })) };
 	}
 	static async adminWrite(ctx, action) {
 		return AccountAccess.write(ctx.account, async session => {

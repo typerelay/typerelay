@@ -2,6 +2,7 @@ import { Statistics } from './statistics.js';
 import { ProductNews } from './product-updates.js';
 import { TrialCountdown } from './trial-countdown.js';
 import { EmailConfirmation } from './email-confirmation.js';
+import { TemplateRuntime } from './template-runtime.js';
 import { TemplateEditor, TemplateFill } from './template-editor.js';
 import { Abbreviation } from './abbreviation.js';
 import { RichTextRuntime } from './rich-text-runtime.js';
@@ -460,7 +461,14 @@ class TypeRelay {
 		});
 
 	}
-	async snippetValue(fields) { const type = fields.get('type') || 'plain_text'; const text = fields.get('replace'); const dynamic = type !== 'code' && (type === 'rich_text' || Object.keys(this.templateEditor.variables || {}).length || /(^|[^\\])\{\{/.test(text)); const template = dynamic && text ? await this.templateEditor.content() : { variables: this.templateEditor.variables || {} }; if (type === 'rich_text') return { trigger: fields.get('trigger') || null, title: fields.get('title') || '', content: { version: 2, type, markdown: this.richView?.content() || text, variables: template?.variables || {} } }; const storedType = type === 'plain_text' && dynamic ? 'template' : type; return { trigger: fields.get('trigger') || null, title: fields.get('title') || '', content: { version: 1, type: storedType, text, ...(storedType === 'template' ? { variables: template.variables } : {}), ...(type === 'code' ? { language: fields.get('language') || 'plain_text' } : {}) } }; }
+	async snippetValue(fields) {
+		const text = fields.get('replace');
+		const type = TemplateRuntime.storageType(fields.get('type') || 'plain_text', text, this.templateEditor.variables, this.templateEditor.original);
+		const template = text && ['template', 'rich_text'].includes(type) ? await this.templateEditor.content() : this.templateEditor;
+		const value = { trigger: fields.get('trigger') || null, title: fields.get('title') || '' };
+		if (type === 'rich_text') return { ...value, content: { version: 2, type, markdown: this.richView?.content() || text, variables: template?.variables || {} } };
+		return { ...value, content: { version: 1, type, text, ...(type === 'template' ? { variables: template.variables || {} } : {}), ...(type === 'code' ? { language: fields.get('language') || 'plain_text' } : {}) } };
+	}
 	async assetFile(file) { const response = await fetch('/api/v2/assets', { method: 'POST', headers: { 'Content-Type': file.type, 'X-CSRF-Token': document.querySelector('meta[name=csrf-token]').content, 'X-Account-Id': this.account || '', 'X-TypeRelay-Personal-Abbreviations': '1' }, body: file }); if (!response.ok) throw new Error((await response.json()).error); return response.json(); }
 	async richAssets(content) { const first = await RichTextRuntime.render(content, {}, true); const assets = {}; for (const id of first.assets) { const response = await fetch('/api/v2/assets/' + id, { headers: { 'X-Account-Id': this.account || '' } }); if (!response.ok) throw new Error('Could not load rich-text image'); const blob = await response.blob(); assets[id] = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob); }); } return assets; }
 	async copyRich(content, values, current) {
@@ -517,7 +525,7 @@ class TypeRelay {
 			const move = id && fields.get('destination_library') && fields.get('destination_library') !== library._id && this.moveDestination();
 			const value = await this.snippetValue(fields);
 			if (move) {
-				await this.applyBatch(await this.request('snippets/batch', 'POST', { action: 'move', source_library: library._id, ...move, items: [{ id, base_revision: previous.revision, value }] }), false);
+				await this.applyBatch(await this.request('snippets/batch', 'POST', { action: 'move', source_library: library._id, ...move, items: [{ id, base_revision: previous.revision, value }] }));
 			} else return this.snippet(snippetId, value, { _id: library._id, revision: Number(fields.get('library_revision')), audience: fields.get('library_audience') }, previous);
 		});
 		if (opened === false) return;
@@ -722,8 +730,7 @@ class TypeRelay {
 		if (!range || anchor < 0) this.selectionAnchor = id;
 		this.syncSelection();
 	}
-	async applyBatch(result, clear = true) {
-		if (clear) { this.selectedSnippets.clear(); this.selectionAnchor = null; }
+	async applyBatch(result) {
 		for (const update of result.updates || []) await this.apply(update);
 		this.syncSelection();
 	}
@@ -848,7 +855,7 @@ class TypeRelay {
 			const selected = [...document.querySelectorAll('[data-import-key]:checked')].map(input => ({ key: input.dataset.importKey, trigger: Abbreviation.normalize(document.getElementById('abbr-' + input.dataset.importKey).value) }));
 			document.querySelector('#import-error').hidden = true;
 			const result = await this.request('import/' + this.importFormat, 'POST', { source: this.importSource.text, filename: this.importSource.file.name, selected });
-			await this.applyBatch(result, false);
+			await this.applyBatch(result);
 			document.querySelector('#import-summary').replaceChildren(this.fragment(result.import_summary_html));
 			document.querySelector('#import-preview').hidden = true;
 			document.querySelector('#import-file').disabled = true;

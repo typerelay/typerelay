@@ -82,7 +82,7 @@ if kind === 'snippet' || kind === 'conflict'
 					option(value="rich_text" selected=snippet && (snippet.content && snippet.content.type) === 'rich_text') Rich text
 		label.form-label.snippet-label(for="replace") Expansion
 		include template-editor
-		textarea#replace.form-control.form-control-sm.mb-4(name="replace" rows="8")= '\n' + (snippet ? snippet.replace : '')
+		textarea#replace.form-control.form-control-sm.mb-4(name="replace" rows="8" data-original-type=snippet && snippet.content && snippet.content.type)= '\n' + (snippet ? snippet.replace : '')
 		include rich-editor
 		if kind === 'snippet' && snippet
 			include ai-author

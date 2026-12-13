@@ -7,7 +7,7 @@ export class Statistics {
 		this.trend = this.modal.querySelector('#statistics-trend'); this.trendObserver = new ResizeObserver(() => { if (this.report) this.chart(); }); this.trendObserver.observe(this.trend);
 		this.modal.addEventListener('show.bs.modal', () => { void this.load().catch(error => client.toast(error.message, 'error')); this.timer = setInterval(() => void this.load().catch(() => undefined), 30000); });
 		this.modal.addEventListener('hidden.bs.modal', () => { ++this.version; clearInterval(this.timer); });
-		this.filters.addEventListener('change', event => { document.querySelectorAll('[data-statistics-custom]').forEach(node => { node.hidden = this.filters.elements.range.value !== 'custom'; }); if (event.target.name === 'scope') { this.dirty = false; void this.submit(this.filters, event.target); } });
+		this.filters.addEventListener('change', event => { document.querySelectorAll('[data-statistics-custom]').forEach(node => { node.hidden = this.filters.elements.range.value !== 'custom'; }); if (event.target.name === 'scope') { this.preferences.inert = true; this.dirty = false; void this.submit(this.filters, event.target); } });
 		this.preferences.addEventListener('input', () => { this.dirty = true; });
 		for (const form of [this.filters, this.preferences]) form.addEventListener('submit', event => { event.preventDefault(); event.stopPropagation(); void this.submit(form, event.submitter); });
 		document.querySelector('#statistics-export').addEventListener('click', () => void this.export());
@@ -21,7 +21,7 @@ export class Statistics {
 		try {
 			if (form === this.preferences) {
 				const scope = this.filters.elements.scope.value;
-				if (this.report?.scope !== scope) throw new Error('Refresh this report before saving its settings');
+				if (this.preferences.inert || this.report?.scope !== scope) throw new Error('Refresh this report before saving its settings');
 				const submitted = Object.fromEntries(new FormData(form));
 				await this.client.request('statistics/preferences', 'PATCH', { ...submitted, scope });
 				if (scope === this.filters.elements.scope.value && Object.entries(submitted).every(([key, value]) => form.elements[key].value === value)) this.dirty = false;
@@ -32,6 +32,9 @@ export class Statistics {
 	async load() {
 		const version = ++this.version; const query = this.query().toString(); const report = await this.client.request('statistics?' + query);
 		if (version !== this.version || query !== this.query().toString()) return;
+		if (report.scope !== this.filters.elements.scope.value) return;
+		if (this.preferences.inert || (this.report && this.report.scope !== report.scope)) this.dirty = false;
+		this.preferences.inert = false;
 		this.report = report;
 		const money = new Intl.NumberFormat(undefined, { style: 'currency', currency: report.settings.currency });
 		for (const node of this.modal.querySelectorAll('[data-statistics-total]')) { const key = node.dataset.statisticsTotal; node.textContent = key === 'money' ? money.format(report.totals[key]) : report.totals[key].toLocaleString(undefined, { maximumFractionDigits: 1 }); }

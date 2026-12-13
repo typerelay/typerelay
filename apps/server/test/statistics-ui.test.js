@@ -129,3 +129,24 @@ test('a late preferences save preserves newer typing until the next save', async
 		assert.equal(statistics.dirty, false);
 	} finally { dom.window.close(); }
 });
+
+test('changing reports blocks edits until the new preferences arrive', async t => {
+	const { dom, statistics } = await Fixture.open();
+	t.after(() => dom.window.close());
+	dom.window.ResizeObserver = class { observe() {} };
+	const next = Promise.withResolvers();
+	const view = new dom.window.Statistics({ ...statistics.client, request: () => next.promise, toast: assert.fail });
+	view.report = Fixture.report();
+	const scope = view.filters.elements.scope;
+	const rate = view.preferences.elements.hourly_rate;
+	rate.value = '150';
+	scope.value = 'team';
+	scope.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+	assert.equal(view.preferences.inert, true);
+	rate.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+	next.resolve({ ...Fixture.report(), scope: 'team' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(view.preferences.inert, false);
+	assert.equal(rate.value, '30');
+	assert.equal(view.dirty, false);
+});

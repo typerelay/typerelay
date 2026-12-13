@@ -5,7 +5,8 @@ import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough } from 'node:stream';
 import { PublicApi } from '../api/public.js';
-import { Library, Operation } from '../model/index.js';
+import { Team } from '../services/team.js';
+import { Group, Member, User, Library, Operation } from '../model/index.js';
 import { Libraries } from '../services/libraries.js';
 import { Yaml } from '../services/support.js';
 
@@ -74,4 +75,18 @@ test('public operation lookup ignores expired receipts and preserves scope check
 	assert.equal(receipt.mock.callCount(), 0);
 	ctx.scopes.push('content:write');
 	assert.deepEqual(await lookup(), { found: true, revision: 1 });
+});
+
+test('team list matches profiles once by id and preserves membership order', async t => {
+	let reads = 0;
+	const members = Array.from({ length: 1000 }, (_, user) => ({ user }));
+	const users = members.slice(1).reverse().map(({ user }) => ({ get _id() { reads++; return String(user); }, name: String(user) }));
+	t.mock.method(Member, 'find', () => ({ lean: () => members }));
+	t.mock.method(User, 'find', () => ({ select: () => ({ lean: () => users }) }));
+	t.mock.method(Group, 'find', () => ({ lean: () => [] }));
+	const result = await Team.list({ role: 'member' });
+	assert.equal(result.members[0].profile, undefined);
+	assert.equal(result.members[1].profile.name, '1');
+	assert.equal(result.members.at(-1).profile.name, '999');
+	assert.equal(reads, users.length);
 });

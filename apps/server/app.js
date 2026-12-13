@@ -182,8 +182,7 @@ export class Server {
 			if (!req.session.user) return Security.login(req, res, { returnTo: req.originalUrl });
 			const redirect = new URL(Auth.redirect(req.query.redirect_uri, req.query.client_id));
 			res.setHeader('Content-Security-Policy', String(res.getHeader('Content-Security-Policy')).replace("form-action 'self'", "form-action 'self' " + (['typerelay:', 'com.typerelay.mobile:'].includes(redirect.protocol) ? redirect.protocol : redirect.origin)));
-			const memberships = await Member.find({ user: req.session.user }).lean();
-			const accounts = (await Account.find({ _id: { $in: memberships.map(member => member.account) } }).lean()).filter(account => (!req.boundAccount || String(account._id) === req.boundAccount) && (!req.session.sso || String(account._id) === req.session.sso.account));
+			const accounts = (await Server.availableAccounts(req)).filter(account => !req.boundAccount || String(account._id) === req.boundAccount);
 			res.render('authorize', { accounts, request: req.query });
 		});
 		app.post('/oauth/authorize', async (req, res) => Security.authorizeWithSso(req, res));
@@ -192,10 +191,7 @@ export class Server {
 			if (req.path === '/news' && !req.session.user) { req.session.return_to = req.originalUrl; return Security.login(req, res); }
 			if (req.path === '/news' && !ProductUpdates.eligible(req)) return res.redirect('/');
 			if (!req.session.user) { if (req.query.invite) req.session.return_to = '/?invite=' + encodeURIComponent(req.query.invite); return Security.login(req, res, { showRegions: !req.query.invite }); }
-			const memberships = await Member.find({ user: req.session.user }).lean();
-			const records = (await Account.find({ _id: { $in: memberships.map(member => member.account) } }).select(`${Billing.reviewFields} +white_label.claim_token`).lean()).map(Billing.forReview);
-			const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at ? Billing.memberAllowed(account, memberships.find(member => String(member.account) === String(account._id))) : false));
-			const accounts = records.filter((account, index) => allowed[index]);
+			const accounts = (await Server.availableAccounts(req, `${Billing.reviewFields} +white_label.claim_token`)).map(Billing.forReview);
 			const account = accounts.find(account => String(account._id) === (req.boundAccount || req.query.account)) || (!req.boundAccount ? accounts[0] : null);
 			if (!account && req.query.invite && !req.boundAccount && !req.session.sso) return res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).render('team-invite', { token: Support.text(req.query.invite, 256), operation: Support.token() });
 			Support.assert(account, 'Account access denied', 403);
@@ -318,7 +314,7 @@ export class Server {
 			const output = await Yaml.export(library.snippets.map(Libraries.exportEntry));
 			res.type('text/yaml').attachment('library-' + library._id + '.yml').send(output.yaml);
 		});
-		app.get('/api/v2/library-view/:id', async (req, res) => Server.result(res, req.ctx, { library: Libraries.view(req.ctx, await Libraries.get(req.ctx, req.params.id, null, true)) }));
+		app.get('/api/v2/library-view/:id', async (req, res) => Server.result(res, req.ctx, { library: Libraries.view(req.ctx, await Libraries.hydrate(await Libraries.raw(req.ctx, req.params.id))) }));
 		app.get('/api/v2/search', async (req, res) => {
 			const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 200).toLowerCase() : '';
 			const results = [];
@@ -423,6 +419,13 @@ export class Server {
 		const server = app.listen(port, '0.0.0.0', () => console.log(JSON.stringify({ event: 'service_started', service: process.env.OTEL_SERVICE_NAME || 'typerelay-app', mode: 'app', port, version: process.env.APP_VERSION || 'development' })));
 		server.on('close', () => sessionStore.close());
 		return server;
+	}
+	static async availableAccounts(req, fields = '') {
+		const memberships = await Member.find({ user: req.session.user }).lean();
+		const members = new Map(memberships.map(member => [String(member.account), member]));
+		const records = await Account.find({ _id: { $in: [...members.keys()] } }).select(fields).lean();
+		const allowed = await Promise.all(records.map(account => (!req.session.sso || String(account._id) === req.session.sso.account) && account.is_active !== false && !account.deletion?.requested_at && Billing.memberAllowed(account, members.get(String(account._id)))));
+		return records.filter((account, index) => allowed[index]);
 	}
 	static subscriptionUrl(req) { return `${Server.requestOrigin(req)}/?account=${req.ctx.account}#settings-subscription`; }
 	static requestOrigin(req) {

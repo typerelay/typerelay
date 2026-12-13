@@ -11,7 +11,7 @@ async function page(t, html) {
 	const dom = new JSDOM(html, { runScripts: 'outside-only' });
 	t.after(() => dom.window.close());
 	const win = dom.window;
-	win.eval((await BrowserSource.script()).replace('const client = new TypeRelay();', '').replace('export { client };', 'Object.assign(window, { TypeRelay, TemplateFill, TemplateRuntime, RichTextRuntime });'));
+	win.eval((await BrowserSource.script()).replace('const client = new TypeRelay();', '').replace('export { client };', 'Object.assign(window, { TypeRelay, TemplateEditor, TemplateFill, TemplateRuntime, RichTextRuntime });'));
 	win.bootstrap = { Modal: { getOrCreateInstance: () => ({ show() {} }), getInstance: () => ({ hide() { throw Error('Unexpected close'); } }) } };
 	return win;
 }
@@ -92,4 +92,19 @@ test('the two renderers share a retryable download', async t => {
 	assert.equal(plain.text, 'Hi');
 	assert.match(rich.html, /<strong>Hi<\/strong>/);
 	assert.equal(requests, 2);
+});
+
+test('renaming a literal snippet keeps key markers out of the preview and saved template', async t => {
+	const text = '{{key:enter}} {{invalid:literal}}';
+	const win = await page(t, '<form><input id="snippet-type" name="type" value="plain_text"><input name="title" value="Renamed"><textarea id="replace" name="replace" data-original-type="plain_text">' + text + '</textarea>' + pug.renderFile('./views/ajax/template-editor.pug', { snippet: null }) + '</form>');
+	const client = Object.create(win.TypeRelay.prototype);
+	client.templateEditor = new win.TemplateEditor(client);
+	win.TemplateRuntime.render = t.mock.fn(() => { throw Error('Unexpected parsing'); });
+	client.templateEditor.attach();
+	const saved = await client.snippetValue(new win.FormData(win.document.querySelector('form')));
+	assert.equal(saved.title, 'Renamed');
+	assert.equal(saved.content.type, 'plain_text');
+	assert.equal(saved.content.text, text);
+	assert.equal(win.TemplateRuntime.render.mock.callCount(), 0);
+	assert.equal(win.document.querySelector('#template-preview').hidden, true);
 });
