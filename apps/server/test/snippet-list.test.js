@@ -795,3 +795,28 @@ test('a batch of shared library changes keeps the newest overrides with one coll
 	assert.equal(client.libraries.get('0').snippets[0].abbreviation_collision, true);
 	assert.equal(client.libraries.get('2').snippets[0].abbreviation_collision, true);
 });
+
+test('a newer personal edit follows its snippet across a delayed shared library move', async t => {
+	const { client, library } = await SyncFixture.create(t);
+	const snippet = { id: 'moved', revision: 1, trigger: 'original' };
+	library.shared = true;
+	library.snippets = [{ ...snippet }];
+	const other = { ...library, _id: 'two', snippets: [] };
+	client.libraries.set('two', other);
+	const pending = Promise.withResolvers();
+	client.request = () => pending.promise;
+	const poll = client.poll();
+	const mine = { snippet: 'moved', trigger: 'mine', revision: 2 };
+	await client.apply({ personal_abbreviations: [mine], personal_sequence: 11 });
+	const manifest = { accessible: ['one', 'two'], conflicts: [], cursor: 10, personal_abbreviations: [{ ...mine, trigger: 'old', revision: 1 }] };
+	pending.resolve({ ...manifest, updates: [
+		{ library: { ...library, revision: 2, snippets: [] }, html: '<article data-id="one"></article>' },
+		{ library: { ...other, revision: 2, snippets: [snippet] }, html: '<article data-id="two"></article>' },
+	] });
+	await poll;
+	assert.equal(snippet.effective_trigger, 'mine');
+	client.request = async () => ({ ...manifest, cursor: 11, updates: [], personal_abbreviations: [mine] });
+	await client.poll();
+	assert.equal(snippet.effective_trigger, 'mine');
+	assert.equal(client.personalSequence, 11);
+});

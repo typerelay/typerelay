@@ -262,13 +262,12 @@ class TypeRelay {
 		}
 		return changed;
 	}
-	keepNewerOverrides(previous, library, retained) {
+	keepNewerOverrides(previous, library) {
 		if (!previous?.shared || !library.shared) return;
 		// A personal edit does not advance the shared library or snippet revision.
 		const revisions = new Map(library.snippets.map(row => [row.id, row.personal?.revision || 0]));
 		const newer = previous.snippets.filter(row => row.personal?.revision > revisions.get(row.id)).map(row => row.personal);
-		if (retained) for (const row of newer) retained.push(row);
-		else if (newer.length) this.applyPersonal(newer);
+		if (newer.length) this.applyPersonal(newer);
 	}
 	updateAbbreviation(node, snippet) {
 		const trigger = snippet.effective_trigger ?? snippet.trigger;
@@ -304,6 +303,8 @@ class TypeRelay {
 		const tombstone = this.tombstones.get(library._id);
 		if (!library.deleted && this.revoked?.has(library._id) && !accessConfirmed) return;
 		if (tombstone > library.revision || (tombstone === library.revision && (library.deleted || !accessConfirmed))) return;
+		// A moved snippet can arrive in a different library later in this batch.
+		if (retained && prior?.shared) for (const row of prior.snippets) if (row.personal?.revision) retained.push(row.personal);
 		this.storeLibrary(library);
 		if (library.deleted) {
 			if (removed) {
@@ -348,7 +349,7 @@ class TypeRelay {
 				before = node;
 			}
 		}
-		this.keepNewerOverrides(prior, library, retained);
+		if (!retained) this.keepNewerOverrides(prior, library);
 		const node = document.querySelector('[data-id="' + library._id + '"]');
 		node?.classList.toggle('active-library', this.selected === library._id);
 		node?.setAttribute('aria-pressed', String(this.selected === library._id));
@@ -1186,19 +1187,19 @@ class TypeRelay {
 		try {
 		const atStart = new Map(this.libraries);
 		const result = await this.request('sync?cursor=' + this.cursor);
-		const accessible = new Set(result.accessible);
-		for (const [id, prior] of atStart) {
-			if (accessible.has(id) || !this.libraries.has(id)) continue;
-			if (this.libraries.get(id) !== prior) { uncertain = true; continue; }
-			(this.revoked ??= new Set()).add(id);
-			await this.apply({ library: { ...prior, deleted: true } }, false, true);
-		}
 		const retained = [];
 		let personalChanged, complete = false;
 		try {
+			const accessible = new Set(result.accessible);
+			for (const [id, prior] of atStart) {
+				if (accessible.has(id) || !this.libraries.has(id)) continue;
+				if (this.libraries.get(id) !== prior) { uncertain = true; continue; }
+				(this.revoked ??= new Set()).add(id);
+				await this.apply({ library: { ...prior, deleted: true } }, false, true, retained);
+			}
 			for (const update of result.updates ?? result.libraries.map(library => ({ library }))) {
 				const { library } = update;
-				if (library.state !== 'active') { await this.apply({ library }, false, true); continue; }
+				if (library.state !== 'active') { await this.apply({ library }, false, true, retained); continue; }
 				const prior = this.libraries.get(library._id);
 				if (prior && (prior.revision > library.revision || (prior.revision === library.revision && this.samePermissions(prior, library)))) continue;
 				const detail = update.html ? update : await this.request('library-view/' + library._id);
@@ -1207,7 +1208,7 @@ class TypeRelay {
 			complete = true;
 		} finally {
 			// Reconcile once, even if a later fragment fails after some libraries were replaced.
-			const fresh = complete && result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence);
+			const fresh = complete && result.personal_abbreviations && (this.personalSequence === undefined || result.cursor > this.personalSequence || (result.cursor === this.personalSequence && result.cursor !== this.cursor));
 			if (fresh || retained.length) personalChanged = this.applyPersonal(fresh ? result.personal_abbreviations : [], fresh ? result.cursor : undefined, retained);
 		}
 		const conflicts = new Set(result.conflicts.map(conflict => conflict._id));
