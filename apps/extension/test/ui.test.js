@@ -23,7 +23,7 @@ test('popup stays empty until search and Enter copies the arrow-selected snippet
 	const items = [...Array.from({ length: 101 }, (_, index) => ({ id: 'generic-' + index, title: 'Snippet ' + index, trigger: 'snip' + index, library: 'Mine', library_id: 'mine', revision: 1 })), { id: 'alpha', title: 'Alpha', trigger: 'al', library: 'Mine', library_id: 'mine', revision: 1 }, { id: 'alpine', title: 'Alpine', trigger: 'alp', library: 'Mine', library_id: 'mine', revision: 1 }];
 	let closed = 0;
 	dom.window.close = () => { closed++; };
-	globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { sendMessage: async message => ({ ok: true, value: message.type === 'status' ? { connected: true, bridgeVerified: true } : message.type === 'snapshot' ? { items } : message.type === 'prepare' ? { item: { library_id: 'mine', revision: 1, content: { type: 'plain_text' } }, rendered: { text: message.id, fields: [] } } : message.type === 'ai-request' ? { status: { enabled: false, effective: {} } } : message.type === 'usage' ? {} : assert.fail('Unexpected request: ' + message.type) }), openOptionsPage: async () => {} } };
+	globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { sendMessage: async message => ({ ok: true, value: message.type === 'status' ? { connected: true } : message.type === 'snapshot' ? { items } : message.type === 'prepare' ? { item: { library_id: 'mine', revision: 1, content: { type: 'plain_text' } }, rendered: { text: message.id, fields: [] } } : message.type === 'ai-request' ? { status: { enabled: false, effective: {} } } : message.type === 'usage' ? {} : assert.fail('Unexpected request: ' + message.type) }), openOptionsPage: async () => {} } };
 	await import('../dist/popup.js?ui=' + randomUUID());
 	await tick();
 	const search = document.querySelector('#search');
@@ -202,7 +202,7 @@ test('Detail previews toggle independently without inserting and ignore stale re
 	const items = [{ id: 'one', title: 'One', library: 'Mine' }, { id: 'two', title: 'Two', library: 'Mine' }];
 	dom.window.close = () => {};
 	globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { sendMessage: async message => {
-		if (message.type === 'status') return { ok: true, value: { connected: true, bridgeVerified: true, origin: 'https://custom.example.com' } };
+		if (message.type === 'status') return { ok: true, value: { connected: true, origin: 'https://custom.example.com' } };
 		if (message.type === 'snapshot') return { ok: true, value: { items } };
 		if (message.type === 'prepare') { assert.equal(message.preview, true); return new Promise(resolve => pending.push(resolve)); }
 		if (message.type === 'insert') inserted.push(message.id);
@@ -276,7 +276,7 @@ async function copyPopup(rendered, type = 'plain_text', write = async () => {}, 
 	dom.window.ClipboardItem = class { constructor(data) { this.data = data; } };
 	globalThis.chrome = { storage: { onChanged: { addListener() {} } }, runtime: { sendMessage: async message => {
 		messages.push(message);
-		if (message.type === 'status') return { ok: true, value: { connected: true, bridgeVerified: false } };
+		if (message.type === 'status') return { ok: true, value: { connected: true } };
 		if (message.type === 'snapshot') return { ok: true, value: { items: [{ id: 'copy', title: 'Copy', library: 'Mine', library_id: 'mine', revision: 1 }] } };
 		if (message.type === 'ai-request') { assert.equal(message.path, '/settings'); return { ok: true, value: { status: { enabled: false, effective: {} } } }; }
 		if (message.type === 'usage') return { ok: true, value: {} };
