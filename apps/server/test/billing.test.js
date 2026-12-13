@@ -708,6 +708,35 @@ test('Pro collaboration admits paid members but reserves seats atomically for in
 	} finally { AdminSettings.send = send; }
 });
 
+test('interrupted invitation sends release their seat without expiring the link or other sends', async t => {
+	const account = await Account.create({ name: 'Interrupted', plan: 'pro', billing: { status: 'active', seat_quantity: 2 } });
+	await Member.create({ account: account._id, user: Fixture.owner._id, role: 'owner' });
+	const ctx = await Fixture.context(account);
+	const email = randomUUID() + '@example.test';
+	const token = Support.token();
+	const expired = { id: randomUUID(), until: new Date(Date.now() - 60000) };
+	const ticket = await Ticket.create({ account: account._id, email, kind: 'invite', hash: Support.hash(token), data: { pending_sends: [expired] }, expires: new Date(Date.now() + 3600000) });
+	const check = async count => {
+		assert.equal((await Billing.usage(account._id)).invitations, count);
+		assert.equal((await Team.list(ctx)).invitations[0].delivery_unconfirmed, !count);
+	};
+	await check(0);
+	await Ticket.updateOne({ _id: ticket._id }, { $set: { 'data.pending_sends': 1 } });
+	await check(0);
+	await Ticket.updateOne({ _id: ticket._id }, { $set: { 'data.pending_sends': [expired, { id: randomUUID(), until: new Date(Date.now() + 60000) }] } });
+	await check(1);
+	t.mock.method(AdminSettings, 'send', async () => { throw new Error('Resend failed'); });
+	await assert.rejects(Team.invite(ctx, email), /Resend failed/);
+	await check(1);
+	const current = await Ticket.findById(ticket._id).lean();
+	assert.equal(current.data.pending_sends.length, 1);
+	await Ticket.updateOne({ _id: ticket._id }, { $set: { 'data.pending_sends.0.until': expired.until } });
+	await check(0);
+	const user = await User.create({ email });
+	await mongoose.connection.transaction(session => Team.accept({ user: user._id }, token, session));
+	assert.ok(await Member.exists({ account: account._id, user: user._id }));
+});
+
 test('a failed invitation and concurrent resends share one usable seat reservation', async t => {
 	const account = await Account.create({ name: 'Resend', plan: 'pro', billing: { status: 'active', seat_quantity: 2 } });
 	await Member.create({ account: account._id, user: Fixture.owner._id, role: 'owner' });

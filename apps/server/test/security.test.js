@@ -15,6 +15,7 @@ import { Auth } from '../services/auth.js';
 import { Security } from '../services/security.js';
 import { AdminAccounts } from '../services/admin_accounts.js';
 import { SignupNotifications } from '../services/signup_notifications.js';
+import { AdminSettings } from '../services/admin_settings.js';
 import { Team } from '../services/team.js';
 import { Billing } from '../services/billing.js';
 import { RichText } from '../services/rich_text.js';
@@ -213,14 +214,15 @@ test('starter content rolls back with its account transaction', async () => {
 	assert.equal(await User.exists({ _id: user._id }), null); assert.equal(await Account.exists({ _id: account._id }), null); assert.equal(await Member.exists({ account: account._id }), null);
 	assert.equal(await Library.exists({ account: account._id }), null); assert.equal(await Snippet.exists({ account: account._id }), null); assert.equal(await SnippetAsset.exists({ account: account._id }), null); assert.equal(await Change.exists({ account: account._id }), null);
 });
-test('team admins directly add new or existing users without replacing existing passwords', async () => {
+test('team admins directly add new or existing users without replacing existing passwords', async t => {
 	const owner = await User.create({ email: randomUUID() + '@example.test', name: 'Team Owner' });
 	const account = await Account.create({ name: 'Direct team' });
 	await Member.create({ user: owner._id, account: account._id, role: 'owner' });
 	const ctx = await Support.context(String(owner._id), String(account._id));
 	const generatedEmail = randomUUID() + '@example.test';
-	await Ticket.create({ hash: Support.hash(Support.token()), kind: 'invite', email: generatedEmail, account: account._id, expires: new Date(Date.now() + 60000) });
+	const invite = await Ticket.create({ hash: Support.hash(Support.token()), kind: 'invite', email: generatedEmail, account: account._id, expires: new Date(Date.now() + 60000) });
 	const generated = await Team.add(ctx, { name: 'Generated User', email: generatedEmail, password: '', send_welcome_email: false });
+	assert.deepEqual(generated.revoked_invitations, [String(invite._id)]);
 	assert.ok(generated.temporary_password.length >= 20); assert.equal(generated.member.profile.name, 'Generated User');
 	const generatedUser = await User.findOne({ email: generatedEmail }).select('+password').lean();
 	assert.ok(!JSON.stringify(generated).includes('$2')); assert.ok(await bcrypt.compare(generated.temporary_password, generatedUser.password)); assert.equal((await User.findById(generatedUser._id).lean()).password, undefined); assert.equal(await Ticket.exists({ kind: 'invite', email: generatedEmail, account: account._id }), null);
@@ -234,7 +236,10 @@ test('team admins directly add new or existing users without replacing existing 
 	assert.equal(custom.temporary_password, 'custom-password'); assert.ok(Fixture.mails.some(mail => mail.to === customEmail && mail.subject.includes('access')));
 	const existingPassword = await Security.password('existing-password');
 	const existing = await User.create({ email: randomUUID() + '@example.test', name: 'Existing User', password: existingPassword.hash });
-	const linked = await Team.add(ctx, { name: '', email: existing.email, password: 'replacement-password', send_welcome_email: false });
+	t.mock.method(AdminSettings, 'send', async () => { throw new Error('Mail failed'); });
+	const linked = await Team.add(ctx, { name: '', email: existing.email, password: 'replacement-password', send_welcome_email: true });
+	assert.equal(linked.welcome_email_failed, true);
+	assert.deepEqual(linked.revoked_invitations, []);
 	assert.equal(linked.temporary_password, undefined); assert.equal(linked.member.profile.name, 'Existing User');
 	const publicFields = ['_id', 'name', 'email', 'avatar_style', 'last_login'].sort();
 	assert.deepEqual(Object.keys(linked.member.profile).sort(), publicFields);

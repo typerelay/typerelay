@@ -118,6 +118,51 @@ test('billing returns to the selected account on the verified origin', async () 
 	assert.equal(Server.subscriptionUrl({ ctx, boundOrigin: 'https://team.example.test' }), 'https://team.example.test/?account=' + ctx.account + '#settings-subscription');
 });
 
+test('a pending add locks the submitted password and reports post-add failures without leaving stale invitations', async () => {
+	const { dom, client, document } = await Fixture.open('team');
+	try {
+		const ctx = { role: 'owner', entitlements: { capabilities: { team: true } } };
+		const render = (name, args = {}) => pug.renderFile('./views/ajax/' + name + '.pug', { ctx, ...args });
+		const member = { _id: 'new', user: 'user', role: 'member', profile: { name: 'New user', email: 'user@example.test' } };
+		document.body.insertAdjacentHTML('beforeend', render('team-add') + '<div id="members"></div><h6 id="invitations-heading"></h6><div id="invitations">' + ['revoked', 'other'].map(_id => render('invitation', { invitation: { _id } })).join('') + '</div>');
+		const form = document.querySelector('#team-member-form');
+		const submitter = form.querySelector('[type=submit]');
+		const submit = () => client.onSubmit({ target: form, submitter, preventDefault() {} });
+		form.elements.password.value = 'submitted';
+		const pending = Promise.withResolvers();
+		const notices = [];
+		let calls = 0;
+		client.request = async () => { calls++; return pending.promise; };
+		client.rotateTeamPassword = () => { form.elements.password.value = 'next'; submitter.disabled = false; };
+		client.refreshBilling = async () => { throw new Error('Offline'); };
+		client.toast = (...args) => notices.push(args);
+		const saving = submit();
+		await client.onClick({ target: document.querySelector('#team-member-rotate-password') });
+		await submit();
+		assert.equal(form.inert, true);
+		assert.equal(submitter.disabled, true);
+		assert.equal(form.elements.password.value, 'submitted');
+		assert.equal(calls, 1);
+		pending.resolve({ member, html: render('member', { member }), option_html: render('group-member', { member, groupForm: null }), revoked_invitations: ['revoked'], welcome_email_failed: true });
+		await saving;
+		assert.equal(form.inert, false);
+		assert.equal(form.elements.password.value, 'next');
+		assert.equal(submitter.disabled, false);
+		assert.ok(document.querySelector('[data-member="new"]'));
+		assert.equal(document.querySelector('[data-invitation="revoked"]'), null);
+		assert.ok(document.querySelector('[data-invitation="other"]'));
+		assert.deepEqual(notices, [['User added. Could not send the welcome email. Could not refresh billing.', 'warning']]);
+		client.removeInvitation('other');
+		assert.equal(document.querySelector('#invitations-heading').hidden, true);
+		client.request = async () => { throw new Error('Rejected'); };
+		await submit();
+		assert.equal(form.inert, false);
+		assert.equal(form.elements.password.value, 'next');
+		assert.equal(submitter.disabled, false);
+		assert.deepEqual(notices.at(-1), ['Rejected', 'error']);
+	} finally { dom.window.close(); }
+});
+
 test('adding and removing a member preserves group drafts and only advances a matching revision', async () => {
 	const { dom, client, document } = await Fixture.open('team');
 	try {

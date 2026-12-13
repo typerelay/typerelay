@@ -1,5 +1,6 @@
+import { promisify } from 'node:util';
 import { inflateRaw } from 'node:zlib';
-import { strFromU8, strToU8, Unzip, unzipSync, zipSync } from 'fflate';
+import { strFromU8, strToU8, Unzip, unzipSync, zip } from 'fflate';
 import { Libraries } from './libraries.js';
 import { Assets } from './assets.js';
 import { Support, Yaml } from './support.js';
@@ -16,12 +17,12 @@ export class Bundles {
 			Support.assert((await Assets.visible(ctx, ids)).length === ids.length, 'Asset not found', 404);
 			const cursor = SnippetAsset.find({ account: ctx.account, id: { $in: ids } }).select(Assets.metadataFields + ' data ' + Assets.sourceField(ctx.user, id)).lean().cursor({ batchSize: 16 });
 			let found = 0;
-			try { for await (const asset of cursor) { const data = Buffer.isBuffer(asset.data) ? asset.data : Buffer.from(asset.data?.buffer || asset.data || []); total += data.length; Support.assert(total <= 24 * 1048576, 'Expanded bundle is too large; export a smaller library', 413); files[`assets/${asset.id}`] = new Uint8Array(data); assetMetadata[asset.id] = Assets.metadata({ ...asset, size: data.length }, Assets.ownedSources(ctx, asset, id)); found++; } }
+			try { for await (const asset of cursor) { const data = Buffer.isBuffer(asset.data) ? asset.data : Buffer.from(asset.data?.buffer || asset.data || []); total += data.length; Support.assert(total <= 24 * 1048576, 'Expanded bundle is too large; export a smaller library', 413); files[`assets/${asset.id}`] = [data, { level: 0 }]; assetMetadata[asset.id] = Assets.metadata({ ...asset, size: data.length }, Assets.ownedSources(ctx, asset, id)); found++; } }
 			finally { await cursor.close(); }
 			Support.assert(found === ids.length, 'Asset not found', 404);
 		}
 		files['bundle.json'] = strToU8(JSON.stringify({ version: 1, name: library.name, assets: ids, asset_metadata: assetMetadata, source_scope: 'library' }));
-		const bytes = Buffer.from(zipSync(files, { level: 6 }));
+		const bytes = Buffer.from(await promisify(zip)(files, { level: 6 }));
 		Support.assert(bytes.length <= 16 * 1048576, 'Bundle exceeds 16 MiB; export a smaller library', 413);
 		let expanded = 0;
 		unzipSync(bytes, { filter: entry => { expanded += Math.max(entry.size, entry.originalSize); return false; } });

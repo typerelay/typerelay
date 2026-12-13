@@ -100,13 +100,13 @@ class TypeRelay {
 		document.querySelector('#form-modal')?.addEventListener('hide.bs.modal', event => {
 			if (this.submitting) return event.preventDefault();
 			if (event.target.dataset.preserveEditor === 'true') return;
+			this.ai.cancel();
 			this.formVersion = (this.formVersion || 0) + 1;
 			this.importSource = null;
 		});
 		document.querySelector('#form-modal')?.addEventListener('hidden.bs.modal', () => {
 			const modal = document.querySelector('#form-modal');
 			if (modal.dataset.preserveEditor === 'true') { delete modal.dataset.preserveEditor; return; }
-			this.ai.cancel();
 			this.codeVersion = (this.codeVersion || 0) + 1; this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null;
 			if (this.returnSettings) { this.returnSettings = false; bootstrap.Modal.getOrCreateInstance(document.querySelector('#settings')).show(); }
 		});
@@ -585,9 +585,25 @@ class TypeRelay {
 			} else return this.snippet(snippetId, value, { _id: library._id, revision: Number(fields.get('library_revision')), audience: fields.get('library_audience') }, previous);
 		});
 		if (opened === false) return;
-		if (library.permissions.edit) this.ai.bindAuthor(document.querySelector('[data-ai-author]'), async () => { this.richView?.content(); return { library: library._id, entry: await this.snippetValue(new FormData(document.querySelector('#record-form'))) }; }, async proposal => { this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null; document.querySelector('#replace').value = proposal.content.markdown ?? proposal.content.text; document.querySelector('#snippet-title').value = proposal.title; this.templateEditor.variables = proposal.content.variables || {}; document.querySelector('#template-options').dataset.variables = JSON.stringify(this.templateEditor.variables); await this.codeEditor(); document.querySelector('#replace').dispatchEvent(new Event('input', { bubbles: true })); });
+		const author = document.querySelector('#record-form [data-ai-author]');
+		if (library.permissions.edit && author) {
+			const form = author.closest('form');
+			this.ai.bindAuthor(author, async () => {
+				this.richView?.content();
+				return { library: library._id, entry: await this.snippetValue(new FormData(form)) };
+			}, async proposal => {
+				this.codeView?.destroy(); this.codeView = null; this.richView?.destroy(); this.richView = null;
+				const source = form.querySelector('#replace');
+				source.value = proposal.content.markdown ?? proposal.content.text;
+				form.querySelector('#snippet-title').value = proposal.title;
+				this.templateEditor.variables = proposal.content.variables || {};
+				form.querySelector('#template-options').dataset.variables = JSON.stringify(this.templateEditor.variables);
+				await this.codeEditor();
+				if (author.isConnected && source.isConnected) source.dispatchEvent(new Event('input', { bubbles: true }));
+			});
+		}
 		if (!library.permissions.edit) {
-			const author = document.querySelector('[data-ai-author]'); if (author) author.hidden = true;
+			if (author) author.hidden = true;
 			this.codeReadonly = true; this.codeView?.setReadonly(true); this.richView?.setReadonly(true);
 			document.querySelectorAll('[data-vfield],#insert-variable,#variable-kind,#variable-name').forEach(field => field.disabled = true);
 			document.querySelectorAll('#form-fields select').forEach(field => { field.disabled = true; });
@@ -663,12 +679,14 @@ class TypeRelay {
 		if (abbreviation) Abbreviation.field(abbreviation);
 		if (form.id === 'profile-form' && this.profileSaving) return;
 		if (form.id === 'profile-form') this.profileSaving = true;
+		const addingMember = form.id === 'team-member-form';
+		if (addingMember && form.inert) return;
 		const record = form.id === 'record-form';
 		if (record && (this.submitting || !this.submit || form.querySelector('#yaml')?.readOnly)) return;
 		const modal = record && document.querySelector('#form-modal');
 		const version = record && (this.formVersion = (this.formVersion || 0) + 1);
 		if (record) { this.submitting = true; modal.inert = true; }
-		const button = event.submitter;
+		const button = event.submitter || (addingMember && form.querySelector('button[type=submit]'));
 		let restoreSubmitFocus = button === document.activeElement;
 		const trackSubmitFocus = event => { if (event.target !== button && event.target !== document.body) restoreSubmitFocus = false; };
 		if (restoreSubmitFocus) document.addEventListener('focusin', trackSubmitFocus);
@@ -705,14 +723,19 @@ class TypeRelay {
 				if (selectedAccount) selectedAccount.textContent = data.get('name');
 				this.toast('Account saved');
 			}
-			if (form.id === 'team-member-form') {
+			if (addingMember) {
+				form.inert = true;
 				const result = await this.request('team/members', 'POST', { name: data.get('name'), email: data.get('email'), password: data.get('password'), send_welcome_email: data.has('send_welcome_email') });
 				this.update('[data-member="' + result.member._id + '"]', '#members', result.html);
 				const option = this.fragment(result.option_html);
 				for (const list of document.querySelectorAll('[data-group-form] select[name="users"]')) if (!list.querySelector('option[value="' + option.value + '"]')) list.append(option.cloneNode(true));
-				form.reset();
-				this.rotateTeamPassword(false);
-				await this.refreshBilling(); this.toast('User added');
+				for (const id of result.revoked_invitations || []) this.removeInvitation(id);
+				const warnings = [];
+				if (result.welcome_email_failed) warnings.push('Could not send the welcome email.');
+				try { await this.refreshBilling(); } catch { warnings.push('Could not refresh billing.'); }
+				if (form.isConnected) { form.reset(); this.rotateTeamPassword(false); }
+				if (warnings.length) this.toast('User added. ' + warnings.join(' '), 'warning');
+				else this.toast('User added');
 			}
 			if (groupForm) {
 				const id = form.dataset.groupId;
@@ -728,7 +751,12 @@ class TypeRelay {
 				if (outcome?.warning) this.toast(outcome.warning, 'warning'); else this.toast('Saved');
 			}
 		} catch (error) { const warning = form.querySelector('#import-error'); if (warning) { warning.textContent = error.message; warning.hidden = false; warning.scrollIntoView?.({ block: 'nearest' }); } this.toast(error.message, 'error'); }
-		finally { if (record) { this.submitting = false; modal.inert = false; } if (credentialForm) this.settingsPending--; if (form.id === 'profile-form') this.profileSaving = false; if (button) button.disabled = false; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
+		finally { if (record) { this.submitting = false; modal.inert = false; } if (credentialForm) this.settingsPending--; if (form.id === 'profile-form') this.profileSaving = false; if (addingMember) form.inert = false; if (button) button.disabled = addingMember && !form.elements.password.value; document.removeEventListener('focusin', trackSubmitFocus); const focusButton = button?.isConnected ? button : form.id === 'white-label-domain-form' ? document.querySelector('#white-label-save') : null; if (restoreSubmitFocus && focusButton && document.activeElement === document.body && !focusButton.closest('[hidden], [aria-hidden="true"], .modal:not(.show)')) focusButton.focus({ preventScroll: true }); }
+	}
+	removeInvitation(id) {
+		document.querySelector('[data-invitation="' + id + '"]')?.remove();
+		const heading = document.querySelector('#invitations-heading');
+		if (heading && !document.querySelector('#invitations [data-invitation]')) heading.hidden = true;
 	}
 	async confirm(title) { return (await Swal.fire({ title, icon: 'warning', showCancelButton: true, allowOutsideClick: false, allowEscapeKey: false, confirmButtonText: 'Confirm' })).isConfirmed; }
 	async snippet(id, value, library = this.libraries.get(this.selected), previous = library.snippets.find(snippet => snippet.id === id)) {
@@ -868,7 +896,7 @@ class TypeRelay {
 		if (button.hasAttribute('data-copy-secret')) { await this.copySecret(button); return; }
 		if (button.hasAttribute('data-dismiss-secret')) { const secret = button.closest('[data-token-secret],[data-oauth-client-secret]'); const input = secret?.querySelector('[data-secret-value]'); if (input) input.value = ''; secret?.remove(); return; }
 		if (button.id === 'team-member-copy-password') { await this.copyTeamPassword(); return; }
-		if (button.id === 'team-member-rotate-password') { this.rotateTeamPassword(); return; }
+		if (button.id === 'team-member-rotate-password') { if (!button.form.inert) this.rotateTeamPassword(); return; }
 		if (button.dataset.deleteToken && await this.confirm('Delete Token? This token will stop working immediately.')) { button.disabled = true; ++this.tokensVersion; try { await this.request('access-tokens/' + button.dataset.deleteToken, 'DELETE'); ++this.tokensVersion; document.querySelector('[data-access-token="' + button.dataset.deleteToken + '"]')?.remove(); document.querySelector('[data-token-secret="' + button.dataset.deleteToken + '"]')?.remove(); this.toast('Token deleted'); } finally { button.disabled = false; } return; }
 		if (button.dataset.revokeConsent && await this.confirm('Revoke app access? This app will need a new OAuth approval before it can connect again.')) { button.disabled = true; ++this.oauthConsentsVersion; try { await this.request('oauth/consents/' + button.dataset.revokeConsent, 'DELETE'); ++this.oauthConsentsVersion; document.querySelector('[data-oauth-consent="' + button.dataset.revokeConsent + '"]')?.remove(); this.toast('Authorized app revoked'); } finally { button.disabled = false; } return; }
 		if (button.dataset.deleteOauthClient && await this.confirm('Delete OAuth client? This client will stop working immediately and its grants will be revoked.')) { button.disabled = true; ++this.oauthClientsVersion; ++this.oauthConsentsVersion; try { await this.request('oauth/clients/' + button.dataset.deleteOauthClient, 'DELETE'); ++this.oauthClientsVersion; document.querySelector('[data-oauth-client="' + button.dataset.deleteOauthClient + '"]')?.remove(); await this.rows('oauth/consents', 'data-oauth-consent', '#oauth-consents', 'oauthConsentsVersion'); this.toast('OAuth client deleted'); } finally { button.disabled = false; } return; }
@@ -997,7 +1025,7 @@ class TypeRelay {
 			await this.request('team/groups/' + data.deleteGroup, 'PATCH', { deleted: true, base_revision: Number(button.closest('[data-group]').dataset.revision) });
 			document.querySelector('[data-group="' + data.deleteGroup + '"]').remove();
 		}
-		if (data.revokeInvitation && await this.confirm('Revoke this invitation?')) { await this.request('team/invitations/' + data.revokeInvitation, 'DELETE'); document.querySelector('[data-invitation="' + data.revokeInvitation + '"]').remove(); await this.refreshBilling(); }
+		if (data.revokeInvitation && await this.confirm('Revoke this invitation?')) { await this.request('team/invitations/' + data.revokeInvitation, 'DELETE'); this.removeInvitation(data.revokeInvitation); await this.refreshBilling(); }
 		if (data.revokeDevice && await this.confirm('Revoke this device?')) { button.disabled = true; ++this.devicesVersion; try { await this.request('devices/' + data.revokeDevice, 'DELETE'); ++this.devicesVersion; document.querySelector('[data-device="' + data.revokeDevice + '"]')?.remove(); } finally { button.disabled = false; } }
 		if (data.resolve) return this.reviewConflict(data.library, data.resolve);
 		if (button.id === 'logout') { await this.request('/auth/logout', 'POST', {}); location.href = '/'; }

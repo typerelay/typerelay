@@ -33,11 +33,25 @@ test('a library exported with 65 distinct images imports with every image intact
 	t.mock.method(Yaml, 'run', async yaml => ({ matches: JSON.parse(yaml) }));
 	const exported = await Bundles.export({ account: 'account', user: userId }, libraryId);
 	assert.equal(calls.queries, 5); assert.equal(calls.streamed, 65); assert.equal(calls.closed, 1);
+	let stored = 0;
+	unzipSync(exported.bytes, { filter: entry => { if (entry.name.startsWith('assets/') && entry.compression === 0) stored++; return false; } });
+	assert.equal(stored, assets.size);
 	const imported = await Bundles.parse(exported.bytes);
 	assert.equal(imported.name, 'Images');
 	assert.deepEqual(imported.snippets, snippets.map(snippet => Libraries.exportEntry(snippet, true)));
 	assert.equal(imported.assets.size, 65);
 	for (const [id, asset] of assets) assert.deepEqual(imported.assets.get(id).asset.data, asset.data);
+});
+
+test('large manifest compression yields to other requests and preserves the YAML', async t => {
+	const yaml = 'x'.repeat(1048576);
+	t.mock.method(Libraries, 'get', async () => ({ name: 'Large', snippets: [] }));
+	t.mock.method(Yaml, 'export', async () => ({ yaml }));
+	let yielded = false;
+	setImmediate(() => { yielded = true; });
+	const { bytes } = await Bundles.export({}, 'library');
+	assert.ok(yielded);
+	assert.equal(strFromU8(unzipSync(bytes)['snippets.yml']), yaml);
 });
 
 test('export refuses archives exceeding the import entry or expanded-byte limits', async t => {

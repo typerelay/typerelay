@@ -144,12 +144,26 @@ export class Billing {
 		return Snippet.countDocuments({ account: accountId, library: { $in: libraryIds }, state: 'active' }).session(session || null);
 	}
 
+	// Confirmed invitations have no pending sends. Older counters used a seven-day expiry from the last send.
+	static inviteLifetime = 7 * 86400000;
+	static sendTimeout = 10 * 60000;
+	static invitationReserved = { $switch: {
+		branches: [
+			{ case: { $isArray: '$data.pending_sends' }, then: { $gt: [{ $max: '$data.pending_sends.until' }, '$$NOW'] } },
+			{ case: { $isNumber: '$data.pending_sends' }, then: { $and: [
+				{ $gt: ['$data.pending_sends', 0] },
+				{ $gt: ['$expires', { $add: ['$$NOW', Billing.inviteLifetime - Billing.sendTimeout] }] },
+			] } },
+		],
+		default: true,
+	} };
+
 	static async usage(accountId, session = null) {
 		const activeLibraries = await Billing.activeLibraryIds(accountId, session);
 		const [snippets, people, invitations, machines] = await Promise.all([
 			Billing.snippetCount(accountId, activeLibraries, session),
 			Member.countDocuments({ account: accountId }).session(session || null),
-			Ticket.countDocuments({ account: accountId, kind: 'invite', 'data.pending_sends': { $ne: 0 }, expires: { $gt: new Date() } }).session(session || null),
+			Ticket.countDocuments({ account: accountId, kind: 'invite', $expr: Billing.invitationReserved, expires: { $gt: new Date() } }).session(session || null),
 			Device.countDocuments({ account: accountId, revoked: false, client_type: { $ne: 'browser' } }).session(session || null),
 		].map(query => Support.transactionRead(query, session)));
 		return { libraries: activeLibraries.length, snippets, people, invitations, machines };

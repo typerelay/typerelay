@@ -108,7 +108,7 @@ block content
 													each member in team.members
 														include ajax/member
 												if team.invitations.length
-													h6.mt-4.mb-3 Pending invitations
+													h6#invitations-heading.mt-4.mb-3 Pending invitations
 													#invitations.list-group.list-group-flush
 														each invitation in team.invitations
 															include ajax/invitation

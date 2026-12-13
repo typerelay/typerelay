@@ -51,6 +51,11 @@ for (const dialog of [false, true]) for (const action of ['submit', 'cancel', 'E
   assert.equal(field.value, 'Sam'); assert.equal(field.required, false); assert.equal(shadow.querySelector('label').textContent, 'Customer');
   assert.equal(host.shadowRoot, null); assert.equal(host.parentElement, dialog ? document.querySelector('#dialog') : document.documentElement);
   assert.equal(shadow.activeElement, field); assert.equal(document.activeElement, host);
+  if (action === 'Escape') {
+   field.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+   await tick();
+   assert.equal(host.isConnected, true);
+  }
   if (action === 'refresh token' || action === 'switch account') changed({ tokens: { oldValue: { account: 'one' }, newValue: { account: action === 'switch account' ? 'two' : 'one', access_token: 'new' } }, items: { newValue: [item] } }, 'local');
   if (['submit', 'change focus', 'refresh token', 'switch account', 'switch after submit'].includes(action)) { field.value = 'Ada'; shadow.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); }
   else if (action === 'cancel') shadow.querySelector('[data-cancel]').click();

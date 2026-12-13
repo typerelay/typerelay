@@ -1,5 +1,5 @@
 import { Libraries } from './libraries.js';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { AdminSettings } from './admin_settings.js';
 import { AccountAccess } from './account_access.js';
 import { Member, Group, User, Ticket, Account, Device, Integration, IntegrationToken, Library } from '../model/index.js';
@@ -9,7 +9,7 @@ import { Billing } from './billing.js';
 import { Security } from './security.js';
 
 export class Team {
-	static invitationFields = { email: 1, expires: 1, delivery_unconfirmed: { $eq: ['$data.pending_sends', 0] } };
+	static get invitationFields() { return { email: 1, expires: 1, delivery_unconfirmed: { $not: [Billing.invitationReserved] } }; }
 	static profileFields = 'name email avatar_style last_login';
 	static async list(ctx) {
 		const members = await Member.find({ account: ctx.account }).lean();
@@ -29,7 +29,7 @@ export class Team {
 		await Security.assertConfirmed(ctx.user, 'adding team members');
 		email = Support.text(email, 254).toLowerCase();
 		Support.assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Invalid email');
-		const { token, invitation, pending } = await Team.adminWrite(ctx, async session => {
+		const { token, invitation, claim } = await Team.adminWrite(ctx, async session => {
 			const user = await Support.transactionRead(User.findOne({ email }).select('_id').lean(), session);
 			Support.assert(!user || !await Support.transactionRead(Member.exists({ account: ctx.account, user: user._id }), session), 'User is already a member of this account', 409);
 			const filter = { account: ctx.account, kind: 'invite', email };
@@ -43,22 +43,26 @@ export class Team {
 			// Keep every unexpired legacy link on the one revocable seat reservation.
 			const previous = active.flatMap(ticket => [{ hash: ticket.hash, expires: ticket.expires }, ...(ticket.data?.previous_links || [])]).filter(link => link.hash !== hash && link.expires > now);
 			const data = { previous_links: previous };
-			const pending = active.every(ticket => ticket.data?.pending_sends != null);
-			if (pending) data.pending_sends = (active[0]?.data?.pending_sends || 0) + 1;
-			const fields = { ...filter, hash, data, expires: new Date(+now + 7 * 86400000) };
+			const claim = active.every(ticket => ticket.data?.pending_sends != null) && randomUUID();
+			if (claim) {
+				const sends = active[0]?.data?.pending_sends;
+				data.pending_sends = Array.isArray(sends) ? sends.filter(send => send.until > now) : [];
+				data.pending_sends.push({ id: claim, until: new Date(+now + Billing.sendTimeout) });
+			}
+			const fields = { ...filter, hash, data, expires: new Date(+now + Billing.inviteLifetime) };
 			await Ticket.updateOne({ _id: invitation }, { $set: fields }, { session, upsert: true });
 			await Billing.assertSeatCapacity(ctx, 0, session);
-			return { token, invitation, pending };
+			return { token, invitation, claim };
 		});
 		try {
 			const [inviter, account] = await Promise.all([User.findById(ctx.user).select('name').lean(), Account.findById(ctx.account).select('name').lean()]);
 			await AdminSettings.send('invite', email, { url: Auth.origin + '/?invite=' + token, inviterName: inviter?.name || 'Your team', tenantName: account?.name || 'your team' });
 		} catch (error) {
-			// Zero releases the seat. Keep the link usable in case SMTP lost the delivery acknowledgement.
-			if (pending) await Ticket.updateOne({ _id: invitation, 'data.pending_sends': { $gt: 0 } }, { $inc: { 'data.pending_sends': -1 } });
+			// Release only this attempt. Another resend may still be delivering the same link.
+			if (claim) await Ticket.updateOne({ _id: invitation, 'data.pending_sends.id': claim }, { $pull: { 'data.pending_sends': { id: claim } } });
 			throw error;
 		}
-		if (pending) await Ticket.updateOne({ _id: invitation }, { $unset: { 'data.pending_sends': '' } });
+		if (claim) await Ticket.updateOne({ _id: invitation }, { $unset: { 'data.pending_sends': '' } });
 		return { invited: email, invitation: String(invitation) };
 	}
 	static async add(ctx, body) {
@@ -68,7 +72,9 @@ export class Team {
 		await Security.assertConfirmed(ctx.user, 'adding team members');
 		const email = Security.email(body.email);
 		const result = await Team.adminWrite(ctx, async session => {
-			await Ticket.deleteMany({ account: ctx.account, kind: 'invite', email }, { session });
+			const filter = { account: ctx.account, kind: 'invite', email };
+			const revoked = await Support.transactionRead(Ticket.find(filter).select('_id').lean(), session);
+			if (revoked.length) await Ticket.deleteMany(filter, { session });
 			await Billing.assertSeatCapacity(ctx, 1, session);
 			let user = await User.findOneAndUpdate({ email, 'deletion.requested_at': null }, { $inc: { activity_sequence: 1 } }, { session, returnDocument: 'after' }).select(Team.profileFields).lean();
 			Support.assert(user || !await User.exists({ email }).session(session).read('primary'), 'Account deletion requested', 409);
@@ -83,11 +89,16 @@ export class Team {
 			}
 			const [member] = await Member.create([{ account: ctx.account, user: user._id, role: 'member' }], { session });
 			await Support.change(ctx.account, null, 'membership', session);
-			return { member: { ...member.toObject(), profile: user }, created_user: Boolean(temporaryPassword), temporary_password: temporaryPassword };
+			return { revoked_invitations: revoked.map(ticket => String(ticket._id)), member: { ...member.toObject(), profile: user }, created_user: Boolean(temporaryPassword), temporary_password: temporaryPassword };
 		});
 		if (body.send_welcome_email) {
-			const account = await Account.findById(ctx.account).select('name').lean();
-			await AdminSettings.send('team-member-added', result.member.profile.email, { url: Auth.origin + '/login', name: result.member.profile.name, tenantName: account?.name || 'your team' }).catch(error => console.error(`Team member email failed: ${error.message}`));
+			try {
+				const account = await Account.findById(ctx.account).select('name').lean();
+				await AdminSettings.send('team-member-added', result.member.profile.email, { url: Auth.origin + '/login', name: result.member.profile.name, tenantName: account?.name || 'your team' });
+			} catch (error) {
+				console.error(`Team member email failed: ${error.message}`);
+				result.welcome_email_failed = true;
+			}
 		}
 		return result;
 	}
