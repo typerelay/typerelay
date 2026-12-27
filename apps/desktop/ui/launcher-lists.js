@@ -35,11 +35,15 @@ export class LauncherLists {
 			const data=await this.panel.invoke('launcher_lists');
 			if(version!==this.version)return;
 			const before=this.members;
+			const previous=this.ready&&this.pinned;
 			this.data=data;
 			this.ready=true;
 			this.renderTabs();
 			if(JSON.stringify(before)!==JSON.stringify(this.members)&&!document.querySelector('#search-view').hidden)await this.panel.search(++this.panel.sequence,true);
-			else if(!this.draft)this.panel.rows.forEach((row,i)=>this.row(this.panel.list.children[i],row));
+			if(!this.draft)this.panel.rows.forEach((row,i)=>{
+				const key=JSON.stringify([row.library,row.id]);
+				if(!previous||previous.has(key)!==this.pinned.has(key))this.row(this.panel.list.children[i],row);
+			});
 		}catch(error){if(version===this.version)await this.panel.notify(error,true);}
 	}
 	renderTabs(){
@@ -86,6 +90,7 @@ export class LauncherLists {
 		if(this.draft){
 			member.setAttribute('aria-label',title+' · '+row.library_name);
 			member.checked=this.draft.members.has(key);
+			member.disabled=!!this.saving;
 			member.onchange=()=>{
 				if(member.checked)this.draft.members.set(key,pair);
 				else this.draft.members.delete(key);
@@ -108,11 +113,9 @@ export class LauncherLists {
 				const saved=await this.write({...this.data,pins},pin);
 				pin.removeAttribute('aria-busy');
 				if(!saved)return;
+				const current=this.panel.nodes.get(node.dataset.key);
+				if(current)this.row(current,current._row);
 				if(this.tab===1&&!this.draft)void this.panel.search(++this.panel.sequence,true);
-				else{
-					const index=this.panel.rows.findIndex(item=>item.library===row.library&&item.id===row.id);
-					if(index>=0)this.row(this.panel.list.children[index],this.panel.rows[index]);
-				}
 			});
 			return this.pinTask;
 		};
@@ -153,7 +156,7 @@ export class LauncherLists {
 	async write(value,button){
 		if(this.saving)return false;
 		this.version++;
-		this.saving=true;
+		this.setSaving(true);
 		button.disabled=true;
 		try{
 			this.data=await this.panel.invoke('launcher_lists',{value});
@@ -163,9 +166,14 @@ export class LauncherLists {
 			await this.panel.notify(error,true);
 			return false;
 		}finally{
-			this.saving=false;
+			this.setSaving(false);
 			button.disabled=false;
 		}
+	}
+	setSaving(saving){
+		this.saving=saving;
+		this.name.disabled=saving;
+		if(this.draft)for(const member of this.panel.list.querySelectorAll('.result-member'))member.disabled=saving;
 	}
 	async save(){
 		const draft=this.draft;

@@ -80,18 +80,19 @@ impl Panel {
     }
     pub fn search(directory: &Path, query: &str, scope: Option<&str>) -> Result<Vec<Hit>> {
         if query.trim().is_empty() { return Ok(Vec::new()); }
-        Self::search_page(directory, query, scope, None, 0)
+        Self::search_page(directory, query, scope, None, 0, 50)
     }
-    pub fn launcher_search(directory: &Path, query: &str, members: Option<&[LauncherMember]>, offset: u32) -> Result<Vec<Hit>> {
-        Self::search_page(directory, query, None, members, offset)
+    pub fn launcher_search(directory: &Path, query: &str, members: Option<&[LauncherMember]>, offset: u32, limit: u32) -> Result<Vec<Hit>> {
+        ensure!((1..=1000).contains(&limit), "Invalid launcher page size");
+        Self::search_page(directory, query, None, members, offset, limit)
     }
-    fn search_page(directory: &Path, query: &str, scope: Option<&str>, members: Option<&[LauncherMember]>, offset: u32) -> Result<Vec<Hit>> {
+    fn search_page(directory: &Path, query: &str, scope: Option<&str>, members: Option<&[LauncherMember]>, offset: u32, limit: u32) -> Result<Vec<Hit>> {
         let query = query.trim().to_lowercase();
         ensure!(query.len()<=512, "Search is too long");
         if members.is_some_and(|pairs| pairs.is_empty()) { return Ok(Vec::new()); }
         let db=Database::open(directory)?;
         let transaction=Self::search_transaction(&db, TransactionBehavior::Deferred)?;
-        let mut values: Vec<rusqlite::types::Value> = vec![query.clone().into(), scope.map(str::to_owned).into(), members.map(serde_json::to_string).transpose()?.into(), i64::from(offset).into()];
+        let mut values: Vec<rusqlite::types::Value> = vec![query.clone().into(), scope.map(str::to_owned).into(), members.map(serde_json::to_string).transpose()?.into(), i64::from(offset).into(), i64::from(limit).into()];
         let (matches, order) = if query.is_empty() {
             ("1".to_owned(), "COALESCE(NULLIF(trim(title),''),abbreviation) COLLATE NOCASE,library,id".to_owned())
         } else {
@@ -113,7 +114,7 @@ impl Panel {
             (SELECT data FROM snippets WHERE id=search_fts.id AND library=search_fts.library)
             FROM search_fts WHERE {matches} AND (?2 IS NULL OR library=?2)
                 AND (?3 IS NULL OR (library,id) IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?3)))
-            ORDER BY {order} LIMIT 50 OFFSET ?4");
+            ORDER BY {order} LIMIT ?5 OFFSET ?4");
         let mut statement=db.connection.prepare(&sql)?;
         let mut results=statement.query(rusqlite::params_from_iter(values))?;
         let mut hits=Vec::new();
@@ -310,7 +311,7 @@ mod tests {
         members.push((other.id.clone(), selected.ids[0].clone()));
         assert!(Panel::search(temp.path(), " ", None).unwrap().is_empty());
         for query in [" ", "meeting"] {
-            let search = |members, offset| Panel::launcher_search(temp.path(), query, members, offset).unwrap();
+            let search = |members, offset| Panel::launcher_search(temp.path(), query, members, offset, 50).unwrap();
             let all = search(None, 0);
             assert_eq!(all.len(), 50);
             assert!(all.iter().all(|hit| hit.library == other.id));
@@ -318,16 +319,20 @@ mod tests {
             let second = search(Some(&members), 50);
             assert_eq!(first.len(), 50);
             assert_eq!(second.len(), 8);
+            let refreshed = Panel::launcher_search(temp.path(), query, Some(&members), 0, 100).unwrap();
+            assert!(refreshed.iter().map(|hit| &hit.id).eq(first.iter().chain(&second).map(|hit| &hit.id)));
             assert!(first.iter().chain(&second).all(|hit| hit.library == selected.id));
             assert_eq!(first.iter().chain(&second).map(|hit| &hit.id).collect::<Vec<_>>(), selected.ids.iter().collect::<Vec<_>>());
             assert!(search(Some(&members), 58).is_empty());
             assert!(search(Some(&[]), 0).is_empty());
         }
         let titled = db.import("Titles", "matches: [{trigger: ztitle, title: Alpha, replace: Title}]").unwrap();
-        assert_eq!(Panel::launcher_search(temp.path(), "", None, 0).unwrap()[0].id, other.ids[0]);
+        assert_eq!(Panel::launcher_search(temp.path(), "", None, 0, 1000).unwrap().len(), 129);
+        for size in [0, 1001] { assert!(Panel::launcher_search(temp.path(), "", None, 0, size).is_err()); }
+        assert_eq!(Panel::launcher_search(temp.path(), "", None, 0, 50).unwrap()[0].id, other.ids[0]);
         db.edit(&other, Some(0), None).unwrap();
         // The title sorts after all a-prefixed abbreviations and before the z-prefixed ones.
-        assert_eq!(Panel::launcher_search(temp.path(), "", None, 69).unwrap()[0].id, titled.ids[0]);
+        assert_eq!(Panel::launcher_search(temp.path(), "", None, 69, 50).unwrap()[0].id, titled.ids[0]);
     }
     #[test]
     fn launcher_lists_persist_and_hide_unavailable_members() {
@@ -351,7 +356,7 @@ mod tests {
 
         db.edit(&local, Some(1), None).unwrap();
         db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.read',json('false')) WHERE id=?1", [&private.id]).unwrap();
-        let hits = Panel::launcher_search(temp.path(), "", Some(&saved.pins), 0).unwrap();
+        let hits = Panel::launcher_search(temp.path(), "", Some(&saved.pins), 0, 50).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, keep.1);
         let available = Panel::launcher_lists(temp.path(), None).unwrap();

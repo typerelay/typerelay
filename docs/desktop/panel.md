@@ -24,6 +24,8 @@ Press `Ctrl+]` for the next tab or `Ctrl+[` for the previous tab. The shortcuts 
 
 Open a custom tab and click the pencil to rename the list or change its snippets. Click **Save changes** to finish. **Delete list** removes only the list. **Escape** cancels an edit.
 
+While TypeRelay saves the list, the name and checkboxes are locked. If the save fails, you can edit your selections and try again.
+
 Pins and lists stay on this device. A snippet can belong to several lists, even if its library is read-only. Other people who use the library keep their own lists.
 
 ## Launcher settings
@@ -43,6 +45,8 @@ The resident app also performs prefix + abbreviation + Space or Enter expansion 
 A Template result with text fields opens a fill form. Repeated names share one answer. Enter confirms a single-line form; Ctrl+Enter confirms from multiline fields. Escape cancels. Dates use the confirmation time. Explicit Enter actions run in source order after text insertion; Copy filled text omits them.
 
 A lost original target leaves the filled draft available for Copy and never redirects insertion into another application. Runtime answers are not synchronized or saved. Rich text and templates require client/server sync protocol 6.
+
+Choose **Copy filled text** to return to your search with the latest snippets and pins. If you opened the form by typing an abbreviation, TypeRelay returns to **All snippets**.
 
 For macOS/Windows pilot checks, test a date-only template, repeated and multiline fields, literal answers containing braces, text/Enter/text order, cancellation, a closed original target and clipboard ownership. Builds alone do not mark these platforms runtime-verified.
 

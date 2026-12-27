@@ -31,8 +31,8 @@ class Fixture {
     return structuredClone(saved);
    }
    if(name!=='search')return invoke(name,args);
-   const {query,members,offset}=args;
-   return rows.filter(row=>row.title.includes(query)&&(!members||members.some(([library,id])=>id===row.id&&row.library===library))).slice(offset,offset+50);
+   const {query,members,offset,limit=50}=args;
+   return rows.filter(row=>row.title.includes(query)&&(!members||members.some(([library,id])=>id===row.id&&row.library===library))).slice(offset,offset+limit);
   };
   await f.panel.open({generation:1,theme:{os:'macos'}});
   await f.panel.searchTask;
@@ -152,6 +152,65 @@ test('browse pages preserve selection and ignore a page from a different tab',as
  }finally{f.dom.window.close();}
 });
 
+test('pagination only adds new rows, refresh only changes affected rows and typing leaves old rows alone',async()=>{
+ const rows=Array.from({length:105},(_,i)=>Fixture.hit(String(i)));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,dom}=f;
+  const first=panel.list.firstElementChild;
+  const changes=[];
+  const observer=new dom.window.MutationObserver(records=>changes.push(...records));
+  observer.observe(first,{subtree:true,attributes:true,childList:true,characterData:true});
+  const invoke=panel.invoke;
+  const searches=[];
+  panel.invoke=(name,args)=>{
+   if(name==='search')searches.push(args);
+   return invoke(name,args);
+  };
+  panel.nextPage();await panel.searchTask;
+  assert.equal(panel.rows.length,100);
+  assert.equal(changes.length,0);
+  rows[55]={...rows[55],preview:'Updated'};
+  await panel.refreshAfterSync();
+  assert.deepEqual(searches.map(({offset,limit})=>[offset,limit]),[[50,50],[0,100]]);
+  assert.equal(panel.list.firstElementChild,first);
+  assert.equal(changes.length,0);
+  assert.equal(panel.list.children[55].querySelector('.result-preview').textContent,'Updated');
+  panel.nextPage();await panel.searchTask;
+  assert.equal(panel.rows.length,105);
+  assert.equal(changes.length,0);
+  rows.push(Fixture.hit('added'));
+  await panel.refreshAfterSync();
+  assert.equal(panel.rows.length,106);
+  assert.equal(panel.more,false);
+  assert.equal(changes.length,0);
+  panel.query.value='Title 0';
+  const request=panel.search(++panel.sequence);
+  assert.equal(observer.takeRecords().length,0);
+  await request;
+  assert.equal(panel.rows.length,1);
+  assert.equal(panel.list.firstElementChild,first);
+ }finally{f.dom.window.close();}
+});
+
+test('overlapping pages update the existing row and use the raw offset for the next page',async()=>{
+ const rows=Array.from({length:101},(_,i)=>Fixture.hit(String(i)));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel}=f;
+  const original=panel.list.lastElementChild;
+  rows[49]={...rows[49],preview:'Changed'};
+  rows.unshift(Fixture.hit('new'));
+  panel.select(49);await panel.searchTask;
+  assert.equal(panel.rows.length,99);
+  assert.equal(panel.list.children[49],original);
+  assert.equal(original.querySelector('.result-preview').textContent,'Changed');
+  assert.equal(original.getAttribute('aria-selected'),'true');
+  panel.nextPage();await panel.searchTask;
+  assert.deepEqual(Array.from(panel.rows,row=>row.id),rows.slice(1).map(row=>row.id));
+ }finally{f.dom.window.close();}
+});
+
 test('new ranked queries select the top hit instead of retaining the browse selection',async()=>{
  const f=await Fixture.launcher([Fixture.hit('aaa'),Fixture.hit('abc')]);
  try{
@@ -230,6 +289,53 @@ test('a delayed pin updates the current row after switching away and back',async
  }finally{f.dom.window.close();}
 });
 
+test('switching to All during an unpin refresh keeps the reused pin button current',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one')]);
+ try{
+  const {panel,document,press}=f;
+  const pin=document.querySelector('.result-pin');
+  pin.click();await panel.groups.pinTask;
+  press(']',{ctrlKey:true});await panel.searchTask;
+  const pending=Promise.withResolvers();
+  const invoke=panel.invoke;
+  panel.invoke=(name,args)=>name==='search'&&args.members?pending.promise:invoke(name,args);
+  pin.click();await panel.groups.pinTask;
+  press('[',{ctrlKey:true});pending.resolve([]);await panel.searchTask;
+  assert.equal(document.querySelector('.result-pin'),pin);
+  assert.equal(pin.getAttribute('aria-pressed'),'false');
+  pin.click();await panel.groups.pinTask;
+  assert.equal(document.querySelector('#pin-count').textContent,'1');
+ }finally{f.dom.window.close();}
+});
+
+test('saving locks the list name and membership, including results loaded during the write',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one'),Fixture.hit('two')]);
+ try{
+  const {panel,document,press}=f;
+  document.querySelector('#new-list').click();await panel.searchTask;
+  panel.groups.name.value='Work';
+  document.querySelector('.result-member').click();
+  const delayed=Promise.withResolvers();
+  const invoke=panel.invoke;
+  panel.invoke=async(name,args)=>{
+   if(name==='launcher_lists'&&args.value)await delayed.promise;
+   return invoke(name,args);
+  };
+  const saving=panel.groups.save();
+  assert.equal(panel.groups.name.disabled,true);
+  assert.equal(document.querySelectorAll('.result-member')[1].disabled,true);
+  panel.query.value='two';await panel.search(++panel.sequence);
+  assert.equal(document.querySelector('.result-member').disabled,true);
+  press('Enter');panel.list.firstElementChild.click();
+  assert.equal(document.querySelector('#list-count').textContent,'1 selected');
+  delayed.resolve();await saving;await panel.searchTask;
+  assert.equal(panel.rows.length,1);assert.equal(panel.rows[0].id,'one');
+  document.querySelector('#edit-list').click();await panel.searchTask;
+  assert.equal(panel.groups.name.disabled,false);
+  assert.equal(document.querySelector('.result-member').disabled,false);
+ }finally{f.dom.window.close();}
+});
+
 test('failed pin and list writes preserve results and checked drafts',async()=>{
  const f=await Fixture.launcher([Fixture.hit('one')]);
  try{
@@ -244,6 +350,10 @@ test('failed pin and list writes preserve results and checked drafts',async()=>{
   await panel.groups.save();
   assert.equal(panel.groups.draft.members.size,1);assert.equal(panel.groups.data.lists.length,0);
   assert.equal(document.querySelector('#save-list').disabled,false);
+  assert.equal(panel.groups.name.disabled,false);
+  assert.equal(document.querySelector('.result-member').disabled,false);
+  document.querySelector('.result-member').click();
+  assert.equal(panel.groups.draft.members.size,0);
   assert.equal(panel.lastStatus,'Disk full');
  }finally{f.dom.window.close();}
 });
@@ -970,6 +1080,64 @@ test('keyboard health changes update only the status node and preserve editing s
   const node=document.querySelector('#input-health');assert.equal(node.textContent,'Keyboard permission missing');assert.equal(node.hidden,false);assert.equal(document.querySelector('#settings-view'),view);assert.equal(document.activeElement,query);assert.equal(query.value,'unsaved search');assert.equal(f.calls.length,calls);
   f.callbacks['input-health']({payload:{state:'ready',message:'',heartbeat_ms:200}});assert.equal(node.hidden,true);assert.equal(document.activeElement,query);
   f.callbacks['input-health']({payload:{state:'degraded',message:'Stale error',heartbeat_ms:150}});assert.equal(node.hidden,true);assert.equal(node.textContent,'');
+ }finally{f.dom.window.close();}
+});
+
+for(const direct of [true,false])test(direct?'copy after an abbreviation prompt resumes cancelled browsing':'copy after sync during a fill refreshes snippets and pins',async()=>{
+ const rows=[Fixture.hit('template'),Fixture.hit('removed')];
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,document,callbacks}=f;
+  const invoke=panel.invoke;
+  const pending=Promise.withResolvers();
+  let synced=false;
+  panel.invoke=async(name,args)=>{
+   if(name==='prepare_template')return {fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]};
+   if(name==='search'&&direct&&!synced)return pending.promise;
+   if(name==='launcher_lists'&&synced)return {pins:[['one','template']],lists:[]};
+   return invoke(name,args);
+  };
+  if(direct){
+   await panel.open({generation:2,prompt:rows[0],theme:{}});
+   pending.resolve([...rows]);await panel.searchTask;
+  }else{
+   panel.query.value='Title';await panel.search(++panel.sequence);
+   await panel.start(rows[0],'copy');
+  }
+  synced=true;rows.pop();
+  await callbacks['background-sync']();
+  assert.equal(document.querySelector('#fill-view').hidden,false);
+  await panel.commit(panel.filling,'copy');await panel.searchTask;
+  assert.equal(document.querySelector('#search-view').hidden,false);
+  assert.equal(panel.list.getAttribute('aria-busy'),'false');
+  assert.equal(panel.list.inert,false);
+  assert.deepEqual(Array.from(panel.rows,row=>row.id),['template']);
+  assert.equal(document.querySelector('.result-pin').getAttribute('aria-pressed'),'true');
+  assert.equal(panel.query.value,direct?'':'Title');
+  assert.equal(document.activeElement,panel.query);
+ }finally{f.dom.window.close();}
+});
+
+test('copy reloads changed pin membership before restoring a selection past the first page',async()=>{
+ const rows=Array.from({length:106},(_,i)=>Fixture.hit(String(i)));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,press}=f;
+  const pins=rows.map(row=>[row.library,row.id]);
+  const invoke=panel.invoke;
+  panel.invoke=async(name,args)=>{
+   if(name==='launcher_lists')return {pins:[...pins],lists:[]};
+   if(name==='prepare_template')return {fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]};
+   return invoke(name,args);
+  };
+  await panel.groups.load();
+  press(']',{ctrlKey:true});await panel.searchTask;
+  panel.nextPage();await panel.searchTask;panel.select(75);
+  await panel.start(panel.rows[75],'copy');
+  pins.pop();await panel.commit();await panel.searchTask;
+  assert.equal(panel.groups.tab,1);
+  assert.equal(panel.rows.length,100);
+  assert.equal(panel.rows[panel.index].id,'75');
  }finally{f.dom.window.close();}
 });
 

@@ -373,9 +373,9 @@ fn initialize(app:tauri::AppHandle)->std::result::Result<Value,String> {
 		Ok(json!({"generation":state.generation.load(Ordering::SeqCst),"config":settings,"keyboards":keyboards,"prompt":state.prompt_hit.lock().unwrap().clone(),"server":typerelay_client::settings::SettingsStore::open(state.root.join("settings.yml")).ok().map(|s|s.settings.sync_url).unwrap_or_default(),"connected":connected,"connection_state":if authenticating{"authenticating"}else if connected{"connected"}else{"disconnected"},"auth_error":*state.auth_error.lock().unwrap(),"theme":Runtime::theme(),"settings":state.settings.load(Ordering::SeqCst),"suggestions":state.suggestions.load(Ordering::SeqCst),"status":state.status_message(),"input_health":Runtime::input_health(),"update":app.state::<update::UpdateState>().value(),"accessibility":accessibility,"input_monitoring":input_monitoring,"notifications":notifications,"empty":empty,"version":app.package_info().version.to_string()}))
 }
 #[tauri::command]
-async fn search(app:tauri::AppHandle,query:String,members:Option<Vec<LauncherMember>>,offset:Option<u32>)->std::result::Result<Value,String> {
+async fn search(app:tauri::AppHandle,query:String,members:Option<Vec<LauncherMember>>,offset:Option<u32>,limit:Option<u32>)->std::result::Result<Value,String> {
     let directory=app.state::<Runtime>().root.join("snippets");
-    tauri::async_runtime::spawn_blocking(move ||Panel::launcher_search(&directory,&query,members.as_deref(),offset.unwrap_or_default()).and_then(|hits|Panel::personal_rows(&directory,&hits)).map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move ||Panel::launcher_search(&directory,&query,members.as_deref(),offset.unwrap_or_default(),limit.unwrap_or(50)).and_then(|hits|Panel::personal_rows(&directory,&hits)).map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn launcher_lists(app:tauri::AppHandle,value:Option<LauncherLists>)->std::result::Result<LauncherLists,String> {

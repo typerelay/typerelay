@@ -15,6 +15,7 @@ class Panel {
 		setInterval(()=>{if(document.querySelector('#settings-view:not([hidden]) #settings-advanced:not([hidden])'))void this.refreshAi();},1000);
 		this.query=document.querySelector('#query');
 		this.list=document.querySelector('#results');
+		this.nodes=new Map();
 		this.groups=new LauncherLists(this);
 		this.list.onscroll=()=>{
 			if(this.list.scrollTop+this.list.clientHeight>=this.list.scrollHeight-this.list.clientHeight/2)this.nextPage();
@@ -212,12 +213,13 @@ class Panel {
 		void this.search(this.sequence,true,this.offset);
 	}
 	async search(sequence=this.sequence,refresh=false,offset=0){
-		const loading=this.searching||!refresh;
+		const loading=this.searching||!refresh||document.querySelector('#search-view').hidden;
+		const keepSelection=refresh&&(this.searchPending||this.aiRequest)?.refresh!==false;
 		this.cancelAi();
 		const query=this.query.value;
-		this.searchPending={sequence,query,refresh:!loading,offset,members:this.groups.members};
+		this.searchPending={sequence,query,refresh:keepSelection,offset,members:this.groups.members};
 		this.searching=loading;
-		this.render();
+		if(this.searching)this.renderState();
 		if(this.searchTask)return this.searchTask;
 		this.searchTask=(async()=>{
 			while(this.searchPending){
@@ -226,22 +228,25 @@ class Panel {
 				this.aiRequest=job;
 				try{
 					const hits=[];
-					let page;
+					const count=job.refresh&&!job.offset?Math.max(1,Math.ceil(this.rows.length/50))*50:50;
+					let more;
 					do{
-						page=await this.invoke('search',{query:job.query,members:job.members,offset:job.offset+hits.length});
+						const limit=Math.min(1000,count-hits.length);
+						const page=await this.invoke('search',{query:job.query,members:job.members,offset:job.offset+hits.length,limit});
 						if(this.aiRequest!==job)break;
 						hits.push(...page);
-					}while(job.refresh&&!job.offset&&page.length===50&&hits.length<this.rows.length);
+						more=page.length===limit;
+					}while(more&&hits.length<count);
 					if(job.sequence!==this.sequence||this.aiRequest!==job||this.filling||document.querySelector('#search-view').hidden)continue;
+					this.offset=job.offset+hits.length;
+					this.more=more;
+					this.searching=false;
+					if(job.offset){this.render(hits);continue;}
 					const selected=job.refresh?this.rows[this.index]:null;
 					if(!job.refresh)this.list.scrollTop=0;
-					this.offset=job.offset+hits.length;
-					this.more=page.length===50;
-					const rows=job.offset?[...this.rows,...hits]:hits;
-					this.rows=[...new Map(rows.map(row=>[row.library+':'+row.id,row])).values()];
+					this.rows=[...new Map(hits.map(row=>[row.library+':'+row.id,row])).values()];
 					const index=this.rows.findIndex(row=>row.id===selected?.id&&row.library===selected?.library);
 					this.index=index>=0?index:job.refresh?Math.max(0,Math.min(this.index,this.rows.length-1)):0;
-					this.searching=false;
 					this.render();
 				}catch(error){
 					if(job.sequence===this.sequence&&this.aiRequest===job){
@@ -266,38 +271,56 @@ class Panel {
 		else if(this.groups.draft||!this.groups.tab)hint.textContent='No snippets available.';
 		else hint.textContent=this.groups.tab===1?'Click the pin next to a snippet to keep it here.':'Edit this list to add snippets.';
 	}
-	render(){
+	renderState(){
 		document.querySelector('#clear-search').hidden=!this.query.value;
-		const scroll=this.list.scrollTop;
-		const nodes=new Map([...this.list.children].map(node=>[node.dataset.key,node]));
 		this.renderHint();
 		this.list.inert=!!this.searching;
 		this.list.style.visibility=this.searching?'hidden':'';
 		this.list.setAttribute('aria-busy',String(!!this.searching));
-		for(const [index,row] of this.rows.entries()){
+		document.querySelector('#copy').disabled=!!this.searching||!this.rows.length;
+	}
+	render(page){
+		const scroll=this.list.scrollTop;
+		const nodes=page?this.nodes:new Map();
+		for(const [position,row] of (page||this.rows).entries()){
 			const key=row.library+':'+row.id;
-			let node=nodes.get(key);
-			if(!node){node=document.querySelector('#result-template').content.firstElementChild.cloneNode(true);node.dataset.key=key;}
-			nodes.delete(key);
-			node.querySelector('.result-title').textContent=row.title||row.abbreviation||'Untitled snippet';
-			node.querySelector('.result-library').textContent=row.library_name;
-			node.querySelector('.result-abbreviation').textContent=row.abbreviation;
-			node.querySelector('.result-preview').textContent=row.preview;
-			node.querySelector('.result-personal-status').textContent=this.personalStatus(row);
-			this.groups.row(node,row);
-			node.onclick=event=>{
-				if(event.target.closest('button,input')||this.searching)return;
-				this.select(index);
-				if(this.groups.draft)node.querySelector('.result-member').click();
-				else this.insert();
-			};
-			node.setAttribute('aria-selected',String(index===this.index));
+			let node=this.nodes.get(key);
+			if(!node){
+				node=document.querySelector('#result-template').content.firstElementChild.cloneNode(true);
+				node.dataset.key=key;
+				node.onclick=event=>{
+					if(event.target.closest('button,input')||this.searching)return;
+					this.select(node._index);
+					if(this.groups.draft)node.querySelector('.result-member').click();
+					else this.insert();
+				};
+			}
+			const index=page?node._index??this.rows.length:position;
+			if(page)this.rows[index]=row;
+			else this.nodes.delete(key);
+			nodes.set(key,node);
+			node._index=index;
+			const old=node._row;
+			if(!old||old.title!==row.title||old.library_name!==row.library_name||old.abbreviation!==row.abbreviation||old.preview!==row.preview||this.personalStatus(old)!==this.personalStatus(row)||node._draft!==this.groups.draft){
+				node.querySelector('.result-title').textContent=row.title||row.abbreviation||'Untitled snippet';
+				node.querySelector('.result-library').textContent=row.library_name;
+				node.querySelector('.result-abbreviation').textContent=row.abbreviation;
+				node.querySelector('.result-preview').textContent=row.preview;
+				node.querySelector('.result-personal-status').textContent=this.personalStatus(row);
+				this.groups.row(node,row);
+				node._draft=this.groups.draft;
+			}
+			node._row=row;
+			const selected=String(index===this.index);
+			if(node.getAttribute('aria-selected')!==selected)node.setAttribute('aria-selected',selected);
 			const at=this.list.children[index];
 			if(at!==node)this.list.insertBefore(node,at||null);
 		}
-		for(const node of nodes.values())node.remove();
+		if(page)return;
+		for(const node of this.nodes.values())node.remove();
+		this.nodes=nodes;
 		this.list.scrollTop=scroll;
-		document.querySelector('#copy').disabled=!!this.searching||!this.rows.length;
+		this.renderState();
 	}
 	cancelAi(){this.searchPending=null;this.searching=false;this.aiRequest=null;}
 	async refreshAi(force=false){if(this.aiRefreshing&&!force)return;this.aiRefreshing=true;const sequence=this.aiRefreshSequence=(this.aiRefreshSequence||0)+1;try{const status=await this.invoke('native_ai',{request:{op:'status'}});if(sequence!==this.aiRefreshSequence)return;this.aiStatus=status;const container=document.querySelector('#native-model');for(const model of status.models){let row=[...container.children].find(row=>row.dataset.id===model.id);if(!row){row=document.querySelector('#native-model-option').content.firstElementChild.cloneNode(true);row.dataset.id=model.id;row.querySelector('input').value=model.id;row.querySelector('.native-model-name').textContent=model.name;row.querySelector('.native-model-recommended').hidden=!model.recommended;row.querySelector('.native-model-size').textContent=(model.bytes/1e9).toFixed(2)+' GB';row.querySelector('.native-model-description').textContent=model.recommended?'Best balance of speed and quality':model.bytes<status.models.find(model=>model.recommended)?.bytes?'Lightweight option for less powerful computers':'Higher quality option for more capable computers';container.append(row);}}if(!this.aiModel)this.aiModel=status.model||status.models.find(model=>model.recommended)?.id;this.modelInfo();}catch(error){document.querySelector('#native-ai-status').textContent=String(error);}finally{if(sequence===this.aiRefreshSequence)this.aiRefreshing=false;}}
@@ -306,7 +329,15 @@ class Panel {
 	async refreshPersonal(){if(!this.rows.length)return;const sequence=this.sequence;const version=this.personalVersion;const rows=await this.invoke('personal_status',{hits:this.rows});if(sequence!==this.sequence||version!==this.personalVersion||!rows)return;for(const row of rows){const index=this.rows.findIndex(item=>item.id===row.id&&item.library===row.library);if(index<0)continue;const previous=this.rows[index];if((previous.personal?.revision||0)>(row.personal?.revision||0))continue;Object.assign(previous,row);const node=this.list.children[index];node.querySelector('.result-abbreviation').textContent=row.abbreviation||'';node.querySelector('.result-personal-status').textContent=this.personalStatus(row);}}
 
 	personalStatus(row){return row.abbreviation_collision?'Abbreviation paused: duplicate':row.personal?.conflicts?.length?'Personal abbreviation conflict':row.personal?.rejected?'Personal change rejected — review':row.personal?.pending?'Abbreviation waiting to sync':'';}
-	select(index){if(this.searching)return;if(index>=this.rows.length-2)this.nextPage();this.index=Math.max(0,Math.min(index,this.rows.length-1));[...this.list.children].forEach((node,i)=>{node.setAttribute('aria-selected',String(i===this.index));if(i===this.index)node.scrollIntoView({block:'nearest'});});document.querySelector('#copy').disabled=!!this.searching||!this.rows.length;}
+	select(index){
+		if(this.searching)return;
+		if(index>=this.rows.length-2)this.nextPage();
+		this.list.children[this.index]?.setAttribute('aria-selected','false');
+		this.index=Math.max(0,Math.min(index,this.rows.length-1));
+		const selected=this.list.children[this.index];
+		selected?.setAttribute('aria-selected','true');
+		selected?.scrollIntoView({block:'nearest'});
+	}
 	async action(action){if(this.busy)return;this.busy=true;try{await action();}catch(error){await this.notify(error,true);}finally{this.busy=false;}}
 	activate(mode){this.action(async()=>{const sequence=this.sequence;const selected=!this.searching&&this.rows[this.index];if(this.searchTask)await this.searchTask;else if(!this.rows.length&&this.query.value)await this.search(sequence);if(sequence===this.sequence&&!this.searching&&this.rows.length)await this.start(selected||this.rows[this.index],mode);});}
 	insert(){this.activate('insert');}
@@ -342,9 +373,14 @@ class Panel {
 		const values=filling?this.answers():{};
 		const copied=mode==='copy';
 		const result=await this.invoke(copied?'copy_snippet':'insert',{hit,values,generation:this.generation});
+		if(copied&&filling&&view===this.openSequence)await this.groups.load();
 		if(view!==this.openSequence)return;
 		this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-view').hidden=true;
-		if(copied)document.querySelector('#search-view').hidden=false;
+		if(copied&&filling){
+			void this.search(++this.sequence,true);
+			document.querySelector('#search-view').hidden=false;
+			this.query.focus();
+		}
 		await this.invoke('set_prompt_view',{enabled:false,generation:this.generation});
 		if(copied&&view===this.openSequence){const omissions=result??prepared;const keys=this.keyNames(omissions);await this.notify(omissions.cursor?'Copied text. Cursor positioning was omitted.':keys?'Copied text. '+keys+' key actions were omitted.':'Copied');}
 	}
