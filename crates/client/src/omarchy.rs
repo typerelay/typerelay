@@ -4,7 +4,7 @@ use typerelay_client::clipboard_payload::ClipboardStep;
 use anyhow::{Context, Result, bail};
 use evdev::{Device, EventType, InputEvent, KeyCode, InputId, BusType, uinput::VirtualDevice};
 use fs2::FileExt;
-use std::{collections::{BTreeSet, VecDeque}, fs, io::Read, os::unix::net::UnixStream, path::PathBuf, process::Command, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
+use std::{collections::{BTreeSet, VecDeque}, fs, io::Read, os::unix::net::UnixStream, path::PathBuf, process::Command, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, thread, time::{Duration, Instant, SystemTime}};
 use typerelay_core::{Engine, Input, Expansion, FeedResult, Snapshot};
 use typerelay_client::{settings::SettingsStore, editor::Paths, browser_lease::BrowserLease};
 use typerelay_client::installation::Installer;
@@ -13,6 +13,10 @@ type Usage = std::sync::mpsc::SyncSender<(typerelay_client::panel::Hit, &'static
 #[path = "omarchy_input.rs"]
 mod input_devices;
 use input_devices::{Keyboards, KeyboardEvent};
+
+#[path = "omarchy_recovery.rs"]
+mod recovery;
+use recovery::{Probes, Proof, Recovery};
 
 pub struct Session;
 
@@ -25,7 +29,7 @@ impl std::fmt::Display for Interference {
 
 impl std::error::Error for Interference {}
 
-struct TemplateWait { done: std::sync::mpsc::Receiver<std::result::Result<(),String>>, target:String, started:bool, generation:u64, deadline:Instant, restore_space:bool }
+struct TemplateWait { done: std::sync::mpsc::Receiver<std::result::Result<(),String>>, target:String, started:bool, generation:u64, deadline:Instant, restore_space:bool, recovery: Option<Proof> }
 
 struct PasteState {
     job: PasteJob,
@@ -40,14 +44,19 @@ struct PasteState {
     confirm_enter: bool,
     cursor: Option<typerelay_core::template::Cursor>,
     cursor_remaining: Option<usize>,
+    recovery: Option<Proof>,
 }
 
 struct ContextWatch {
     stream: UnixStream,
     pending: String,
-    pointers: Vec<(String, Device)>,
+    pointers: Vec<(String, Device, bool)>,
     pointer_changed:bool,
+    window_event: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextChange { None, LeftClick(SystemTime), Cancel }
 
 impl ContextWatch {
     fn invalidates(event:&InputEvent)->bool { event.event_type()==EventType::KEY && event.value()==1 && matches!(event.code(),0x110..=0x117) }
@@ -55,7 +64,7 @@ impl ContextWatch {
     fn connect() -> Result<Self> {
         let stream = UnixStream::connect(Hyprland::socket(".socket2.sock")?)?;
         stream.set_nonblocking(true)?;
-        let mut watcher = Self { stream, pending: String::new(), pointers: Vec::new(), pointer_changed:false };
+        let mut watcher = Self { stream, pending: String::new(), pointers: Vec::new(), pointer_changed:false, window_event:false };
         watcher.refresh_pointers(&Installer::devices()?)?;
         Ok(watcher)
     }
@@ -66,17 +75,23 @@ impl ContextWatch {
             if !props.lines().any(|p| matches!(p,"ID_INPUT_MOUSE=1"|"ID_INPUT_TOUCHPAD=1"|"ID_INPUT_TOUCHSCREEN=1")) { continue; }
             let identity = props.lines().find_map(|line|line.strip_prefix("DEVPATH=")).context("Pointer has no kernel identity")?.to_owned();
             present.insert(identity.clone());
-            if self.pointers.iter().any(|(id,_)|id==&identity) { continue; }
+            if self.pointers.iter().any(|(id,_,_)|id==&identity) { continue; }
             let pointer=Device::open(path).with_context(||format!("Pointer access needed for click cancellation: {}",path.display()))?;
             pointer.set_nonblocking(true)?;
-            self.pointers.push((identity,pointer));
+            self.pointers.push((identity,pointer,false));
         }
-        self.pointers.retain(|(id,_)|present.contains(id));
+        self.pointers.retain(|(id,_,_)|present.contains(id));
         Ok(())
     }
 
     fn changed(&mut self, expected:Option<&str>) -> Result<bool> {
-        let mut changed = false;
+        Ok(self.poll_change(expected, false)? != ContextChange::None)
+    }
+
+    fn left_held(&self) -> bool { self.pointers.iter().any(|(_, _, held)| *held) }
+
+    fn poll_change(&mut self, expected: Option<&str>, strict: bool) -> Result<ContextChange> {
+        let mut pointer_change = ContextChange::None;
         let mut window_changed = false;
         let mut bytes = [0; 4096];
         loop {
@@ -92,16 +107,23 @@ impl ContextWatch {
             if ["activewindow", "workspace", "focusedmon", "activespecial", "openlayer", "closelayer", "configreloaded"].iter().any(|prefix| line.starts_with(prefix)) { window_changed = true; }
         }
         if self.pending.len() > 65536 { bail!("Oversized Hyprland event"); }
-        if window_changed && expected.is_some() && Session::target()?.as_deref() == expected { window_changed = false; }
         let mut index = 0;
         while index < self.pointers.len() {
-            let disconnected = match self.pointers[index].1.fetch_events() {
+            let (_, pointer, left_held) = &mut self.pointers[index];
+            let disconnected = match pointer.fetch_events() {
                 Ok(events) => {
-                    if events.into_iter().any(|event|Self::invalidates(&event)) { changed = true; }
+                    for event in events {
+                        if event.event_type() == EventType::KEY && event.code() == KeyCode::BTN_LEFT.0 {
+                            *left_held = event.value() != 0;
+                        }
+                        if Self::invalidates(&event) {
+                            pointer_change = Self::pointer_event(pointer_change, &event);
+                        }
+                    }
                     false
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => { changed = true; true },
+                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => { pointer_change = ContextChange::Cancel; true },
                 Err(e) => return Err(e.into()),
             };
             if disconnected {
@@ -111,7 +133,15 @@ impl ContextWatch {
                 index += 1;
             }
         }
-        self.pointer_changed=changed;Ok(changed || window_changed)
+        self.pointer_changed = pointer_change != ContextChange::None;
+        self.window_event = window_changed;
+        if window_changed && !strict && !self.pointer_changed && expected.is_some() && Session::target()?.as_deref() == expected { window_changed = false; }
+        Ok(if window_changed { ContextChange::Cancel } else { pointer_change })
+    }
+
+    fn pointer_event(previous: ContextChange, event: &InputEvent) -> ContextChange {
+        if previous == ContextChange::None && event.code() == KeyCode::BTN_LEFT.0 { ContextChange::LeftClick(event.timestamp()) }
+        else { ContextChange::Cancel }
     }
 }
 
@@ -309,11 +339,12 @@ impl Session {
         let progress=Arc::new(AtomicU64::new(0));let guarded=Arc::new(AtomicBool::new(true));Self::guard_relay(guarded.clone(),progress.clone());
         let mut input_generation = 0u64;
         let cursor_discovery = Arc::new(AtomicBool::new(false));
+        let probes = Probes::start();
         let mut snapshots = store.watch();
         let result = Self::keep_connected(&running, &progress, || {
             input_generation = input_generation.wrapping_add(1);
             while let Ok(request) = panel.0.try_recv() { let _ = request.reply.send(Err("Keyboard reconnected; insertion cancelled".into())); }
-            Self::relay(&mut snapshots, device_name, &running, &progress, &panel, &mut input_generation, &cursor_discovery)
+            Self::relay(&mut snapshots, device_name, &running, &progress, &panel, &mut input_generation, &cursor_discovery, &probes)
         });
         running.store(false, Ordering::SeqCst);
         guarded.store(false, Ordering::SeqCst);
@@ -338,7 +369,7 @@ impl Session {
         Ok(())
     }
 
-    fn relay((snapshot, reloads): &mut (Snapshot, Watcher<Result<Snapshot>>), requested: &str, running: &AtomicBool, progress: &AtomicU64, panel: &(std::sync::mpsc::Receiver<typerelay_client::panel_ipc::Insertion>, std::sync::mpsc::SyncSender<typerelay_client::panel_ipc::Insertion>), input_generation: &mut u64, cursor_discovery: &Arc<AtomicBool>) -> Result<()> {
+    fn relay((snapshot, reloads): &mut (Snapshot, Watcher<Result<Snapshot>>), requested: &str, running: &AtomicBool, progress: &AtomicU64, panel: &(std::sync::mpsc::Receiver<typerelay_client::panel_ipc::Insertion>, std::sync::mpsc::SyncSender<typerelay_client::panel_ipc::Insertion>), input_generation: &mut u64, cursor_discovery: &Arc<AtomicBool>, probes: &Probes) -> Result<()> {
         let (panel_requests, template_tx) = panel;
         let devices = Hyprland::query("devices")?;
         Self::check_interference(&devices)?;
@@ -364,6 +395,7 @@ impl Session {
         let mut confirmation:Option<(String,u64)>=None;
         let mut panel_shortcut = typerelay_client::panel::Panel::settings(settings.config_dir()).ok().and_then(|value|typerelay_client::panel::Panel::shortcut(&value.shortcut).ok());
         let mut target = None;
+        let mut recovery = Recovery::default();
         let mut last_reload = Instant::now();
         let mut last_input = Instant::now();
         let mut caps = false;
@@ -394,19 +426,27 @@ impl Session {
                 last_conflict_check = Instant::now();
             }
             let watched_target=paste.as_ref().and_then(|state|state.target.as_deref()).or_else(||template_wait.as_ref().map(|wait|wait.target.as_str())).or_else(||confirmation.as_ref().map(|(target,_)|target.as_str())).or(target.as_deref());
-            let context_changed=context.changed(watched_target)?;if context.pointer_changed{capture.pointer();}
-            if context_changed {*input_generation=input_generation.wrapping_add(1);}
-            if context_changed || last_input.elapsed() > Duration::from_secs(10) {
-                engine.feed(Input::Cancel); target = None; insertion.clear(); usage = None;confirmation=None;
+            let strict = recovery.active() || paste.as_ref().is_some_and(|state| state.recovery.is_some() && !state.started)
+                || template_wait.as_ref().is_some_and(|wait| wait.recovery.is_some() && !wait.started);
+            let change = context.poll_change(watched_target, strict)?;
+            if context.pointer_changed { capture.pointer(); }
+            if context.window_event && change == ContextChange::None { recovery = Recovery::default(); }
+            if change != ContextChange::None { *input_generation = input_generation.wrapping_add(1); }
+            let recovered_click = matches!(change, ContextChange::LeftClick(pressed)
+                if paste.is_none() && template_wait.is_none() && insertion.is_empty() && confirmation.is_none()
+                    && last_input.elapsed() <= Duration::from_secs(10) && recovery.click(pressed, engine.pending()));
+            if recovered_click { last_input = Instant::now(); }
+            if (change != ContextChange::None && !recovered_click) || last_input.elapsed() > Duration::from_secs(10) {
+                engine.feed(Input::Cancel); recovery = Recovery::default(); target = None; insertion.clear(); usage = None;confirmation=None;
                 if let Some(state) = &mut paste { state.cancelled = true; state.job.cancel(); }
             }
             if last_reload.elapsed() > Duration::from_millis(500) {
                 while let Some(reloaded) = reloads.try_recv() { match reloaded {
-                    Ok(reloaded) => { *snapshot = reloaded.clone(); engine.replace_snapshot(reloaded); eprintln!("Snippet snapshot reloaded"); }
+                    Ok(reloaded) => { *snapshot = reloaded.clone(); engine.replace_snapshot(reloaded); recovery = Recovery::default(); eprintln!("Snippet snapshot reloaded"); }
                     Err(error) => eprintln!("Snippet reload rejected: {error:#}; keeping last valid snapshot"),
                 } }
                 match settings.reload() {
-                    Ok(true) => { engine.set_prefix(&settings.settings.trigger_prefix).map_err(anyhow::Error::msg)?; target = None; eprintln!("Trigger prefix updated"); }
+                    Ok(true) => { engine.set_prefix(&settings.settings.trigger_prefix).map_err(anyhow::Error::msg)?; target = None; recovery = Recovery::default(); eprintln!("Trigger prefix updated"); }
                     Ok(false) => (),
                     Err(error) => eprintln!("Settings reload rejected: {error:#}; keeping previous prefix"),
                 }
@@ -419,17 +459,22 @@ impl Session {
             let keys_down = keyboard.keys_down()?;
             if keyboard.changed {
                 keyboard.changed = false; *input_generation = input_generation.wrapping_add(1);
-                capture.reset(); engine.feed(Input::Cancel); target = None; source = None; insertion.clear(); usage = None;confirmation=None;
+                capture.reset(); engine.feed(Input::Cancel); recovery = Recovery::default(); target = None; source = None; insertion.clear(); usage = None;confirmation=None;
                 if let Some(state) = &mut paste { state.cancelled = true; state.job.cancel(); }
                 template_wait = None;
             }
             if paste.is_none() && insertion.is_empty() && pressed.is_empty() && (buffered.is_empty() || template_wait.is_some()) && !Self::modifiers_down(&keys_down, caps_control) && let Ok(request) = panel_requests.try_recv() {
                     if template_wait.as_ref().is_none_or(|wait|request.generation==Some(wait.generation)) && Instant::now() < request.deadline && request.generation.is_none_or(|expected| expected == *input_generation) && Self::target()? == Some(request.target.clone()) {
-                        capture.reset();engine.feed(Input::Cancel); last_input=Instant::now();
+                        capture.reset();engine.feed(Input::Cancel); recovery = Recovery::default(); last_input=Instant::now();
                         if let Some(wait)=&mut template_wait {wait.deadline=Instant::now()+Duration::from_secs(5);}
                         match request.step {
-							ClipboardStep::Payload(payload) if !payload.plain.is_empty()||payload.html.is_some()=>{let text=payload.plain.clone();let cursor=payload.cursor.clone();paste=Some(PasteState{job:PasteJob::start_payload(payload, request.completion_deadline),expansion:Expansion{identity:None,template:None,erase:request.erase,text},target:Some(request.target),reply:Some(request.reply),generation:*input_generation,started:false,sent:false,cancelled:false,restore_space:false,confirm_enter:false,cursor,cursor_remaining:None});}
+							ClipboardStep::Payload(payload) if !payload.plain.is_empty()||payload.html.is_some()=>{let text=payload.plain.clone();let cursor=payload.cursor.clone();paste=Some(PasteState{job:PasteJob::start_payload(payload, request.completion_deadline),expansion:Expansion{identity:None,template:None,erase:request.erase,text},target:Some(request.target),reply:Some(request.reply),generation:*input_generation,started:false,sent:false,cancelled:false,restore_space:false,confirm_enter:false,cursor,cursor_remaining:None,recovery:template_wait.as_ref().filter(|wait|!wait.started).and_then(|wait| wait.recovery.clone())});}
                             step => {
+                                if let Some(proof) = template_wait.as_ref().filter(|wait| !wait.started).and_then(|wait| wait.recovery.as_ref())
+                                    && (!proof.valid(probes) || Self::target()?.as_deref() != Some(&request.target) || context.poll_change(Some(&request.target), true)? != ContextChange::None) {
+                                    let _ = request.reply.send(Err("Shortcut field changed; remaining actions cancelled".into()));
+                                    continue;
+                                }
                                 if let Some(wait)=&mut template_wait {wait.started=true;}
                                 for _ in 0..request.erase { output.emit(&Self::stroke(KeyCode::KEY_BACKSPACE,false))?; }
                                 let key = match step {
@@ -467,7 +512,7 @@ impl Session {
                     thread::sleep(Duration::from_millis(1));continue;
                 } else {
                 match state.job.progress.try_recv() {
-                    Ok(Ok(Progress::Ready)) if !state.cancelled && !state.job.timed_out() && Self::target()? == state.target && !context.changed(state.target.as_deref())? => {
+                    Ok(Ok(Progress::Ready)) if !state.cancelled && !state.job.timed_out() && state.recovery.as_ref().is_none_or(|proof|proof.valid(probes)) && Self::target()? == state.target && context.poll_change(state.target.as_deref(), state.recovery.is_some())? == ContextChange::None => {
                         let active = Hyprland::query("activewindow")?;
                         let terminal = Hyprland::is_terminal(&active);
                         insertion = Self::inject(&state.expansion, Some(terminal))?;
@@ -536,13 +581,14 @@ impl Session {
                 let logical = keyboard.transition(&input);
                 if suppressed.contains(&(input.device,code.0)) {
                     if event.value() == 2 && suppressed_navigation == Some((input.device,code.0)) {
-                        suppressed.remove(&(input.device,code.0));suppressed_navigation=None;target=None;
+                        suppressed.remove(&(input.device,code.0));suppressed_navigation=None;target=None;recovery=Recovery::default();
                         if logical { let down=Self::resume_navigation_repeat(&mut engine,&event,&mut pressed);capture.key(&down);output.emit(&[down])?; }
                     } else if event.value() == 0 { suppressed.remove(&(input.device,code.0));if suppressed_navigation == Some((input.device,code.0)){suppressed_navigation=None;}if logical { pressed.remove(&code.0);capture.key(&event); } }
                     continue;
                 }
                 if !logical { continue; }
                 if event.value() != 0 && Self::switch_keyboard(&mut source,input.device,&mut engine,&mut target) {
+                    recovery = Recovery::default();
                     if let Some(name) = keyboard.name(input.device) {
                         caps_control = keyboard.caps_control(input.device);
                         capture.device(name);
@@ -554,23 +600,75 @@ impl Session {
                 if event.value() == 1 { pressed.insert(code.0); *input_generation = input_generation.wrapping_add(1); }
                 let effective_pressed: BTreeSet<_> = pressed.iter().map(|key| Self::effective_key(*key, caps_control)).collect();
                 if event.value() == 1 && panel_shortcut.as_ref().is_some_and(|(key, groups)| *key == code.0 && groups.iter().all(|group|group.iter().any(|key|effective_pressed.contains(key))) && effective_pressed.iter().all(|key|*key == code.0 || groups.iter().any(|group|group.contains(key)))) && typerelay_client::panel_ipc::PanelIpc::notify() {
-                    capture.reset();suppressed.insert((input.device,code.0)); engine.feed(Input::Cancel); target = None; continue;
+                    capture.reset();suppressed.insert((input.device,code.0)); engine.feed(Input::Cancel); recovery=Recovery::default(); target = None; continue;
                 }
                 if event.value() != 0 {
                     last_input = Instant::now();
-					if BrowserLease::active() { engine.feed(Input::Cancel); target = None; output.emit(&[event])?; continue; }
-                    if context.changed(target.as_deref())? { engine.feed(Input::Cancel); target = None; }
-                    if matches!(Self::input(code), Input::Character(c) if c == engine.prefix()) { target = Self::target()?; if std::env::var_os("TYPERELAY_DIAGNOSTIC").is_some() { eprintln!("Candidate target available: {}", target.is_some()); } }
-                    let result = Self::feed_input(&mut engine, &event, &pressed, caps_control, &mut caps, target.is_some());
+                    if BrowserLease::active() { engine.feed(Input::Cancel); recovery = Recovery::default(); target = None; output.emit(&[event])?; continue; }
+                    let change = context.poll_change(target.as_deref(), recovery.active())?;
+                    if context.window_event && change == ContextChange::None { recovery = Recovery::default(); }
+                    if change != ContextChange::None {
+                        *input_generation = input_generation.wrapping_add(1);
+                        if context.pointer_changed { capture.pointer(); }
+                        if !matches!(change, ContextChange::LeftClick(pressed) if recovery.click(pressed, engine.pending())) {
+                            engine.feed(Input::Cancel); recovery = Recovery::default(); target = None;
+                        }
+                    }
+                    let key = Self::input(code);
+                    let is_prefix = matches!(key, Input::Character(c) if c == engine.prefix());
+                    let has_modifiers = Self::modifiers_down(&pressed, caps_control);
+                    let plain = !caps && !has_modifiers;
+                    let delimiter = matches!(key, Input::Space | Input::Enter);
+                    let mut proof = engine.pending().and_then(|(text, _)| recovery.proof(text));
+                    if let Some(candidate) = &proof {
+                        if !plain || context.left_held() {
+                            engine.feed(Input::Cancel); recovery = Recovery::default(); proof = None;
+                        } else if recovery.needs_alignment() && !delimiter {
+                            if let Some(caret) = candidate.offset(probes)
+                                && Self::target()? == target && context.poll_change(target.as_deref(), true)? == ContextChange::None
+                                && engine.set_cursor(caret) {
+                                recovery.aligned();
+                            } else {
+                                engine.feed(Input::Cancel); recovery = Recovery::default(); proof = None; target = None;
+                            }
+                        }
+                    }
+                    if is_prefix { target = Self::target()?; if std::env::var_os("TYPERELAY_DIAGNOSTIC").is_some() { eprintln!("Candidate target available: {}", target.is_some()); } }
+                    let result = if delimiter && let Some(candidate) = &proof {
+                        let (_, cursor) = engine.pending().unwrap();
+                        let end = candidate.len();
+                        let at_end = recovery.needs_alignment() || cursor == end;
+                        let verified = at_end && event.value() == 1 && candidate.valid(probes)
+                            && Self::target()? == target && context.poll_change(target.as_deref(), true)? == ContextChange::None;
+                        recovery = Recovery::default();
+                        if verified && engine.set_cursor(end) { engine.feed_event(key) }
+                        else { engine.feed(Input::Cancel); FeedResult::Forward }
+                    } else if matches!(code, KeyCode::KEY_END) && plain && proof.is_some() {
+                        recovery.realign();
+                        FeedResult::Forward
+                    } else {
+                        Self::feed_input(&mut engine, &event, &pressed, caps_control, &mut caps, target.is_some())
+                    };
+                    if engine.pending().is_none() { recovery = Recovery::default(); }
+                    if is_prefix && engine.pending().is_some_and(|(text, _)| text.len() == 1) && let Some(destination) = &target {
+                        // Bind the field to this exact prefix press before a later mouse event can be recovered.
+                        output.emit(&[event])?;
+                        recovery.start(probes, destination.clone(), engine.prefix());
+                        continue;
+                    }
                     if matches!(result, FeedResult::Suppress) { suppressed.insert((input.device,code.0));suppressed_navigation=Some((input.device,code.0));pressed.remove(&code.0);continue; }
+                    // Prompting hands focus to the panel without carrying the field proof through IPC.
+                    let result = if proof.is_some() && matches!(&result, FeedResult::Expand(expansion) if expansion.template.as_ref().is_some_and(|template|template.prompted)) {
+                        FeedResult::Forward
+                    } else { result };
                     let matched_enter=matches!(Self::input(code),Input::Enter)&&matches!(result,FeedResult::Expand(_));
                     let expansion = if let FeedResult::Expand(expansion) = result { Some(expansion) } else { None };
                     if expansion.is_some() && std::env::var_os("TYPERELAY_DIAGNOSTIC").is_some() { eprintln!("Match found; held-key count {}", pressed.len()); }
                     if let Some(expansion) = expansion
-                        && Self::target()? == target && !context.changed(target.as_deref())? {
+                        && Self::target()? == target && context.poll_change(target.as_deref(), proof.is_some())? == ContextChange::None {
                             capture.reset();let destination = target.clone().unwrap();
                             pressed.remove(&code.0);
-                            if !Self::wait_for_forwarded_keys(&mut keyboard, &mut output, &mut buffered, &mut pressed, Instant::now() + Duration::from_secs(3),&capture)? || Self::target()? != Some(destination.clone()) || context.changed(Some(&destination))? {
+                            if !Self::wait_for_forwarded_keys(&mut keyboard, &mut output, &mut buffered, &mut pressed, Instant::now() + Duration::from_secs(3),&capture)? || proof.as_ref().is_some_and(|candidate| !candidate.valid(probes)) || Self::target()? != Some(destination.clone()) || context.poll_change(Some(&destination), proof.is_some())? != ContextChange::None {
                                 if code==KeyCode::KEY_SPACE {output.emit(&[event])?;pressed.insert(code.0);} else {suppressed.insert((input.device,code.0));}
                                 target = None;
                                 continue;
@@ -581,7 +679,7 @@ impl Session {
                                     let hit = typerelay_client::panel::Hit { id: identity.id.clone(), library: identity.library.clone(), revision: identity.revision, fingerprint: identity.fingerprint.clone(), library_name: String::new(), title: template.abbreviation.clone(), abbreviation: template.abbreviation.clone(), preview: String::new() };
                                     let accepted = if template.prompted { typerelay_client::panel_ipc::PanelIpc::prompt(typerelay_client::panel_ipc::Prompt { hit, target: destination, erase: expansion.erase, generation:*input_generation, created_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),confirm_enter:matched_enter }) } else {
                                         let tx=template_tx.clone(); let erase=expansion.erase; let generation=*input_generation; let started=Instant::now();
-											let (done,completion)=std::sync::mpsc::channel();template_wait=Some(TemplateWait{done:completion,target:destination.clone(),started:false,generation,deadline:Instant::now()+Duration::from_secs(5),restore_space:code==KeyCode::KEY_SPACE});
+											let (done,completion)=std::sync::mpsc::channel();template_wait=Some(TemplateWait{done:completion,target:destination.clone(),started:false,generation,deadline:Instant::now()+Duration::from_secs(5),restore_space:code==KeyCode::KEY_SPACE,recovery:proof});
 											std::thread::spawn(move || { let result=(||->Result<()>{ let steps=typerelay_client::panel::Panel::steps_at(&Paths::config_dir()?.join("snippets"),&hit,Default::default(),false,typerelay_client::templates::Templates::clock())?; anyhow::ensure!(started.elapsed()<Duration::from_secs(2),"Template preparation expired");typerelay_client::panel_ipc::PanelIpc::execute(&tx,&hit,&destination,ClipboardStep::with_confirmation(steps,matched_enter),erase,Some(generation)) })().map_err(|error|error.to_string()); if let Err(error)=&result { eprintln!("Template insertion cancelled: {error}"); }let _=done.send(result); }); true
                                     };
                                     if accepted { target=None; break; }
@@ -591,7 +689,7 @@ impl Session {
                                 if code==KeyCode::KEY_SPACE {output.emit(&Self::stroke(KeyCode::KEY_SPACE,false))?;} target=None; continue;
                             }
                             if expansion.requires_paste() {
-                                paste = Some(PasteState { job: PasteJob::start(expansion.text.clone()), expansion, target: target.clone(), reply: None, generation:*input_generation, started: false, sent: false, cancelled: false, restore_space:code==KeyCode::KEY_SPACE,confirm_enter:matched_enter,cursor:None,cursor_remaining:None });
+                                paste = Some(PasteState { job: PasteJob::start(expansion.text.clone()), expansion, target: target.clone(), reply: None, generation:*input_generation, started: false, sent: false, cancelled: false, restore_space:code==KeyCode::KEY_SPACE,confirm_enter:matched_enter,cursor:None,cursor_remaining:None,recovery:proof });
                             } else {
                                 insertion = Self::inject(&expansion, None)?; usage=Some(expansion);if matched_enter {confirmation=Some((destination,*input_generation));}
                             }
@@ -615,6 +713,17 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_single_left_press_in_a_pointer_batch_can_recover() {
+        let left = InputEvent::new(EventType::KEY.0, KeyCode::BTN_LEFT.0, 1);
+        let right = InputEvent::new(EventType::KEY.0, KeyCode::BTN_RIGHT.0, 1);
+        let click = ContextWatch::pointer_event(ContextChange::None, &left);
+        assert!(click == ContextChange::LeftClick(left.timestamp()));
+        assert!(ContextWatch::pointer_event(click, &left) == ContextChange::Cancel);
+        assert!(ContextWatch::pointer_event(click, &right) == ContextChange::Cancel);
+        assert!(ContextWatch::pointer_event(ContextChange::None, &right) == ContextChange::Cancel);
+    }
+
     #[test]
     fn clipboard_finish_discards_any_unsent_strokes() {
         let expansion = Expansion { identity:None, template:None, erase:2, text:"replacement".into() };

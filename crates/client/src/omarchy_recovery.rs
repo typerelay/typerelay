@@ -1,0 +1,171 @@
+use anyhow::{Context, Result, ensure};
+use std::{sync::mpsc::{self, Receiver, SyncSender}, thread, time::{Duration, SystemTime}};
+use typerelay_client::desktop::Hyprland;
+use zbus::{blocking::{Connection, Proxy}, proxy::CacheProperties, zvariant::OwnedObjectPath};
+
+const WAIT: Duration = Duration::from_millis(65);
+const MAX_SHORTCUT: i32 = 64;
+
+pub(super) struct Probes(Option<SyncSender<Box<dyn FnOnce() + Send>>>);
+
+impl Probes {
+    pub(super) fn start() -> Self {
+        let (sender, requests) = mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(1);
+        let worker = thread::Builder::new().name("shortcut-accessibility".into()).spawn(move || {
+            while let Ok(request) = requests.recv() { request(); }
+        });
+        Self(worker.ok().map(|_| sender))
+    }
+
+    fn read<T: Send + 'static>(&self, read: impl FnOnce() -> Result<T> + Send + 'static) -> Option<Receiver<T>> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.0.as_ref()?.try_send(Box::new(move || {
+            if let Ok(value) = read() { let _ = reply.send(value); }
+        })).ok()?;
+        Some(result)
+    }
+}
+
+#[derive(Clone)]
+struct Field {
+    bus: Connection,
+    owner: String,
+    path: OwnedObjectPath,
+}
+
+impl Field {
+    fn text(&self) -> Result<Proxy<'_>> {
+        self.check_focus()?;
+        let field: Proxy = zbus::blocking::proxy::Builder::new(&self.bus).destination(self.owner.as_str())?.path(self.path.as_str())?.interface("org.a11y.atspi.Text")?.cache_properties(CacheProperties::No).build()?;
+        ensure!(field.call::<_, _, i32>("GetNSelections", &())? == 0, "Text is selected");
+        Ok(field)
+    }
+
+    fn check_focus(&self) -> Result<()> {
+        let accessible = Proxy::new(&self.bus, self.owner.as_str(), self.path.as_str(), "org.a11y.atspi.Accessible")?;
+        let state: Vec<u32> = accessible.call("GetState", &())?;
+        let required = (1 << 7) | (1 << 12) | (1 << 24); // Editable, focused, sensitive.
+        ensure!(state.first().is_some_and(|bits| bits & required == required), "Field unavailable");
+        let role: u32 = accessible.call("GetRole", &())?;
+        // AT-SPI Text, Paragraph, EditBar, Entry, and Section. Password Text is excluded.
+        ensure!(matches!(role, 61 | 73 | 77 | 79 | 85), "Field is not a supported text role");
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Anchor {
+    field: Field,
+    start: i32,
+}
+
+impl Anchor {
+    fn offset(&self, expected: &str) -> Result<usize> {
+        let field = self.field.text()?;
+        let end = self.start.checked_add(i32::try_from(expected.len())?).context("Invalid shortcut range")?;
+        let caret: i32 = field.get_property("CaretOffset")?;
+        ensure!(caret > self.start && caret <= end, "Caret is outside shortcut");
+        let observed: String = field.call("GetText", &(self.start, end))?;
+        ensure!(observed == expected, "Shortcut text changed");
+        ensure!(field.get_property::<i32>("CaretOffset")? == caret && field.call::<_, _, i32>("GetNSelections", &())? == 0, "Caret or selection changed");
+        self.field.check_focus()?;
+        Ok((caret - self.start) as usize)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Proof {
+    anchor: Anchor,
+    expected: String,
+}
+
+impl Proof {
+    pub(super) fn valid(&self, probes: &Probes) -> bool {
+        self.offset(probes) == Some(self.expected.len())
+    }
+
+    pub(super) fn len(&self) -> usize { self.expected.len() }
+
+    pub(super) fn offset(&self, probes: &Probes) -> Option<usize> {
+        let proof = self.clone();
+        probes.read(move || proof.anchor.offset(&proof.expected))?.recv_timeout(WAIT).ok()
+    }
+}
+
+struct Sample {
+    anchor: Anchor,
+    seen: String,
+    sampled: SystemTime,
+}
+
+fn prefix_sample(target: &str, prefix: char) -> Result<Sample> {
+    // The virtual key press must reach the app before we inspect its caret.
+    thread::sleep(Duration::from_millis(8));
+    let (bus, owner, fields) = Hyprland::focused_text_fields(target)?;
+    ensure!(fields.len() == 1 && owner.starts_with(':'), "Ambiguous focused field");
+    let field = Field { bus, owner, path: fields.into_iter().next().unwrap() };
+    let text = field.text()?;
+    let caret: i32 = text.get_property("CaretOffset")?;
+    ensure!(caret > 0, "Caret unavailable");
+    let start = (caret - MAX_SHORTCUT).max(0);
+    let before: String = text.call("GetText", &(start, caret))?;
+    let (start, seen) = locate_prefix(&before, start, caret, prefix).context("Typed prefix not visible")?;
+    ensure!(text.get_property::<i32>("CaretOffset")? == caret && text.call::<_, _, i32>("GetNSelections", &())? == 0, "Caret or selection changed");
+    field.check_focus()?;
+    let sampled = SystemTime::now();
+    drop(text);
+    Ok(Sample { anchor: Anchor { field, start }, seen, sampled })
+}
+
+fn locate_prefix(before: &str, start: i32, caret: i32, prefix: char) -> Option<(i32, String)> {
+    if before.chars().count() != (caret - start) as usize { return None; }
+    let prefix_at = before.rfind(prefix)?;
+    let seen = &before[prefix_at..];
+    if !seen.is_ascii() { return None; }
+    Some((caret - seen.len() as i32, seen.into()))
+}
+
+#[derive(Default)]
+pub(super) struct Recovery {
+    sample: Option<Receiver<Sample>>,
+    anchor: Option<Anchor>,
+    realign: bool,
+}
+
+impl Recovery {
+    pub(super) fn start(&mut self, probes: &Probes, target: String, prefix: char) {
+        *self = Self { sample: probes.read(move || prefix_sample(&target, prefix)), ..Self::default() };
+    }
+
+    pub(super) fn click(&mut self, pressed: SystemTime, pending: Option<(&str, usize)>) -> bool {
+        let Some((expected, _)) = pending else { return false; };
+        if let Some(sample) = self.sample.take().and_then(|result| result.try_recv().ok())
+            && sample.sampled < pressed && expected.starts_with(&sample.seen) {
+            self.anchor = Some(sample.anchor);
+        }
+        self.realign = self.anchor.is_some();
+        self.realign
+    }
+
+    pub(super) fn proof(&self, text: &str) -> Option<Proof> {
+        Some(Proof { anchor: self.anchor.clone()?, expected: text.to_owned() })
+    }
+
+    pub(super) fn active(&self) -> bool { self.anchor.is_some() }
+    pub(super) fn needs_alignment(&self) -> bool { self.realign }
+    pub(super) fn realign(&mut self) { self.realign = true; }
+    pub(super) fn aligned(&mut self) { self.realign = false; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_start_uses_accessible_character_offsets() {
+        assert_eq!(locate_prefix("🍎;previous ;apr", 19, 34, ';'), Some((30, ";apr".into())));
+        assert_eq!(locate_prefix("🍎;apr", 4, 10, ';'), None);
+        assert_eq!(locate_prefix("🍎;é", 4, 7, ';'), None);
+        assert_eq!(locate_prefix("previous", 4, 12, ';'), None);
+    }
+}
