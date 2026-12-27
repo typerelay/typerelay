@@ -22,6 +22,42 @@ class Fixture {
  static hit(id){return{id,library:'one',revision:2,library_name:'Personal',title:'Title '+id,abbreviation:id,preview:'<b>literal</b>\n\tCode'};}
 }
 
+test('only a confirmed Omarchy title bar replaces the panel close button',async()=>{
+ const f=await Fixture.create();
+ try{
+  const {panel,callbacks,dom}=f;
+  const close=dom.window.document.querySelector('#close');
+  const settings=dom.window.document.querySelector('#open-settings');
+  const invoke=panel.invoke;
+  let check=async()=>true;
+  panel.invoke=(name,args)=>name==='panel_titlebar'?check():invoke(name,args);
+  dom.window.clearTimeout(panel.titlebarTimer);
+  let tick;
+  dom.window.setTimeout=callback=>(tick=callback);
+  await panel.open({generation:1,theme:{os:'linux'}});
+  assert.equal(close.hidden,false);
+  await tick();
+  assert.equal(close.hidden,true);
+  assert.equal(dom.window.getComputedStyle(settings).display!=='none',true);
+  check=async()=>false;
+  dom.window.dispatchEvent(new dom.window.Event('resize'));
+  await tick();
+  assert.equal(close.hidden,false);
+  let finish;
+  check=()=>new Promise(resolve=>{finish=resolve;});
+  callbacks['panel-placed']({payload:1});
+  const previous=tick();
+  await panel.open({generation:2,theme:{os:'linux'}});
+  finish(true);await previous;
+  assert.equal(close.hidden,false);
+  check=async()=>{throw new Error('Compositor unavailable');};
+  await tick();
+  assert.equal(close.hidden,false);
+  close.click();
+  assert.equal(f.calls.at(-1).name,'dismiss');
+ }finally{f.dom.window.close();}
+});
+
 test('native AI uses one input and never exposes remote authoring or provider controls',async()=>{
  const f=await Fixture.create();try{
   const document=f.dom.window.document;

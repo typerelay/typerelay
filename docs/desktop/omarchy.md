@@ -21,6 +21,8 @@ typerelay-tui
 
 Keep the AppImage at its registered path. If you move it, launch the new location once to refresh its registration. Updates replacing the AppImage at the same path automatically update both terminal commands.
 
+When Omarchy adds a title bar to the floating panel, use its close button to dismiss TypeRelay. The panel keeps its own close button when tiled. You can also press **Esc** to leave search.
+
 ## Keyboard support
 
 Expansion requires Hyprland with a US keyboard layout. **Automatic — all keyboards** listens to connected physical text keyboards together, including the laptop, USB and Bluetooth keyboards. New keyboards receive access through the persistent udev rule. Software-generated virtual keyboards are excluded to prevent feedback; keyd is not required. Existing explicit keyboard selection remains available under **Settings → Advanced → Miscellaneous → Keyboard**. A previous Automatic fallback no longer limits input to one device.
