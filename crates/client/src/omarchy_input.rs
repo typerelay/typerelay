@@ -57,19 +57,33 @@ impl Keyboards {
         if !replaying { buffered.extend(self.fetch_events(buffered.is_empty())?); }
         Ok(())
     }
-    pub fn next_buffered(&self, queue: &mut VecDeque<KeyboardEvent>, current: impl FnOnce() -> Result<bool>) -> Result<Option<KeyboardEvent>> {
-        if queue.front().is_some_and(|key| key.event.value() != 0) && !current()? {
-            // Keep releases and only modifiers held across the boundary into fresh input.
-            let mut seen = BTreeSet::new();
-            for key in std::mem::take(queue).into_iter().rev() {
-                if key.event.value() == 2 { continue; }
-                let code = Session::effective_key(key.event.code(), self.caps_control(key.device));
-                let last_modifier_event = Session::MODIFIERS.contains(&KeyCode(code)) && seen.insert((key.device, key.event.code()));
-                if key.event.value() == 0 || last_modifier_event { queue.push_front(key); }
-            }
+    fn cancel_buffered(&self, queue: &mut VecDeque<KeyboardEvent>) {
+        // Keep releases and only modifiers held across the boundary into fresh input.
+        let mut seen = BTreeSet::new();
+        for key in std::mem::take(queue).into_iter().rev() {
+            if key.event.value() == 2 { continue; }
+            let code = Session::effective_key(key.event.code(), self.caps_control(key.device));
+            let last_modifier_event = Session::MODIFIERS.contains(&KeyCode(code)) && seen.insert((key.device, key.event.code()));
+            if key.event.value() == 0 || last_modifier_event { queue.push_front(key); }
         }
+    }
+    pub fn next_buffered(&self, queue: &mut VecDeque<KeyboardEvent>, current: impl FnOnce() -> Result<bool>) -> Result<Option<KeyboardEvent>> {
+        if queue.front().is_some_and(|key| key.event.value() != 0) && !current()? { self.cancel_buffered(queue); }
         Ok(queue.pop_front())
     }
+    pub fn suppress_delimiter(&self, queue: &mut VecDeque<KeyboardEvent>, input: &KeyboardEvent, matched_enter: bool, pressed: &mut BTreeSet<u16>, suppressed: &mut BTreeSet<(u64, u16)>, current: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        // Focus can move during shortcut validation, after this key left the queue.
+        if !matched_enter {
+            if current()? { return Ok(false); }
+            self.cancel_buffered(queue);
+        }
+        if input.event.value() == 1 {
+            suppressed.insert((input.device, input.event.code()));
+            pressed.remove(&input.event.code());
+        }
+        Ok(true)
+    }
+
     fn fetch_events(&mut self, repair: bool) -> Result<Vec<KeyboardEvent>> {
         let mut events: Vec<_> = self.pending.drain(..).collect();
         let mut disconnected = vec![];

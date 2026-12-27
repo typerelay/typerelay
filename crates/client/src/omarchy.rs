@@ -90,6 +90,8 @@ impl ContextWatch {
 
     fn replay_current(&mut self, replay: Option<&Proof>, probes: &Probes) -> Result<bool> {
         let Some(proof) = replay else { return Ok(true); };
+        // Validation may already have consumed the only click or window event.
+        if self.pointer_changed || self.window_event { return Ok(false); }
         Ok(proof.focused(probes, Session::target()?.as_deref()) && self.poll_change(None, true)? == ContextChange::None)
     }
 
@@ -185,16 +187,6 @@ impl Session {
         let code = KeyCode(event.code());
         if code == KeyCode::KEY_CAPSLOCK && event.value() == 1 && !caps_control { *caps = !*caps; }
         if *caps || Self::modifiers_down(pressed, caps_control) || !allowed || (matches!(Self::input(code),Input::Space|Input::Enter) && event.value() == 2) { engine.feed(Input::Cancel); FeedResult::Forward } else if code == KeyCode::KEY_RIGHT && event.value() == 2 { engine.feed_repeated_event(Self::input(code)) } else { engine.feed_event(Self::input(code)) }
-    }
-
-    fn suppress_delimiter(input: &KeyboardEvent, matched_enter: bool, pressed: &mut BTreeSet<u16>, suppressed: &mut BTreeSet<(u64, u16)>, current: impl FnOnce() -> Result<bool>) -> Result<bool> {
-        // Focus can move during shortcut validation, after this key left the queue.
-        if !matched_enter && current()? { return Ok(false); }
-        if input.event.value() == 1 {
-            suppressed.insert((input.device, input.event.code()));
-            pressed.remove(&input.event.code());
-        }
-        Ok(true)
     }
 
     fn interference_present(devices: &serde_json::Value) -> bool {
@@ -654,7 +646,8 @@ impl Session {
                 if event.value() != 0 {
                     last_input = Instant::now();
                     if BrowserLease::active() { engine.feed(Input::Cancel); recovery = Recovery::default(); target = None; output.emit(&[event])?; continue; }
-                    let change = context.poll_change(target.as_deref(), recovery.active())?;
+                    // Guarded input was just polled by next_buffered.
+                    let change = if replay.is_some() { ContextChange::None } else { context.poll_change(target.as_deref(), recovery.active())? };
                     if context.window_event && change == ContextChange::None { recovery = Recovery::default(); }
                     if change != ContextChange::None {
                         *input_generation = input_generation.wrapping_add(1);
@@ -751,7 +744,8 @@ impl Session {
                             target = None;
                             break;
                     }
-                    if delimiter && Self::suppress_delimiter(&input, matched_enter, &mut pressed, &mut suppressed, || context.replay_current(replay.as_ref(), probes))? {
+                    if delimiter && keyboard.suppress_delimiter(&mut buffered, &input, matched_enter, &mut pressed, &mut suppressed, || context.replay_current(replay.as_ref(), probes))? {
+                        if !matched_enter { replay = None; capture.reset(); }
                         target = None;
                         continue;
                     }
@@ -814,11 +808,34 @@ mod tests {
                 let mut pressed = BTreeSet::from([code.0]);
                 let mut suppressed = BTreeSet::new();
                 // Validation failed after dequeue. Only the original field may receive the literal key.
-                assert_eq!(Session::suppress_delimiter(&input, false, &mut pressed, &mut suppressed, || Ok(still_focused))?, !still_focused);
+                assert_eq!(keyboard.suppress_delimiter(&mut queue, &input, false, &mut pressed, &mut suppressed, || Ok(still_focused))?, !still_focused);
                 assert_eq!(pressed.contains(&code.0), still_focused);
                 assert_eq!(suppressed.contains(&(input.device, code.0)), !still_focused);
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn click_during_space_validation_discards_the_rest_of_the_batch() -> Result<()> {
+        let mut keyboard = Keyboards::default();
+        let key = |code: KeyCode, value| KeyboardEvent { device: 1, event: InputEvent::new(EventType::KEY.0, code.0, value) };
+        let mut queue = VecDeque::from([
+            key(KeyCode::KEY_SPACE, 1), key(KeyCode::KEY_SPACE, 0),
+            key(KeyCode::KEY_X, 1), key(KeyCode::KEY_X, 0),
+            key(KeyCode::KEY_ENTER, 1), key(KeyCode::KEY_ENTER, 0), key(KeyCode::KEY_LEFTSHIFT, 1),
+        ]);
+        let input = keyboard.next_buffered(&mut queue, || Ok(true))?.unwrap();
+        assert!(keyboard.transition(&input));
+        let mut pressed = BTreeSet::from([KeyCode::KEY_SPACE.0]);
+        let mut suppressed = BTreeSet::new();
+        // The click is reported once. The same field still has focus on the next poll.
+        let click = ContextWatch::pointer_event(ContextChange::None, &key(KeyCode::BTN_LEFT, 1).event);
+        assert!(keyboard.suppress_delimiter(&mut queue, &input, false, &mut pressed, &mut suppressed, || Ok(click == ContextChange::None))?);
+        let mut remaining = Vec::new();
+        while let Some(key) = keyboard.next_buffered(&mut queue, || Ok(true))? {
+            if keyboard.transition(&key) { remaining.push((key.event.code(), key.event.value())); }
+        }
+        assert_eq!(remaining, [(KeyCode::KEY_SPACE.0, 0), (KeyCode::KEY_LEFTSHIFT.0, 1)]);
         Ok(())
     }
     #[test]
