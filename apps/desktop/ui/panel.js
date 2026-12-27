@@ -18,8 +18,15 @@ class Panel {
 		this.nodes=new Map();
 		this.groups=new LauncherLists(this);
 		this.list.onscroll=()=>{
-			if(this.list.scrollTop+this.list.clientHeight>=this.list.scrollHeight-this.list.clientHeight/2)this.nextPage();
+			const {scrollTop,clientHeight,scrollHeight}=this.list;
+			const down=scrollTop>this.lastScroll;
+			this.lastScroll=scrollTop;
+			if(down&&scrollTop+clientHeight>=scrollHeight-clientHeight/2)this.nextPage();
 		};
+		// Shorter previews can leave the list at the bottom, where a wheel gesture produces no scroll event.
+		this.list.addEventListener('wheel',event=>{
+			if(event.deltaY>0&&this.list.scrollTop+this.list.clientHeight>=this.list.scrollHeight-1)this.nextPage();
+		},{passive:true});
 		this.query.addEventListener('input',()=>{void this.search(++this.sequence);});
 		document.querySelector('#clear-search').onclick=()=>{this.query.value='';void this.search(++this.sequence);this.query.focus({preventScroll:true});};
 		document.addEventListener('keydown',event=>{
@@ -218,7 +225,7 @@ class Panel {
 		const keepSelection=refresh&&(this.searchPending||this.aiRequest)?.refresh!==false;
 		this.cancelAi();
 		const query=this.query.value;
-		this.searchPending={sequence,query,refresh:keepSelection,offset,members:this.groups.members};
+		this.searchPending={sequence,query,refresh:keepSelection,restoreTemplate:keepSelection&&loading,offset,members:this.groups.members};
 		this.searching=loading;
 		if(this.searching)this.renderState();
 		if(this.searchTask)return this.searchTask;
@@ -229,8 +236,7 @@ class Panel {
 				this.aiRequest=job;
 				try{
 					const hits=[];
-					const restore=job.refresh&&!job.offset;
-					let count=restore?Math.max(1,Math.ceil(this.rows.length/50))*50:50;
+					let count=job.refresh&&!job.offset?Math.max(1,Math.ceil(this.rows.length/50))*50:50;
 					let target;
 					let more;
 					do{
@@ -239,8 +245,9 @@ class Panel {
 						if(this.aiRequest!==job)break;
 						hits.push(...page);
 						more=page.length===limit;
-						if(!more||!restore)break;
+						if(!more)break;
 						if(hits.length<count)continue;
+						if(!job.restoreTemplate)break;
 						const selected=this.rows[this.index];
 						if(!selected||(target===selected?page:hits).some(row=>this.sameSnippet(row,selected)))break;
 						if(target===selected){count+=1000;continue;}
@@ -261,7 +268,7 @@ class Panel {
 					if(!job.refresh)this.list.scrollTop=0;
 					this.rows=[...new Map(hits.map(row=>[row.library+':'+row.id,row])).values()];
 					const index=selected?this.rows.findIndex(row=>this.sameSnippet(row,selected)):-1;
-					this.index=index>=0?index:job.refresh?Math.max(0,Math.min(this.index,this.rows.length-1)):0;
+					this.index=job.refresh&&(selected||this.index<0)?index:0;
 					this.render();
 					if(target&&index>=0)this.list.children[index].scrollIntoView({block:'nearest'});
 				}catch(error){
@@ -293,7 +300,7 @@ class Panel {
 		this.list.inert=!!this.searching;
 		this.list.style.visibility=this.searching?'hidden':'';
 		this.list.setAttribute('aria-busy',String(!!this.searching));
-		document.querySelector('#copy').disabled=!!this.searching||!this.rows.length;
+		document.querySelector('#copy').disabled=!!this.searching||!this.rows[this.index];
 	}
 	render(page){
 		const scroll=this.list.scrollTop;
@@ -336,6 +343,7 @@ class Panel {
 		for(const node of this.nodes.values())node.remove();
 		this.nodes=nodes;
 		this.list.scrollTop=scroll;
+		this.lastScroll=this.list.scrollTop;
 		this.renderState();
 	}
 	cancelAi(){this.searchPending=null;this.searching=false;this.aiRequest=null;}
@@ -351,6 +359,7 @@ class Panel {
 		this.list.children[this.index]?.setAttribute('aria-selected','false');
 		this.index=Math.max(0,Math.min(index,this.rows.length-1));
 		const selected=this.list.children[this.index];
+		document.querySelector('#copy').disabled=!selected;
 		selected?.setAttribute('aria-selected','true');
 		selected?.scrollIntoView({block:'nearest'});
 	}
@@ -359,13 +368,13 @@ class Panel {
 		this.action(async()=>{
 			const sequence=this.sequence;
 			const loading=this.searching;
-			const restoring=loading&&(this.searchPending||this.aiRequest)?.refresh;
+			const restoring=(this.searchPending||this.aiRequest)?.restoreTemplate;
 			const selected=this.rows[this.index];
 			if(this.searchTask)await this.searchTask;
 			else if(!this.rows.length&&this.query.value)await this.search(sequence);
 			if(sequence!==this.sequence||this.searching||!this.rows.length)return;
 			const current=this.rows[this.index];
-			if(restoring&&(!selected||!this.sameSnippet(current,selected)||current.revision!==selected.revision||current.fingerprint!==selected.fingerprint))return;
+			if(restoring&&(!selected||!current||!this.sameSnippet(current,selected)||current.revision!==selected.revision||current.fingerprint!==selected.fingerprint))return;
 			await this.start(loading?current:selected||current,mode);
 		});
 	}

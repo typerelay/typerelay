@@ -193,6 +193,63 @@ test('pagination only adds new rows, refresh only changes affected rows and typi
  }finally{f.dom.window.close();}
 });
 
+for(const loaded of [50,1050])test(`background sync keeps scroll and refreshes only ${loaded} loaded rows out of 10,000`,async()=>{
+ const rows=Array.from({length:10000},(_,i)=>Fixture.hit(String(i).padStart(5,'0')));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,callbacks,document,press,calls}=f;
+  for(let offset=50;offset<loaded;offset+=50){panel.nextPage();await panel.searchTask;}
+  const invoke=panel.invoke;
+  const searches=[];
+  panel.invoke=(name,args)=>{
+   if(name==='search')searches.push([args.offset,args.limit]);
+   return invoke(name,args);
+  };
+  panel.list.scrollTop=550;
+  panel.list.firstElementChild.scrollIntoView=()=>{panel.list.scrollTop=99999;};
+  rows.push({...rows.shift(),title:'Zulu',revision:3});
+  for(let i=0;i<2;i++){
+   await callbacks['background-sync']();
+   assert.deepEqual(searches.splice(0),loaded===50?[[0,50]]:[[0,1000],[1000,50]]);
+   assert.equal(panel.list.scrollTop,550);
+   assert.equal(panel.list.children.length,loaded);
+   assert.equal(panel.rows[0].id,rows[0].id);
+   assert.equal(panel.list.querySelector('[aria-selected=true]'),null);
+   assert.equal(document.querySelector('#copy').disabled,true);
+  }
+  press('Enter');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.some(call=>call.name==='insert'),false);
+  press('ArrowDown');
+  assert.equal(document.querySelector('#copy').disabled,false);
+  Object.defineProperties(panel.list,{clientHeight:{value:200},scrollHeight:{value:900}});
+  panel.list.scrollTop=650;
+  panel.list.dispatchEvent(new f.dom.window.Event('scroll'));await panel.searchTask;
+  assert.deepEqual(searches,[[loaded,50]]);
+  assert.equal(panel.rows.length,loaded+50);
+ }finally{f.dom.window.close();}
+});
+
+test('shorter previews during sync clamp the scroll position without fetching another page',async()=>{
+ const rows=Array.from({length:100},(_,i)=>Fixture.hit(String(i)));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,callbacks,dom}=f;
+  const {list}=panel;
+  let top=700;
+  Object.defineProperties(list,{
+   clientHeight:{value:200},scrollHeight:{value:750},
+   scrollTop:{get:()=>top,set:value=>{top=Math.min(value,550);}}
+  });
+  rows.splice(0,50,...rows.slice(0,50).map(row=>({...row,preview:'Short'})));
+  await callbacks['background-sync']();
+  assert.equal(list.scrollTop,550);
+  list.dispatchEvent(new dom.window.Event('scroll'));await panel.searchTask;
+  assert.equal(panel.rows.length,50);
+  list.dispatchEvent(new dom.window.WheelEvent('wheel',{deltaY:10}));await panel.searchTask;
+  assert.equal(panel.rows.length,100);
+ }finally{f.dom.window.close();}
+});
+
 test('overlapping pages update the existing row and use the raw offset for the next page',async()=>{
  const rows=Array.from({length:101},(_,i)=>Fixture.hit(String(i)));
  const f=await Fixture.launcher(rows);

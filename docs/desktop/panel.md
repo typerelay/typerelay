@@ -34,7 +34,7 @@ Right-click the T icon for **Sync now**, **Settings**, **Check for updates** and
 
 Closing the panel hides it. On Omarchy, quitting the panel leaves the separate expansion service running. Search works offline. Read-only snippets and entries without abbreviations remain searchable.
 
-Background sync keeps the search index when searchable content and personal abbreviations are unchanged.
+Background sync refreshes only the pages you’ve loaded and keeps your scroll position. If the highlighted snippet moves off those pages, select a snippet before copying or inserting again. TypeRelay keeps the search index when searchable content and personal abbreviations are unchanged.
 
 The default shortcut can be changed to Ctrl, Shift, Alt or Super plus another key. If registration fails because the operating system or another application already owns it, choose a different shortcut. **Start at login** manages the platform’s user startup entry.
 
