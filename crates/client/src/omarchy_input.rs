@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 pub(super) struct KeyboardEvent { pub device: u64, pub event: InputEvent }
 struct Keyboard { name: String, identity: String, caps_control: bool, grabbed: bool, idle_since: Option<Instant>, keys_held: bool, device: Device }
 #[derive(Default)]
-pub(super) struct Keyboards { devices: BTreeMap<u64, Keyboard>, held: BTreeMap<u64, BTreeSet<u16>>, next: u64, pub changed: bool, pub unavailable: Vec<serde_json::Value>, pub pending: VecDeque<KeyboardEvent> }
+pub(super) struct Keyboards { devices: BTreeMap<u64, Keyboard>, held: BTreeMap<u64, BTreeSet<u16>>, next: u64, changed: bool, pub unavailable: Vec<serde_json::Value>, pub pending: VecDeque<KeyboardEvent> }
 impl Keyboards {
     pub fn reconcile(&mut self, requested: &str, compositor: &serde_json::Value, devices: &[(String,PathBuf,String)]) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -51,6 +51,12 @@ impl Keyboards {
         self.devices.remove(&id);
         if let Some(keys) = self.held.get(&id) { for code in keys { self.pending.push_back(KeyboardEvent { device:id, event:InputEvent::new(EventType::KEY.0,*code,0) }); } }
         self.changed = true;
+    }
+    pub fn take_changes(&mut self, buffered: &mut VecDeque<KeyboardEvent>) -> bool {
+        if !std::mem::take(&mut self.changed) { return false; }
+        // A disconnected keyboard cannot release a press that is still queued.
+        buffered.retain(|input| input.event.value() == 0 || self.devices.contains_key(&input.device));
+        true
     }
     pub fn buffer_events(&mut self, buffered: &mut VecDeque<KeyboardEvent>, replaying: bool) -> Result<()> {
         // Leave fresh input for the next read, outside the completed expansion's field check.
@@ -158,6 +164,23 @@ mod tests {
             if keyboard.transition(&input) { sent.push((input.event.code(), input.event.value())); }
         }
         assert_eq!(sent, [(shift, 1), (enter, 1), (enter, 0), (shift, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn unplugging_with_a_queued_shift_cannot_modify_another_keyboards_enter() -> Result<()> {
+        let mut keyboard = Keyboards::default();
+        let shift = KeyCode::KEY_LEFTSHIFT.0;
+        let mut queued = VecDeque::from([KeyboardEvent::key(1, shift, 1)]);
+        assert!(keyboard.transition(&KeyboardEvent::key(1, KeyCode::KEY_LEFTCTRL.0, 1)));
+        keyboard.remove(1);
+        keyboard.buffer_events(&mut queued, false)?;
+        assert!(keyboard.take_changes(&mut queued));
+        while let Some(input) = keyboard.next_buffered(&mut queued, || Ok(false))? {
+            keyboard.transition(&input);
+        }
+        assert!(keyboard.transition(&KeyboardEvent::key(2, KeyCode::KEY_ENTER.0, 1)));
+        assert!(keyboard.held.values().all(|keys| !Session::modifiers_down(keys, false)));
         Ok(())
     }
 

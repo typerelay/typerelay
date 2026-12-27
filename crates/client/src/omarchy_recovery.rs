@@ -3,7 +3,8 @@ use std::{collections::VecDeque, sync::mpsc::{self, Receiver, SyncSender}, threa
 use typerelay_client::desktop::Hyprland;
 use zbus::{blocking::{Connection, Proxy}, proxy::CacheProperties, zvariant::OwnedObjectPath};
 
-const WAIT: Duration = Duration::from_millis(65);
+// The in-process test editor shares CPU time with the relay and the test runner.
+const WAIT: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_millis(65) };
 const MAX_SHORTCUT: i32 = 64;
 
 pub(super) struct Probes(Option<SyncSender<Box<dyn FnOnce() + Send>>>);

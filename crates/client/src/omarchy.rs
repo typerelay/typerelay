@@ -464,8 +464,8 @@ impl Session {
             keyboard.buffer_events(&mut buffered, guard.is_some() && !inserting)?;
             if buffered.len()>4096&&paste.as_ref().is_some_and(|state|state.cursor_remaining.is_some()){if let Some(mut state)=paste.take()&&let Some(reply)=state.reply.take(){let _=reply.send(Err("Text inserted; cursor positioning interrupted by buffered typing. Nothing retried".into()));}template_wait=None;engine.feed(Input::Cancel);target=None;cursor_backlog=true;}else if !cursor_backlog&&buffered.len() > 8192 { bail!("Input backlog exceeded safety limit; stopping"); }
             let keys_down = keyboard.keys_down()?;
-            if keyboard.changed {
-                keyboard.changed = false; *input_generation = input_generation.wrapping_add(1);
+            if keyboard.take_changes(&mut buffered) {
+                *input_generation = input_generation.wrapping_add(1);
                 capture.reset(); engine.feed(Input::Cancel); recovery = Recovery::default(); target = None; source = None; insertion.clear(); usage = None;confirmation=None;
                 if let Some(state) = &mut paste { state.cancelled = true; state.job.cancel(); }
                 template_wait = None;
