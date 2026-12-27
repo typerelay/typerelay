@@ -228,7 +228,7 @@ impl Runtime {
             if replayed>0||!target.focused()? {return Ok(());}
         }
         #[cfg(target_os="macos")]
-        let current=|has_tab|!(confirm_enter||has_tab)||!deferred.cancelled();
+        let current=|_|!deferred.cancelled();
         #[cfg(target_os="windows")]
         let current=|_|!cancelled.load(Ordering::SeqCst);
         #[cfg(target_os="macos")]

@@ -1,5 +1,5 @@
 // Run with an isolated TypeRelay profile and macos-cursor-fixture.swift, from an Accessibility-approved GUI session.
-// --fixtures emits JSON (valid YAML) to import into that profile; otherwise pass the fixture's test directory.
+// --fixtures emits JSON (valid YAML) for the profile. Pass the fixture directory and optionally --corrections.
 import AppKit
 import ApplicationServices
 import CoreGraphics
@@ -16,7 +16,7 @@ if CommandLine.arguments.contains("--fixtures") {
     let matches=Sample.all.map{["trigger":$0.name,"type":"template","replace":$0.before+"{{cursor:here}}"+$0.after]} + [["trigger":"brb","replace":"Be right back."]]
     print(String(data:try! JSONSerialization.data(withJSONObject:["matches":matches],options:[.prettyPrinted,.sortedKeys]),encoding:.utf8)!);exit(0)
 }
-guard CommandLine.arguments.count==2 || CommandLine.arguments.last=="--corrections" else{fatalError("Pass the fixture test directory or --fixtures")}
+guard CommandLine.arguments.count==2 && CommandLine.arguments.last != "--corrections" || CommandLine.arguments.count==3 && CommandLine.arguments.last=="--corrections" else{fatalError("Pass the fixture test directory or --fixtures")}
 let root=URL(fileURLWithPath:CommandLine.arguments[1])
 let options=[kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
 let accessibility=AXIsProcessTrustedWithOptions(options)
@@ -44,14 +44,14 @@ if CommandLine.arguments.last=="--corrections" {
             Thread.sleep(forTimeInterval:0.05)
         }
     }
-    func check(_ name:String,_ keys:[CGKeyCode],_ expected:String="Be right back.",suffix:String="",other:String="KEEP",edit:()->Void={}) {
-        reset("corrections",suffix)
+    func check(_ name:String,_ keys:[CGKeyCode],_ expected:String="Be right back.",suffix:String="",other:String="KEEP",mode:String="corrections",enter:Bool=false,edit:()->Void={}) {
+        reset(mode,suffix)
         let started=Date()
         stroke(53)
         for key in keys {stroke(key)}
         edit()
-        stroke(49)
-        Thread.sleep(forTimeInterval:0.65)
+        stroke(enter ? 36:49)
+        Thread.sleep(forTimeInterval:enter ? 1:0.65)
         let value=state()
         record(name,value["text"] as? String==expected && value["otherText"] as? String==other,started)
     }
@@ -61,11 +61,14 @@ if CommandLine.arguments.last=="--corrections" {
     check("right taps",[41,11,7,11,123,123,117,15,124,124,124])
     check("right taps before suffix",[41,11,11,123,15,124,124,124],"Be right back.TAIL",suffix:"TAIL")
     check("click insert and click end",[41,11,11]){click(2);stroke(15);click(4)}
+    check("click and Enter",[41,11,11],"Be right back.\n",enter:true){click(2);stroke(15);click(4)}
     check("click replace and arrow",[41,11,7,11],"Be right back.TAIL",suffix:"TAIL"){click(2);stroke(117);stroke(15);stroke(124)}
     check("click delete and click end",[41,11,7,15,11]){click(3);stroke(51);click(4)}
     check("click in middle",[41,11,15,11],";b rb"){click(2)}
     check("different field",[41,11,15,11],";brb",other:"KEEP "){click(nil)}
     check("outside shortcut",[41,11,15,11],";brbX Y",suffix:"XY"){click(5)}
+    check("leave and return",[41,11,15,11],";brb "){click(nil);click(4)}
+    check("focus changes during erase",[41,11,11],";brb",mode:"interrupt"){click(2);stroke(15);click(4)}
     exit(results.allSatisfy{($0["passed"] as? Bool)==true} ? 0:1)
 }
 for sample in Sample.all+Array(repeating:Sample.all[0],count:3) {

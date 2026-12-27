@@ -122,15 +122,24 @@ pub fn insert(target:&Target,erase:usize,stroke:Stroke,current:impl Fn()->bool)-
             vec![event(key,true,flags)?,event(key,false,flags)?]
         },
     };
-    if erase>0 && let Some(edit)=&target.correction {
+    let correction=target.correction.as_ref().filter(|_|erase>0);
+    let epoch=Target::input_epoch().load(std::sync::atomic::Ordering::SeqCst);
+    if let Some(edit)=correction {
         ensure!(edit.expected.len()==erase && edit.offset(target,&edit.expected)==Some(erase),"Shortcut or text field changed. Nothing replaced");
     }
+    let ready=||->Result<bool>{
+        let focused=match correction {
+            Some(edit)=>edit.field.focused(target)? && Target::input_epoch().load(std::sync::atomic::Ordering::SeqCst)==epoch,
+            None=>target.focused()?,
+        };
+        Ok(focused && current())
+    };
     for _ in 0..erase {
-        ensure!(current()&&target.focused()?,"Original window or input changed; remaining actions cancelled");
+        ensure!(ready()?,"Original field or input changed. Remaining actions cancelled");
         post(event(KeyCode::DELETE,true,flags)?);
         post(event(KeyCode::DELETE,false,flags)?);
     }
-    ensure!(current()&&target.focused()?,"Original window or input changed; remaining actions cancelled");
+    ensure!(ready()?,"Original field or input changed. Remaining actions cancelled");
     for event in events {post(event);}
     Ok(())
 }

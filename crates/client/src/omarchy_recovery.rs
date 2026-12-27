@@ -138,6 +138,8 @@ impl Recovery {
     }
 
     pub(super) fn click(&mut self, pressed: SystemTime, pending: Option<(&str, usize)>) -> bool {
+        // A second click can hide a trip outside the shortcut before the next keystroke.
+        if self.realign { return false; }
         let Some((expected, _)) = pending else { return false; };
         if let Some(sample) = self.sample.take().and_then(|result| result.try_recv().ok())
             && sample.sampled < pressed && expected.starts_with(&sample.seen) {
