@@ -9,6 +9,7 @@ final class CursorView: NSTextView {
     weak var alternate: NSTextView?
     override func keyDown(with event:NSEvent) {
         if event.keyCode==123 {arrows+=1}
+        if mode=="tab" && event.keyCode==48 {window?.makeFirstResponder(alternate);return}
         super.keyDown(with:event)
         if mode=="interrupt" && event.keyCode==51 {window?.makeFirstResponder(alternate)}
     }
@@ -61,7 +62,9 @@ let timer=Timer.scheduledTimer(withTimeInterval:0.03,repeats:true){_ in
         revision=next;main.mode=command["mode"] as? String ?? "direct";main.string=command["initial"] as? String ?? "";main.setSelectedRange(NSRange(location:command["caret"] as? Int ?? 0,length:0));main.arrows=0;main.writes=0;other.string="KEEP";other.setSelectedRange(NSRange(location:4,length:0));window.makeFirstResponder(main);app.activate(ignoringOtherApps:true)
     }
     var state:[String:Any]=["revision":revision,"pid":ProcessInfo.processInfo.processIdentifier,"text":main.string,"caret":main.selectedRange().location,"length":main.selectedRange().length,"arrows":main.arrows,"writes":main.writes,"otherText":other.string,"otherCaret":other.selectedRange().location]
-    if main.mode=="corrections" || main.mode=="interrupt" {
+    if main.mode=="prompt-switch" && !window.isKeyWindow {window.makeFirstResponder(other)}
+    if ["corrections","interrupt","focus","prompt-switch","tab"].contains(main.mode) {
+        state["otherFocused"]=window.firstResponder===other
         func point(_ view:NSTextView,_ offset:Int)->[CGFloat] {
             let rect=view.firstRect(forCharacterRange:NSRange(location:offset,length:0),actualRange:nil)
             return [rect.minX+1,NSScreen.screens[0].frame.maxY-rect.midY]

@@ -84,6 +84,10 @@ impl Drop for Window { fn drop(&mut self) { unsafe { CFRelease(self.0 as Ref); }
 #[derive(Clone,Debug)]
 pub struct Target { pid:i32, window:Arc<Window>, pub bounds:Option<(i32,i32,u32,u32)>, correction:Option<MouseCorrection> }
 impl Target {
+    fn insertion_focused(&self)->Result<bool> {
+        match &self.correction {Some(edit)=>edit.field.focused(self),None=>self.focused()}
+    }
+    pub fn after_tab(&mut self) {self.correction=None;}
     pub fn input_ready()->&'static std::sync::atomic::AtomicBool {static READY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);&READY}
     pub fn input_epoch()->&'static std::sync::atomic::AtomicU64 {static EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);&EPOCH}
     fn attribute(app:Ref,name:&str)->Result<Ref> { unsafe { let c=CString::new(name)?; let key=CFStringCreateWithCString(std::ptr::null(),c.as_ptr(),0x08000100); let mut value=std::ptr::null(); let result=AXUIElementCopyAttributeValue(app,key,&mut value); CFRelease(key); ensure!(result==0 && !value.is_null(),"Cannot identify original window; allow TypeRelay Accessibility permission"); Ok(value) } }
@@ -122,17 +126,12 @@ pub fn insert(target:&Target,erase:usize,stroke:Stroke,current:impl Fn()->bool)-
             vec![event(key,true,flags)?,event(key,false,flags)?]
         },
     };
-    let correction=target.correction.as_ref().filter(|_|erase>0);
     let epoch=Target::input_epoch().load(std::sync::atomic::Ordering::SeqCst);
-    if let Some(edit)=correction {
+    if erase>0 && let Some(edit)=&target.correction {
         ensure!(edit.expected.len()==erase && edit.offset(target,&edit.expected)==Some(erase),"Shortcut or text field changed. Nothing replaced");
     }
     let ready=||->Result<bool>{
-        let focused=match correction {
-            Some(edit)=>edit.field.focused(target)? && Target::input_epoch().load(std::sync::atomic::Ordering::SeqCst)==epoch,
-            None=>target.focused()?,
-        };
-        Ok(focused && current())
+        Ok(target.insertion_focused()? && (target.correction.is_none() || Target::input_epoch().load(std::sync::atomic::Ordering::SeqCst)==epoch) && current())
     };
     for _ in 0..erase {
         ensure!(ready()?,"Original field or input changed. Remaining actions cancelled");
@@ -184,7 +183,7 @@ impl DeferredInput {
                     event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT,deferred.repeat);
                     event.set_integer_value_field(EventField::KEYBOARD_EVENT_KEYBOARD_TYPE,deferred.keyboard);
                     event.set_location(CGPoint::new(-27469.,0.));
-                    if require_focus&&target.focused().ok()!=Some(true){self.discard();return Ok(replayed);}
+                    if (require_focus||target.correction.is_some()) && target.insertion_focused().ok()!=Some(true){self.discard();return Ok(replayed);}
                     event.post_to_pid(target.pid);
                     replayed+=usize::from(deferred.down);
                     std::thread::sleep(Duration::from_millis(2));

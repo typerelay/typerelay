@@ -160,10 +160,11 @@ impl Runtime {
     fn open(app:&tauri::AppHandle,settings:bool){Self::open_panel(app,settings,false);}
     fn open_panel(app:&tauri::AppHandle,settings:bool,suggestions:bool) {
         let state=app.state::<Runtime>(); if state.busy.load(Ordering::SeqCst) {return;}
-        if state.prompt_hit.lock().unwrap().is_none(){*state.erase.lock().unwrap()=0;*state.confirm_enter.lock().unwrap()=false;}
+        let prompted=state.prompt_hit.lock().unwrap().is_some();
+        if !prompted {*state.erase.lock().unwrap()=0;*state.confirm_enter.lock().unwrap()=false;}
         let Some(window)=app.get_webview_window("panel") else{return;};
         if state.prompting.load(Ordering::SeqCst) && window.is_visible().unwrap_or(false) { let _=window.set_focus(); return; }
-        if !settings&&!window.is_visible().unwrap_or(false) {
+        if !settings && !prompted && !window.is_visible().unwrap_or(false) {
             let captured=platform::Target::capture();
             state.update_capture(platform::Target::for_panel(captured,state.last.lock().unwrap().clone()));
         }
@@ -206,9 +207,9 @@ impl Runtime {
     #[cfg(any(target_os="windows",target_os="macos"))]
     fn expand(app:&tauri::AppHandle,request:platform::ExpansionRequest)->Result<()>{
         #[cfg(target_os="windows")]
-        let platform::ExpansionRequest{target,expansion,released,restore_space,confirm_enter,cancelled}=request;
+        let platform::ExpansionRequest{mut target,expansion,released,restore_space,confirm_enter,cancelled}=request;
         #[cfg(target_os="macos")]
-        let platform::ExpansionRequest{target,expansion,released,deferred,confirm_enter}=request;
+        let platform::ExpansionRequest{mut target,expansion,released,deferred,confirm_enter}=request;
         let release=released.recv_timeout(std::time::Duration::from_secs(2)).context("Release the confirming key before expansion");
         #[cfg(target_os="windows")]
         release?;
@@ -250,7 +251,7 @@ impl Runtime {
                 let prompt_app=app.clone();let main_app=prompt_app.clone();let prompt_target=target.clone();prompt_app.run_on_main_thread(move||{
                 #[cfg(target_os="windows")]
                 if prompt_cancelled.load(Ordering::SeqCst)||prompt_target.focused().ok()!=Some(true){return;}
-                let state=main_app.state::<Runtime>();*state.target.lock().unwrap()=Some(prompt_target);*state.erase.lock().unwrap()=expansion.erase;*state.confirm_enter.lock().unwrap()=confirm_enter;
+                let state=main_app.state::<Runtime>();state.update_capture(Ok(Some(prompt_target)));*state.erase.lock().unwrap()=expansion.erase;*state.confirm_enter.lock().unwrap()=confirm_enter;
                 #[cfg(target_os="macos")]
                 if confirm_enter {*state.deferred.lock().unwrap()=Some(prompt_deferred);}
                 #[cfg(target_os="windows")]
@@ -262,7 +263,7 @@ impl Runtime {
             #[cfg(target_os="macos")]
             {has_tab=steps.contains(&ClipboardStep::Tab);}
             let characters=Panel::usage_characters(&steps,expansion.erase);
-            Self::insert_steps(&directory,&hit,&target,steps,expansion.erase,epoch,&current)?;
+            Self::insert_steps(&directory,&hit,&mut target,steps,expansion.erase,epoch,&current)?;
             if let Some(usage)=&app.state::<Runtime>().usage{let _=usage.try_send((hit,"insert",characters));}
         } else {
             let characters = expansion.text.chars().count().saturating_sub(expansion.erase);
@@ -277,12 +278,16 @@ impl Runtime {
         result
     }
     #[cfg(not(target_os="linux"))]
-    fn insert_steps(directory:&std::path::Path,hit:&Hit,target:&platform::Target,steps:Vec<ClipboardStep>,mut erase:usize,epoch:u64,current:impl Fn(bool)->bool)->Result<()> {
+    fn insert_steps(directory:&std::path::Path,hit:&Hit,target:&mut platform::Target,steps:Vec<ClipboardStep>,mut erase:usize,epoch:u64,current:impl Fn(bool)->bool)->Result<()> {
         let has_tab=steps.contains(&ClipboardStep::Tab);
         let guarded=||current(has_tab)&&(!has_tab||platform::Target::input_epoch().load(Ordering::SeqCst)==epoch);
         for step in steps {
             Panel::content(directory,hit)?;
+            #[cfg(target_os="macos")]
+            let tab=matches!(step,ClipboardStep::Tab);
             platform::insert_step(target,std::mem::take(&mut erase),step,&guarded)?;
+            #[cfg(target_os="macos")]
+            if tab {target.after_tab();}
         }
         Ok(())
     }
@@ -414,6 +419,8 @@ async fn insert(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTr
     let clock=typerelay_client::templates::Templates::clock();
     let insertion_app=app.clone();
     let result=tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        #[cfg(not(target_os="linux"))]
+        let mut target=target;
         #[cfg(target_os="macos")]
         if confirm_enter&&let Some(deferred)=&deferred {deferred.begin();}
         #[cfg(target_os="windows")]
@@ -440,7 +447,7 @@ async fn insert(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTr
         {
             let epoch=platform::Target::input_epoch().load(Ordering::SeqCst);
             let characters=Panel::usage_characters(&steps,erase);
-            Runtime::insert_steps(&directory,&hit,&target,steps,erase,epoch,|_|current())?;
+            Runtime::insert_steps(&directory,&hit,&mut target,steps,erase,epoch,|_|current())?;
             Panel::record_usage(&directory,&hit,"insert","desktop",characters);
         }
         Ok(())})();
