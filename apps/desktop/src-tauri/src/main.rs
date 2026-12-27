@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{json,Value};
 use std::{sync::{Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},path::PathBuf};
 use tauri::{Manager,Emitter};
-use typerelay_client::{clipboard_payload::ClipboardStep,panel::{Panel,PanelSettings,Hit},editor::Paths,database::Database,sync::Sync};
+use typerelay_client::{clipboard_payload::ClipboardStep,panel::{Panel,PanelSettings,Hit,LauncherLists,LauncherMember},editor::Paths,database::Database,sync::Sync};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt;
 #[cfg(not(target_os="linux"))]
@@ -373,9 +373,14 @@ fn initialize(app:tauri::AppHandle)->std::result::Result<Value,String> {
 		Ok(json!({"generation":state.generation.load(Ordering::SeqCst),"config":settings,"keyboards":keyboards,"prompt":state.prompt_hit.lock().unwrap().clone(),"server":typerelay_client::settings::SettingsStore::open(state.root.join("settings.yml")).ok().map(|s|s.settings.sync_url).unwrap_or_default(),"connected":connected,"connection_state":if authenticating{"authenticating"}else if connected{"connected"}else{"disconnected"},"auth_error":*state.auth_error.lock().unwrap(),"theme":Runtime::theme(),"settings":state.settings.load(Ordering::SeqCst),"suggestions":state.suggestions.load(Ordering::SeqCst),"status":state.status_message(),"input_health":Runtime::input_health(),"update":app.state::<update::UpdateState>().value(),"accessibility":accessibility,"input_monitoring":input_monitoring,"notifications":notifications,"empty":empty,"version":app.package_info().version.to_string()}))
 }
 #[tauri::command]
-async fn search(app:tauri::AppHandle,query:String)->std::result::Result<Value,String> {
+async fn search(app:tauri::AppHandle,query:String,members:Option<Vec<LauncherMember>>,offset:Option<u32>)->std::result::Result<Value,String> {
     let directory=app.state::<Runtime>().root.join("snippets");
-    tauri::async_runtime::spawn_blocking(move ||Panel::search(&directory,&query, None).and_then(|hits|Panel::personal_rows(&directory,&hits)).map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move ||Panel::launcher_search(&directory,&query,members.as_deref(),offset.unwrap_or_default()).and_then(|hits|Panel::personal_rows(&directory,&hits)).map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn launcher_lists(app:tauri::AppHandle,value:Option<LauncherLists>)->std::result::Result<LauncherLists,String> {
+    let directory=app.state::<Runtime>().root.join("snippets");
+    tauri::async_runtime::spawn_blocking(move ||Panel::launcher_lists(&directory,value).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?
 }
 #[tauri::command]
 async fn native_ai(app:tauri::AppHandle,request:Value)->std::result::Result<Value,String>{
@@ -759,7 +764,7 @@ fn main() {
     }).on_window_event(|window,event|{ if window.label() != "panel" { return; } match event {
         tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();dismiss(window.app_handle().clone(),None);},
         tauri::WindowEvent::Focused(false)if Runtime::hide_on_focus_loss() && !window.app_handle().state::<Runtime>().busy.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().settings.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().prompting.load(Ordering::SeqCst)=> {dismiss(window.app_handle().clone(),None);},_=>()
-    }}).invoke_handler(tauri::generate_handler![suggestions,initialize,panel_titlebar,native_ai,search,personal_status,personal_abbreviation,insert,copy_snippet,prepare_template,set_prompt_view,set_settings_view,dismiss,notify,sync_now,save_settings,connect,cancel_connect,disconnect,libraries,merge_destinations,merge_library,conflicts,resolve_conflict,recovery,export_recovery,dismiss_recovery,enroll,open_accessibility_settings,open_input_monitoring_settings,open_notification_settings,open_tui,open_web_app]).build(tauri::generate_context!());
+    }}).invoke_handler(tauri::generate_handler![suggestions,initialize,panel_titlebar,native_ai,search,launcher_lists,personal_status,personal_abbreviation,insert,copy_snippet,prepare_template,set_prompt_view,set_settings_view,dismiss,notify,sync_now,save_settings,connect,cancel_connect,disconnect,libraries,merge_destinations,merge_library,conflicts,resolve_conflict,recovery,export_recovery,dismiss_recovery,enroll,open_accessibility_settings,open_input_monitoring_settings,open_notification_settings,open_tui,open_web_app]).build(tauri::generate_context!());
     match result {Ok(app)=>app.run(|handle,event|{#[cfg(target_os="linux")]if matches!(event,tauri::RunEvent::Exit|tauri::RunEvent::ExitRequested{..}){handle.state::<Runtime>().stop_engine();}if matches!(event,tauri::RunEvent::Exit)&&let Some(runtime)=handle.try_state::<Runtime>(){let _=typerelay_client::native_ai::NativeAi::release(&runtime.root);}}),Err(error)=>{eprintln!("TypeRelay panel: {error}");std::process::exit(1);}}
 }
 
