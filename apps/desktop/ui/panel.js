@@ -212,6 +212,7 @@ class Panel {
 		if(!this.more||this.searchTask||this.searching||this.filling||document.querySelector('#search-view').hidden)return;
 		void this.search(this.sequence,true,this.offset);
 	}
+	sameSnippet(row,selected){return row.id===selected.id&&row.library===selected.library;}
 	async search(sequence=this.sequence,refresh=false,offset=0){
 		const loading=this.searching||!refresh||document.querySelector('#search-view').hidden;
 		const keepSelection=refresh&&(this.searchPending||this.aiRequest)?.refresh!==false;
@@ -228,7 +229,9 @@ class Panel {
 				this.aiRequest=job;
 				try{
 					const hits=[];
-					const count=job.refresh&&!job.offset?Math.max(1,Math.ceil(this.rows.length/50))*50:50;
+					const restore=job.refresh&&!job.offset;
+					let count=restore?Math.max(1,Math.ceil(this.rows.length/50))*50:50;
+					let target;
 					let more;
 					do{
 						const limit=Math.min(1000,count-hits.length);
@@ -236,7 +239,19 @@ class Panel {
 						if(this.aiRequest!==job)break;
 						hits.push(...page);
 						more=page.length===limit;
-					}while(more&&hits.length<count);
+						if(!more||!restore)break;
+						if(hits.length<count)continue;
+						const selected=this.rows[this.index];
+						if(!selected||(target===selected?page:hits).some(row=>this.sameSnippet(row,selected)))break;
+						if(target===selected){count+=1000;continue;}
+						const {library,id}=selected;
+						if(job.members&&!job.members.some(([lib,snippet])=>lib===library&&snippet===id))break;
+						// Avoid paging through the whole library for a deleted or revoked selection.
+						const match=await this.invoke('search',{query:job.query,members:[[library,id]],offset:0,limit:1});
+						if(this.aiRequest!==job||!match.length)break;
+						target=selected;
+						count+=50;
+					}while(hits.length<count);
 					if(job.sequence!==this.sequence||this.aiRequest!==job||this.filling||document.querySelector('#search-view').hidden)continue;
 					this.offset=job.offset+hits.length;
 					this.more=more;
@@ -245,9 +260,10 @@ class Panel {
 					const selected=job.refresh?this.rows[this.index]:null;
 					if(!job.refresh)this.list.scrollTop=0;
 					this.rows=[...new Map(hits.map(row=>[row.library+':'+row.id,row])).values()];
-					const index=this.rows.findIndex(row=>row.id===selected?.id&&row.library===selected?.library);
+					const index=selected?this.rows.findIndex(row=>this.sameSnippet(row,selected)):-1;
 					this.index=index>=0?index:job.refresh?Math.max(0,Math.min(this.index,this.rows.length-1)):0;
 					this.render();
+					if(target&&index>=0)this.list.children[index].scrollIntoView({block:'nearest'});
 				}catch(error){
 					if(job.sequence===this.sequence&&this.aiRequest===job){
 						this.searching=false;
@@ -339,7 +355,20 @@ class Panel {
 		selected?.scrollIntoView({block:'nearest'});
 	}
 	async action(action){if(this.busy)return;this.busy=true;try{await action();}catch(error){await this.notify(error,true);}finally{this.busy=false;}}
-	activate(mode){this.action(async()=>{const sequence=this.sequence;const selected=!this.searching&&this.rows[this.index];if(this.searchTask)await this.searchTask;else if(!this.rows.length&&this.query.value)await this.search(sequence);if(sequence===this.sequence&&!this.searching&&this.rows.length)await this.start(selected||this.rows[this.index],mode);});}
+	activate(mode){
+		this.action(async()=>{
+			const sequence=this.sequence;
+			const loading=this.searching;
+			const restoring=loading&&(this.searchPending||this.aiRequest)?.refresh;
+			const selected=this.rows[this.index];
+			if(this.searchTask)await this.searchTask;
+			else if(!this.rows.length&&this.query.value)await this.search(sequence);
+			if(sequence!==this.sequence||this.searching||!this.rows.length)return;
+			const current=this.rows[this.index];
+			if(restoring&&(!selected||!this.sameSnippet(current,selected)||current.revision!==selected.revision||current.fingerprint!==selected.fingerprint))return;
+			await this.start(loading?current:selected||current,mode);
+		});
+	}
 	insert(){this.activate('insert');}
 	copy(){this.activate('copy');}
 	invalidate(){this.openSequence++;this.groups.editor(false);this.sequence++;this.cancelAi();this.settingsEdits.clear();document.querySelector('#settings-view').hidden=true;this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-preview').textContent='';}

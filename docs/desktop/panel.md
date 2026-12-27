@@ -46,7 +46,7 @@ A Template result with text fields opens a fill form. Repeated names share one a
 
 A lost original target leaves the filled draft available for Copy and never redirects insertion into another application. Runtime answers are not synchronized or saved. Rich text and templates require client/server sync protocol 6.
 
-Choose **Copy filled text** to return to your search with the latest snippets and pins. If you opened the form by typing an abbreviation, TypeRelay returns to **All snippets**.
+Choose **Copy filled text** to return to your search. TypeRelay keeps the same snippet selected even if sync moves it to another page. If the snippet changes or disappears during the refresh, TypeRelay cancels any pending insert or copy. If you opened the form by typing an abbreviation, TypeRelay returns to **All snippets**.
 
 For macOS/Windows pilot checks, test a date-only template, repeated and multiline fields, literal answers containing braces, text/Enter/text order, cancellation, a closed original target and clipboard ownership. Builds alone do not mark these platforms runtime-verified.
 

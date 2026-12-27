@@ -1141,6 +1141,62 @@ test('copy reloads changed pin membership before restoring a selection past the 
  }finally{f.dom.window.close();}
 });
 
+for(const boundary of [50,1000])test(`Enter during a template refresh follows the selection past row ${boundary}`,async()=>{
+ const rows=Array.from({length:boundary-1},(_,i)=>Fixture.hit(String(i)));
+ const selected=rows.at(-1);
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,press,document,callbacks,calls}=f;
+  for(let offset=50;offset<boundary;offset+=50){panel.nextPage();await panel.searchTask;}
+  panel.select(rows.length-1);
+  const invoke=panel.invoke;
+  const delayed=Promise.withResolvers();
+  panel.invoke=async(name,args)=>{
+   if(name==='prepare_template'&&args.hit.library===selected.library&&args.hit.id===selected.id)return {fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]};
+   if(name==='search')await delayed.promise;
+   return invoke(name,args);
+  };
+  press('c',{ctrlKey:true});await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(panel.filling,selected);
+  rows[rows.length-1]={...selected};
+  rows.unshift({...selected,library:'other'},Fixture.hit('new'));
+  await callbacks['background-sync']();
+  document.querySelector('#fill-submit').click();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(panel.searching,true);
+  press('Enter');delayed.resolve();await panel.searchTask;await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.some(call=>call.name==='insert'),false);
+  assert.equal(panel.index,boundary);
+  assert.equal(panel.rows[panel.index],rows[boundary]);
+  assert.equal(panel.filling?.library,selected.library);
+  assert.equal(panel.filling?.id,selected.id);
+ }finally{f.dom.window.close();}
+});
+
+for(const [key,change] of [['Enter','removed'],['c','removed'],['Enter','revision'],['c','fingerprint']])test(`queued ${key==='c'?'Ctrl+C':key} stops when the copied template changes (${change})`,async()=>{
+ const rows=[Fixture.hit('template'),{...Fixture.hit('template'),library:'other'},...Array.from({length:100},(_,i)=>Fixture.hit(String(i)))];
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,press,calls}=f;
+  const invoke=panel.invoke;
+  const delayed=Promise.withResolvers();
+  panel.invoke=async(name,args)=>{
+   if(name==='prepare_template'&&args.hit.library==='one'&&args.hit.id==='template')return {fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]};
+   if(name==='search')await delayed.promise;
+   return invoke(name,args);
+  };
+  await panel.start(rows[0],'copy');
+  await panel.commit();
+  if(change==='removed')rows.shift();
+  else rows[0]={...rows[0],[change]:change==='revision'?3:'changed'};
+  press(key,{ctrlKey:key==='c'});delayed.resolve();await panel.searchTask;await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(panel.rows[0],rows[0]);
+  assert.equal(panel.filling,null);
+  assert.equal(panel.rows.length,50);
+  assert.equal(panel.more,true);
+  assert.deepEqual(calls.filter(call=>['insert','copy_snippet'].includes(call.name)).map(call=>call.args.hit.library),['one']);
+ }finally{f.dom.window.close();}
+});
+
 test('Tab is shown in the ordered fill preview and reported when copy omits it',async()=>{
  const f=await Fixture.create();try{
   const original=f.panel.invoke;
