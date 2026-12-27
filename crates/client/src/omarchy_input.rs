@@ -57,6 +57,19 @@ impl Keyboards {
         if !replaying { buffered.extend(self.fetch_events(buffered.is_empty())?); }
         Ok(())
     }
+    pub fn next_buffered(&self, queue: &mut VecDeque<KeyboardEvent>, current: impl FnOnce() -> Result<bool>) -> Result<Option<KeyboardEvent>> {
+        if queue.front().is_some_and(|key| key.event.value() != 0) && !current()? {
+            // Keep releases and only modifiers held across the boundary into fresh input.
+            let mut seen = BTreeSet::new();
+            for key in std::mem::take(queue).into_iter().rev() {
+                if key.event.value() == 2 { continue; }
+                let code = Session::effective_key(key.event.code(), self.caps_control(key.device));
+                let last_modifier_event = Session::MODIFIERS.contains(&KeyCode(code)) && seen.insert((key.device, key.event.code()));
+                if key.event.value() == 0 || last_modifier_event { queue.push_front(key); }
+            }
+        }
+        Ok(queue.pop_front())
+    }
     fn fetch_events(&mut self, repair: bool) -> Result<Vec<KeyboardEvent>> {
         let mut events: Vec<_> = self.pending.drain(..).collect();
         let mut disconnected = vec![];
@@ -127,6 +140,58 @@ mod tests {
     use super::*;
     impl KeyboardEvent { fn key(device:u64,code:u16,value:i32)->Self { Self {device,event:InputEvent::new(EventType::KEY.0,code,value)} } }
     #[test]
+    fn cancelled_replay_keeps_shift_for_fresh_enter_but_discards_completed_taps() -> Result<()> {
+        let mut keyboard = Keyboards::default();
+        let shift = KeyCode::KEY_LEFTSHIFT.0;
+        let enter = KeyCode::KEY_ENTER.0;
+        let mut queued = VecDeque::from([
+            KeyboardEvent::key(1, shift, 1), KeyboardEvent::key(2, shift, 1),
+            KeyboardEvent::key(1, shift, 0), KeyboardEvent::key(2, enter, 1), KeyboardEvent::key(2, enter, 0),
+        ]);
+        keyboard.pending.extend([KeyboardEvent::key(2, enter, 1), KeyboardEvent::key(2, enter, 0), KeyboardEvent::key(2, shift, 0)]);
+        let mut sent = Vec::new();
+        while let Some(input) = keyboard.next_buffered(&mut queued, || Ok(false))? {
+            if keyboard.transition(&input) { sent.push((input.event.code(), input.event.value())); }
+        }
+        keyboard.buffer_events(&mut queued, false)?;
+        for input in queued {
+            if keyboard.transition(&input) { sent.push((input.event.code(), input.event.value())); }
+        }
+        assert_eq!(sent, [(shift, 1), (enter, 1), (enter, 0), (shift, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_modifiers_stay_down_when_replay_stops_between_keyboards() -> Result<()> {
+        let mut keyboard = Keyboards::default();
+        let shift = KeyCode::KEY_LEFTSHIFT.0;
+        assert!(keyboard.transition(&KeyboardEvent::key(1, shift, 1)));
+        let mut queued = VecDeque::from([KeyboardEvent::key(2, shift, 1), KeyboardEvent::key(1, shift, 0)]);
+        while let Some(input) = keyboard.next_buffered(&mut queued, || Ok(false))? {
+            assert!(!keyboard.transition(&input));
+        }
+        assert!(keyboard.transition(&KeyboardEvent::key(2, shift, 0)));
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_typing_stays_in_the_shortcut_field_and_keeps_releases() -> Result<()> {
+        let keyboard = Keyboards::default();
+        let (space, x, enter) = (KeyCode::KEY_SPACE.0, KeyCode::KEY_X.0, KeyCode::KEY_ENTER.0);
+        for change_after in 0..=3 {
+            let mut queue = [(space, 0), (x, 1), (x, 2), (x, 0), (enter, 1), (enter, 0)].map(|(code, value)| KeyboardEvent::key(1, code, value)).into();
+            let mut typed = Vec::new();
+            let mut released = Vec::new();
+            while let Some(input) = keyboard.next_buffered(&mut queue, || Ok(typed.len() < change_after))? {
+                if input.event.value() == 0 { released.push(input.event.code()); } else { typed.push(input.event.code()); }
+            }
+            assert_eq!(typed, [x, x, enter][..change_after]);
+            assert_eq!(released, [space, x, enter]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn focus_loss_drops_buffered_presses_but_preserves_releases_and_fresh_typing() -> Result<()> {
         let mut keyboard = Keyboards::default();
         let key = |code: KeyCode, value| KeyboardEvent::key(1, code.0, value);
@@ -136,7 +201,7 @@ mod tests {
         keyboard.pending.push_back(key(KeyCode::KEY_Y, 1));
         keyboard.buffer_events(&mut buffered, true)?;
         let mut released = vec![];
-        while let Some(input) = recovery::next_buffered(&mut buffered, |key| key.event.value() == 0, || Ok(false))? {
+        while let Some(input) = keyboard.next_buffered(&mut buffered, || Ok(false))? {
             assert_eq!(input.event.value(), 0);
             assert!(keyboard.transition(&input));
             released.push(input.event.code());

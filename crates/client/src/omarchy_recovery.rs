@@ -134,28 +134,28 @@ pub(super) fn next_stroke<T>(queue: &mut VecDeque<T>, current: impl FnOnce(&T) -
     Ok(queue.pop_front())
 }
 
-pub(super) fn next_buffered<T>(queue: &mut VecDeque<T>, release: impl Fn(&T) -> bool, current: impl FnOnce() -> Result<bool>) -> Result<Option<T>> {
-    // Releases must still clear held modifiers and the suppressed trigger.
-    if queue.front().is_some_and(|key| !release(key)) && !current()? { queue.retain(release); }
-    Ok(queue.pop_front())
-}
-
 struct Sample {
     anchor: Anchor,
     seen: String,
     sampled: SystemTime,
 }
 
-fn prefix_sample(target: &str, prefix: char) -> Result<Sample> {
+fn prefix_sample(target: &str, prefix: char, previous: Option<Anchor>) -> Result<Sample> {
     // The virtual key press must reach the app before we inspect its caret.
     thread::sleep(Duration::from_millis(8));
-    let (bus, owner, fields) = Hyprland::focused_text_fields(target)?;
-    ensure!(fields.len() == 1 && owner.starts_with(':'), "Ambiguous focused field");
-    let field = Field { bus, owner, path: fields.into_iter().next().unwrap() };
+    let (field, limit) = if let Some(anchor) = previous {
+        ensure!(anchor.target == target, "Shortcut window changed");
+        // Replay pauses at the prefix. An earlier prefix in the replacement is unrelated.
+        (anchor.field, 1)
+    } else {
+        let (bus, owner, fields) = Hyprland::focused_text_fields(target)?;
+        ensure!(fields.len() == 1 && owner.starts_with(':'), "Ambiguous focused field");
+        (Field { bus, owner, path: fields.into_iter().next().unwrap() }, MAX_SHORTCUT)
+    };
     let text = field.text()?;
     let caret: i32 = text.get_property("CaretOffset")?;
     ensure!(caret > 0, "Caret unavailable");
-    let start = (caret - MAX_SHORTCUT).max(0);
+    let start = (caret - limit).max(0);
     let before: String = text.call("GetText", &(start, caret))?;
     let (start, seen) = locate_prefix(&before, start, caret, prefix).context("Typed prefix not visible")?;
     ensure!(text.get_property::<i32>("CaretOffset")? == caret && text.call::<_, _, i32>("GetNSelections", &())? == 0, "Caret or selection changed");
@@ -181,8 +181,13 @@ pub(super) struct Recovery {
 }
 
 impl Recovery {
-    pub(super) fn start(&mut self, probes: &Probes, target: String, prefix: char) {
-        *self = Self { sample: probes.read(move || prefix_sample(&target, prefix)), ..Self::default() };
+    pub(super) fn start(&mut self, probes: &Probes, target: String, prefix: char, replay: Option<&Proof>) -> bool {
+        let previous = replay.map(|proof| proof.anchor.clone());
+        *self = Self { sample: probes.read(move || prefix_sample(&target, prefix, previous)), ..Self::default() };
+        if replay.is_none() { return true; }
+        // A queued shortcut inherits the field, but needs its own verified prefix position.
+        self.anchor = self.sample.take().and_then(|reply| reply.recv_timeout(WAIT).ok()).map(|sample| sample.anchor);
+        self.anchor.is_some()
     }
 
     pub(super) fn click(&mut self, pressed: SystemTime, pending: Option<(&str, usize)>) -> bool {
@@ -227,17 +232,53 @@ mod tests {
     }
 
     #[test]
-    fn buffered_typing_stays_in_the_shortcut_field_and_keeps_releases() -> Result<()> {
-        for change_after in 0..=3 {
-            let mut queue = VecDeque::from([(' ', 0), ('x', 1), ('x', 2), ('x', 0), ('\n', 1), ('\n', 0)]);
-            let mut typed = String::new();
-            let mut released = String::new();
-            while let Some((key, value)) = next_buffered(&mut queue, |key| key.1 == 0, || Ok(typed.len() < change_after))? {
-                if value == 0 { released.push(key); } else { typed.push(key); }
-            }
-            assert_eq!(typed, &"xx\n"[..change_after]);
-            assert_eq!(released, " x\n");
+    fn queued_shortcut_uses_a_new_range_in_the_original_field() -> Result<()> {
+        use std::{os::unix::net::UnixStream, sync::{Arc, atomic::{AtomicBool, AtomicI32, Ordering::SeqCst}}};
+        use zbus::blocking::connection::Builder;
+
+        struct Accessible(Arc<AtomicBool>);
+        #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+        impl Accessible {
+            fn get_state(&self) -> Vec<u32> { vec![if self.0.load(SeqCst) { (1 << 7) | (1 << 12) | (1 << 24) } else { 0 }, 0] }
+            fn get_role(&self) -> u32 { 79 }
         }
+        struct Text(Arc<AtomicI32>);
+        #[zbus::interface(name = "org.a11y.atspi.Text")]
+        impl Text {
+            #[zbus(property)]
+            fn caret_offset(&self) -> i32 { self.0.load(SeqCst) }
+            #[zbus(name = "GetNSelections")]
+            fn selections(&self) -> i32 { 0 }
+            fn get_text(&self, start: i32, end: i32) -> String { "first;brb"[start as usize..end as usize].into() }
+        }
+
+        let probes = Probes::start();
+        let (server, client) = UnixStream::pair()?;
+        let focus = Arc::new(AtomicBool::new(true));
+        let caret = Arc::new(AtomicI32::new(6));
+        let server = Builder::async_io_unix_stream(server).server(zbus::Guid::generate())?.p2p().serve_at("/editor", Accessible(focus.clone()))?.serve_at("/editor", Text(caret.clone()))?;
+        let server = thread::spawn(move || server.build());
+        let bus = Builder::async_io_unix_stream(client).p2p().build()?;
+        let _server = server.join().unwrap()?;
+        let field = Field { bus, owner: ":1.15".into(), path: OwnedObjectPath::try_from("/editor")? };
+        let previous = Proof { anchor: Anchor { field, target: "window".into(), start: 0 }, expected: String::new(), pending_caret: None };
+        let mut recovery = Recovery::default();
+        assert!(!recovery.start(&probes, "other".into(), ';', Some(&previous)));
+        assert!(recovery.start(&probes, "window".into(), ';', Some(&previous)));
+        caret.store(9, SeqCst);
+        let mut proof = recovery.proof(";brb").expect("queued shortcut lost the original field");
+        assert!(proof.valid(&probes));
+        for _ in 0..4 {
+            assert!(proof.ready(&probes, true));
+            caret.fetch_sub(1, SeqCst);
+        }
+        assert!(proof.ready(&probes, false));
+        caret.store(9, SeqCst);
+        assert!(!recovery.start(&probes, "window".into(), ';', Some(&previous)));
+        focus.store(false, SeqCst);
+        assert!(!proof.ready(&probes, false));
+        assert!(!proof.focused(&probes, Some("window")));
+        assert!(!recovery.start(&probes, "window".into(), ';', Some(&previous)));
         Ok(())
     }
 

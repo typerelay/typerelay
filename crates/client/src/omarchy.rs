@@ -602,10 +602,11 @@ impl Session {
             }
             // Only input queued during this expansion belongs to the original field.
             let mut replay = guard.take();
-            while let Some(input) = recovery::next_buffered(&mut buffered, |key| key.event.value() == 0, || {
+            while let Some(input) = keyboard.next_buffered(&mut buffered, || {
                 let Some(proof) = &replay else { return Ok(true); };
                 progress.fetch_add(1, Ordering::SeqCst);
                 if proof.focused(probes, Self::target()?.as_deref()) && context.poll_change(None, true)? == ContextChange::None { return Ok(true); }
+                replay = None;
                 capture.reset(); engine.feed(Input::Cancel); recovery = Recovery::default(); target = None;
                 Ok(false)
             })? {
@@ -686,7 +687,9 @@ impl Session {
                     if is_prefix && engine.pending().is_some_and(|(text, _)| text.len() == 1) && let Some(destination) = &target {
                         // Bind the field to this exact prefix press before a later mouse event can be recovered.
                         output.emit(&[event])?;
-                        recovery.start(probes, destination.clone(), engine.prefix());
+                        if !recovery.start(probes, destination.clone(), engine.prefix(), replay.as_ref()) {
+                            engine.feed(Input::Cancel); target = None;
+                        }
                         continue;
                     }
                     if matches!(result, FeedResult::Suppress) { suppressed.insert((input.device,code.0));suppressed_navigation=Some((input.device,code.0));pressed.remove(&code.0);continue; }
