@@ -29,7 +29,7 @@ impl std::fmt::Display for Interference {
 
 impl std::error::Error for Interference {}
 
-struct TemplateWait { done: std::sync::mpsc::Receiver<std::result::Result<(),String>>, target:String, started:bool, generation:u64, deadline:Instant, restore_space:bool, recovery: Option<Proof> }
+struct TemplateWait { done: std::sync::mpsc::Receiver<std::result::Result<(),String>>, target:String, started:bool, generation:u64, deadline:Instant, restore_space:bool }
 
 struct PasteState {
     job: PasteJob,
@@ -44,7 +44,6 @@ struct PasteState {
     confirm_enter: bool,
     cursor: Option<typerelay_core::template::Cursor>,
     cursor_remaining: Option<usize>,
-    recovery: Option<Proof>,
 }
 
 struct ContextWatch {
@@ -84,8 +83,9 @@ impl ContextWatch {
         Ok(())
     }
 
-    fn changed(&mut self, expected:Option<&str>) -> Result<bool> {
-        Ok(self.poll_change(expected, false)? != ContextChange::None)
+    fn current(&mut self, target: Option<&str>, guard: &mut Option<Proof>, probes: &Probes) -> Result<bool> {
+        Ok(Session::target()?.as_deref() == target && guard.as_mut().is_none_or(|proof| proof.ready(probes, false))
+            && self.poll_change(target, guard.is_some())? == ContextChange::None)
     }
 
     fn left_held(&self) -> bool { self.pointers.iter().any(|(_, _, held)| *held) }
@@ -303,6 +303,13 @@ impl Session {
         bail!("Unsupported replacement character")
     }
 
+    fn next_stroke(queue: &mut VecDeque<Vec<InputEvent>>, guard: &mut Option<Proof>, probes: &Probes, context: &mut ContextWatch) -> Result<Option<Vec<InputEvent>>> {
+        recovery::next_stroke(queue, |stroke| {
+            let Some(proof) = guard else { return Ok(true); };
+            Ok(proof.ready(probes, stroke[0].code() == KeyCode::KEY_BACKSPACE.0) && context.poll_change(None, true)? == ContextChange::None)
+        })
+    }
+
     fn finish_clipboard_strokes(insertion: &mut VecDeque<Vec<InputEvent>>, sent: bool) -> bool {
         let complete = sent && insertion.is_empty();
         insertion.clear();
@@ -402,13 +409,14 @@ impl Session {
         let mut buffered = VecDeque::new();
         let mut cursor_backlog=false;
         let mut insertion = VecDeque::<Vec<InputEvent>>::new();
+        let mut guard: Option<Proof> = None;
         let mut usage: Option<Expansion> = None;
         let mut last_stroke = Instant::now();
         let mut paste: Option<PasteState> = None;
         let mut last_conflict_check = Instant::now()-Duration::from_secs(2);
         let mut last_health = String::new();
         eprintln!("TypeRelay running: {} snippets; automatic keyboard input; configured prefix + abbreviation + Space or Enter. Ctrl+C stops. No keystrokes are logged.", snapshot.len());
-        while running.load(Ordering::SeqCst) {
+        'relay: while running.load(Ordering::SeqCst) {
             progress.fetch_add(1,Ordering::SeqCst);
             if last_conflict_check.elapsed() >= Duration::from_secs(2) {
                 let devices = Hyprland::query("devices")?;
@@ -426,8 +434,9 @@ impl Session {
                 last_conflict_check = Instant::now();
             }
             let watched_target=paste.as_ref().and_then(|state|state.target.as_deref()).or_else(||template_wait.as_ref().map(|wait|wait.target.as_str())).or_else(||confirmation.as_ref().map(|(target,_)|target.as_str())).or(target.as_deref());
-            let strict = recovery.active() || paste.as_ref().is_some_and(|state| state.recovery.is_some() && !state.started)
-                || template_wait.as_ref().is_some_and(|wait| wait.recovery.is_some() && !wait.started);
+            // Keep one field across queued typing, paste, template steps and the final Enter.
+            if paste.is_none() && template_wait.is_none() && insertion.is_empty() && confirmation.is_none() { guard = None; }
+            let strict = recovery.active() || guard.is_some();
             let change = context.poll_change(watched_target, strict)?;
             if context.pointer_changed { capture.pointer(); }
             if context.window_event && change == ContextChange::None { recovery = Recovery::default(); }
@@ -463,32 +472,33 @@ impl Session {
                 if let Some(state) = &mut paste { state.cancelled = true; state.job.cancel(); }
                 template_wait = None;
             }
-            if paste.is_none() && insertion.is_empty() && pressed.is_empty() && (buffered.is_empty() || template_wait.is_some()) && !Self::modifiers_down(&keys_down, caps_control) && let Ok(request) = panel_requests.try_recv() {
+            if paste.is_none() && insertion.is_empty() && confirmation.is_none() && pressed.is_empty() && (buffered.is_empty() || template_wait.is_some()) && !Self::modifiers_down(&keys_down, caps_control) && let Ok(request) = panel_requests.try_recv() {
                     if template_wait.as_ref().is_none_or(|wait|request.generation==Some(wait.generation)) && Instant::now() < request.deadline && request.generation.is_none_or(|expected| expected == *input_generation) && Self::target()? == Some(request.target.clone()) {
                         capture.reset();engine.feed(Input::Cancel); recovery = Recovery::default(); last_input=Instant::now();
-                        if let Some(wait)=&mut template_wait {wait.deadline=Instant::now()+Duration::from_secs(5);}
+                        if let Some(wait)=&mut template_wait {wait.deadline=Instant::now()+Duration::from_secs(5);} else { guard = None; }
                         match request.step {
-							ClipboardStep::Payload(payload) if !payload.plain.is_empty()||payload.html.is_some()=>{let text=payload.plain.clone();let cursor=payload.cursor.clone();paste=Some(PasteState{job:PasteJob::start_payload(payload, request.completion_deadline),expansion:Expansion{identity:None,template:None,erase:request.erase,text},target:Some(request.target),reply:Some(request.reply),generation:*input_generation,started:false,sent:false,cancelled:false,restore_space:false,confirm_enter:false,cursor,cursor_remaining:None,recovery:template_wait.as_ref().filter(|wait|!wait.started).and_then(|wait| wait.recovery.clone())});}
+							ClipboardStep::Payload(payload) if !payload.plain.is_empty()||payload.html.is_some()=>{let text=payload.plain.clone();let cursor=payload.cursor.clone();paste=Some(PasteState{job:PasteJob::start_payload(payload, request.completion_deadline),expansion:Expansion{identity:None,template:None,erase:request.erase,text},target:Some(request.target),reply:Some(request.reply),generation:*input_generation,started:false,sent:false,cancelled:false,restore_space:false,confirm_enter:false,cursor,cursor_remaining:None});}
                             step => {
-                                if let Some(proof) = template_wait.as_ref().filter(|wait| !wait.started).and_then(|wait| wait.recovery.as_ref())
-                                    && (!proof.valid(probes) || Self::target()?.as_deref() != Some(&request.target) || context.poll_change(Some(&request.target), true)? != ContextChange::None) {
-                                    let _ = request.reply.send(Err("Shortcut field changed; remaining actions cancelled".into()));
-                                    continue;
-                                }
-                                if let Some(wait)=&mut template_wait {wait.started=true;}
-                                for _ in 0..request.erase { output.emit(&Self::stroke(KeyCode::KEY_BACKSPACE,false))?; }
                                 let key = match step {
                                     ClipboardStep::Enter => Some(KeyCode::KEY_ENTER),
                                     ClipboardStep::Tab => Some(KeyCode::KEY_TAB),
                                     ClipboardStep::Payload(_) => None,
                                 };
-                                if let Some(key) = key {
-                                    if Self::target()?.as_deref() != Some(request.target.as_str()) || context.changed(Some(&request.target))? {
-                                        let _=request.reply.send(Err("Original window or input changed; remaining actions cancelled".into()));
-                                        continue;
-                                    }
-                                    output.emit(&Self::stroke(key,false))?;
+                                if let Some(wait) = &mut template_wait { wait.started = true; }
+                                let mut controls = VecDeque::from(vec![Self::stroke(KeyCode::KEY_BACKSPACE, false); request.erase]);
+                                if let Some(key) = key { controls.push_back(Self::stroke(key, false)); }
+                                while !controls.is_empty() {
+                                    let navigating = controls.len() == 1 && key.is_some();
+                                    let changed = navigating && (Self::target()?.as_deref() != Some(&request.target) || context.poll_change(Some(&request.target), guard.is_some())? != ContextChange::None);
+                                    let stroke = if changed || Instant::now() >= request.completion_deadline { None } else { Self::next_stroke(&mut controls, &mut guard, probes, &mut context)? };
+                                    let Some(stroke) = stroke else {
+                                        let _ = request.reply.send(Err("Shortcut field or input changed; remaining actions cancelled".into()));
+                                        continue 'relay;
+                                    };
+                                    output.emit(&stroke)?;
+                                    progress.fetch_add(1, Ordering::SeqCst);
                                 }
+                                if key == Some(KeyCode::KEY_TAB) { guard = None; }
                                 let _=request.reply.send(Ok(*input_generation));
                             }
                         }
@@ -504,23 +514,27 @@ impl Session {
                     // One SYN_REPORT per stroke preserves every press/release without
                     // the old per-character delay that made long snippets scroll slowly.
                     let mut count=0;
-                    while count<remaining.min(16) {
-                        if Self::target()?!=state.target||context.changed(state.target.as_deref())? {*input_generation=input_generation.wrapping_add(1);state.cancelled=true;break;}
+                    while count<remaining.min(if guard.is_some() { 1 } else { 16 }) {
+                        if !context.current(state.target.as_deref(), &mut guard, probes)? {*input_generation=input_generation.wrapping_add(1);state.cancelled=true;break;}
                         output.emit(&Self::stroke(KeyCode::KEY_LEFT,false))?;count+=1;
                     }
                     state.cursor_remaining=Some(remaining-count);last_stroke=Instant::now();last_input=Instant::now();
                     thread::sleep(Duration::from_millis(1));continue;
                 } else {
                 match state.job.progress.try_recv() {
-                    Ok(Ok(Progress::Ready)) if !state.cancelled && !state.job.timed_out() && state.recovery.as_ref().is_none_or(|proof|proof.valid(probes)) && Self::target()? == state.target && context.poll_change(state.target.as_deref(), state.recovery.is_some())? == ContextChange::None => {
+                    Ok(Ok(Progress::Ready)) if !state.cancelled && !state.job.timed_out() && Self::target()? == state.target && context.poll_change(state.target.as_deref(), guard.is_some())? == ContextChange::None => {
                         let active = Hyprland::query("activewindow")?;
                         let terminal = Hyprland::is_terminal(&active);
                         insertion = Self::inject(&state.expansion, Some(terminal))?;
                         if let Some(wait)=&mut template_wait {wait.started=true;}
                         state.started = true;
                     }
-                    Ok(Ok(Progress::Ready)) => { state.cancelled = true; state.job.cancel(); }
-                    Ok(Ok(Progress::Finished)) => { state.sent = Self::finish_clipboard_strokes(&mut insertion, state.sent); if let Some(cursor)=state.cursor.take()&&state.sent&&!state.cancelled {if state.generation!=*input_generation||Self::target()?!=state.target {state.cancelled=true;} else {match Hyprland::position_cursor(state.target.as_deref().unwrap_or_default(),&state.expansion.text,cursor.utf16,cursor_discovery,||Ok(Self::target()?==state.target&&!context.changed(state.target.as_deref())?)) {Ok(true)=>{if std::env::var_os("TYPERELAY_DIAGNOSTIC").is_some(){eprintln!("Cursor positioned directly");}state.cursor_remaining=Some(0);continue;},Ok(false)=>{state.cursor_remaining=Some(cursor.backward_graphemes);continue;},Err(error)=>{eprintln!("Cursor positioning cancelled: {error:#}");state.cancelled=true;}}}} if state.confirm_enter&&state.sent&&!state.cancelled&&state.generation==*input_generation&&Self::target()?==state.target&&!context.changed(state.target.as_deref())? {output.emit(&Self::stroke(KeyCode::KEY_ENTER,false))?;} if state.sent && !state.cancelled && state.reply.is_none() { Self::record_usage(usage_recorder, &state.expansion); } if let Some(reply) = state.reply.take() { let _ = reply.send(if state.sent && !state.cancelled { Ok(state.generation) } else { Err("Insertion cancelled; nothing retried".into()) }); } paste = None; continue; }
+                    Ok(Ok(Progress::Ready)) => {
+                        state.cancelled = true;
+                        state.job.cancel();
+                        if let Some(wait) = &mut template_wait { wait.restore_space = false; }
+                    }
+                    Ok(Ok(Progress::Finished)) => { state.sent = Self::finish_clipboard_strokes(&mut insertion, state.sent); if let Some(cursor)=state.cursor.take()&&state.sent&&!state.cancelled {if state.generation!=*input_generation||Self::target()?!=state.target {state.cancelled=true;} else {match Hyprland::position_cursor(state.target.as_deref().unwrap_or_default(),&state.expansion.text,cursor.utf16,cursor_discovery,||context.current(state.target.as_deref(), &mut guard, probes)) {Ok(true)=>{if std::env::var_os("TYPERELAY_DIAGNOSTIC").is_some(){eprintln!("Cursor positioned directly");}state.cursor_remaining=Some(0);continue;},Ok(false)=>{state.cursor_remaining=Some(cursor.backward_graphemes);continue;},Err(error)=>{eprintln!("Cursor positioning cancelled: {error:#}");state.cancelled=true;}}}} if state.confirm_enter&&state.sent&&!state.cancelled&&state.generation==*input_generation&&context.current(state.target.as_deref(), &mut guard, probes)? {output.emit(&Self::stroke(KeyCode::KEY_ENTER,false))?;} if state.sent && !state.cancelled && state.reply.is_none() { Self::record_usage(usage_recorder, &state.expansion); } if let Some(reply) = state.reply.take() { let _ = reply.send(if state.sent && !state.cancelled { Ok(state.generation) } else { Err("Insertion cancelled; nothing retried".into()) }); } paste = None; continue; }
                     failure @ (Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                         eprintln!("Clipboard paste failed; no automatic retry");
                         if let Some(reply) = &state.reply {
@@ -530,7 +544,7 @@ impl Session {
                             };
                             let _ = reply.send(Err(message));
                         }
-                        if state.restore_space && state.reply.is_none() && !state.started && !state.cancelled && Self::target()? == state.target { for event in Self::stroke(KeyCode::KEY_SPACE, false) { output.emit(&[event])?; } }
+                        if state.restore_space && state.reply.is_none() && !state.started && !state.cancelled && context.current(state.target.as_deref(), &mut guard, probes)? { for event in Self::stroke(KeyCode::KEY_SPACE, false) { output.emit(&[event])?; } }
                         insertion.clear();
                         paste = None;
                         continue;
@@ -554,9 +568,13 @@ impl Session {
             if !insertion.is_empty() {
                 if last_stroke.elapsed() >= Duration::from_millis(2) {
                     if paste.as_ref().is_some_and(|state| state.job.timed_out()) { continue; }
-                    if let Some(stroke) = insertion.pop_front() {
-                        for event in stroke { output.emit(&[event])?; }
-                    }
+                    let Some(stroke) = Self::next_stroke(&mut insertion, &mut guard, probes, &mut context)? else {
+                        usage = None;
+                        confirmation = None;
+                        if let Some(state) = &mut paste { state.cancelled = true; state.job.cancel(); }
+                        continue;
+                    };
+                    for event in stroke { output.emit(&[event])?; }
                     if insertion.is_empty() {
                         if let Some(state) = &mut paste { state.job.pasted(); state.sent = true; }
                         if let Some(expansion) = usage.take() { Self::record_usage(usage_recorder, &expansion); }
@@ -566,12 +584,18 @@ impl Session {
                 thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            if let Some((destination,generation))=confirmation.take() {if generation==*input_generation&&Self::target()?==Some(destination.clone())&&!context.changed(Some(&destination))? {output.emit(&Self::stroke(KeyCode::KEY_ENTER,false))?;}}
+            if let Some((destination,generation))=confirmation.take() {if generation==*input_generation&&context.current(Some(&destination), &mut guard, probes)? {output.emit(&Self::stroke(KeyCode::KEY_ENTER,false))?;}}
             if let Some(wait)=&template_wait {
+                let mut restore = || -> Result<()> {
+                    if wait.restore_space && !wait.started && wait.generation == *input_generation && context.current(Some(&wait.target), &mut guard, probes)? {
+                        output.emit(&Self::stroke(KeyCode::KEY_SPACE, false))?;
+                    }
+                    Ok(())
+                };
                 match wait.done.try_recv() {
-                    Ok(result)=>{if result.is_err()&&wait.restore_space&&!wait.started&&Self::target()?==Some(wait.target.clone()){output.emit(&Self::stroke(KeyCode::KEY_SPACE,false))?;}template_wait=None;},
+                    Ok(result)=>{if result.is_err(){restore()?;}template_wait=None;},
                     Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now()<wait.deadline=>{thread::sleep(Duration::from_millis(1));continue;},
-                    Err(std::sync::mpsc::TryRecvError::Empty)=>{if wait.restore_space&&!wait.started&&Self::target()?==Some(wait.target.clone()){output.emit(&Self::stroke(KeyCode::KEY_SPACE,false))?;}*input_generation=input_generation.wrapping_add(1);template_wait=None;insertion.clear();paste=None;eprintln!("Template insertion timed out; releasing buffered typing");},
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>{restore()?;*input_generation=input_generation.wrapping_add(1);template_wait=None;insertion.clear();paste=None;eprintln!("Template insertion timed out; releasing buffered typing");},
                     Err(std::sync::mpsc::TryRecvError::Disconnected)=>{template_wait=None;}
                 }
             }
@@ -669,27 +693,28 @@ impl Session {
                             capture.reset();let destination = target.clone().unwrap();
                             pressed.remove(&code.0);
                             if !Self::wait_for_forwarded_keys(&mut keyboard, &mut output, &mut buffered, &mut pressed, Instant::now() + Duration::from_secs(3),&capture)? || proof.as_ref().is_some_and(|candidate| !candidate.valid(probes)) || Self::target()? != Some(destination.clone()) || context.poll_change(Some(&destination), proof.is_some())? != ContextChange::None {
-                                if code==KeyCode::KEY_SPACE {output.emit(&[event])?;pressed.insert(code.0);} else {suppressed.insert((input.device,code.0));}
+                                if proof.is_none() && code==KeyCode::KEY_SPACE {output.emit(&[event])?;pressed.insert(code.0);} else {suppressed.insert((input.device,code.0));}
                                 target = None;
                                 continue;
                             }
                             suppressed.insert((input.device,code.0));
+                            guard = proof;
                             if let Some(template) = &expansion.template {
                                 if let Some(identity) = &template.identity {
                                     let hit = typerelay_client::panel::Hit { id: identity.id.clone(), library: identity.library.clone(), revision: identity.revision, fingerprint: identity.fingerprint.clone(), library_name: String::new(), title: template.abbreviation.clone(), abbreviation: template.abbreviation.clone(), preview: String::new() };
                                     let accepted = if template.prompted { typerelay_client::panel_ipc::PanelIpc::prompt(typerelay_client::panel_ipc::Prompt { hit, target: destination, erase: expansion.erase, generation:*input_generation, created_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),confirm_enter:matched_enter }) } else {
                                         let tx=template_tx.clone(); let erase=expansion.erase; let generation=*input_generation; let started=Instant::now();
-											let (done,completion)=std::sync::mpsc::channel();template_wait=Some(TemplateWait{done:completion,target:destination.clone(),started:false,generation,deadline:Instant::now()+Duration::from_secs(5),restore_space:code==KeyCode::KEY_SPACE,recovery:proof});
+											let (done,completion)=std::sync::mpsc::channel();template_wait=Some(TemplateWait{done:completion,target:destination.clone(),started:false,generation,deadline:Instant::now()+Duration::from_secs(5),restore_space:code==KeyCode::KEY_SPACE});
 											std::thread::spawn(move || { let result=(||->Result<()>{ let steps=typerelay_client::panel::Panel::steps_at(&Paths::config_dir()?.join("snippets"),&hit,Default::default(),false,typerelay_client::templates::Templates::clock())?; anyhow::ensure!(started.elapsed()<Duration::from_secs(2),"Template preparation expired");typerelay_client::panel_ipc::PanelIpc::execute(&tx,&hit,&destination,ClipboardStep::with_confirmation(steps,matched_enter),erase,Some(generation)) })().map_err(|error|error.to_string()); if let Err(error)=&result { eprintln!("Template insertion cancelled: {error}"); }let _=done.send(result); }); true
                                     };
                                     if accepted { target=None; break; }
                                 }
                                 eprintln!("Prompted expansion requires the TypeRelay panel; abbreviation left unchanged");
                                 std::thread::spawn(||{let _=std::process::Command::new("notify-send").args(["TypeRelay","Prompted expansion requires the TypeRelay panel. Your abbreviation was left unchanged."]).output();});
-                                if code==KeyCode::KEY_SPACE {output.emit(&Self::stroke(KeyCode::KEY_SPACE,false))?;} target=None; continue;
+                                if code==KeyCode::KEY_SPACE && context.current(target.as_deref(), &mut guard, probes)? {output.emit(&Self::stroke(KeyCode::KEY_SPACE,false))?;} guard=None; target=None; continue;
                             }
                             if expansion.requires_paste() {
-                                paste = Some(PasteState { job: PasteJob::start(expansion.text.clone()), expansion, target: target.clone(), reply: None, generation:*input_generation, started: false, sent: false, cancelled: false, restore_space:code==KeyCode::KEY_SPACE,confirm_enter:matched_enter,cursor:None,cursor_remaining:None,recovery:proof });
+                                paste = Some(PasteState { job: PasteJob::start(expansion.text.clone()), expansion, target: target.clone(), reply: None, generation:*input_generation, started: false, sent: false, cancelled: false, restore_space:code==KeyCode::KEY_SPACE,confirm_enter:matched_enter,cursor:None,cursor_remaining:None });
                             } else {
                                 insertion = Self::inject(&expansion, None)?; usage=Some(expansion);if matched_enter {confirmation=Some((destination,*input_generation));}
                             }

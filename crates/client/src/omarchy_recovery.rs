@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use std::{sync::mpsc::{self, Receiver, SyncSender}, thread, time::{Duration, SystemTime}};
+use std::{collections::VecDeque, sync::mpsc::{self, Receiver, SyncSender}, thread, time::{Duration, Instant, SystemTime}};
 use typerelay_client::desktop::Hyprland;
 use zbus::{blocking::{Connection, Proxy}, proxy::CacheProperties, zvariant::OwnedObjectPath};
 
@@ -77,11 +77,41 @@ impl Anchor {
 pub(super) struct Proof {
     anchor: Anchor,
     expected: String,
+    // uinput completion only acknowledges the kernel, not the editor.
+    pending_caret: Option<i32>,
 }
 
 impl Proof {
     pub(super) fn valid(&self, probes: &Probes) -> bool {
         self.offset(probes) == Some(self.expected.len())
+    }
+
+    pub(super) fn ready(&mut self, probes: &Probes, backspace: bool) -> bool {
+        let proof = self.clone();
+        let deadline = Instant::now() + WAIT;
+        let Some(result) = probes.read(move || {
+            if proof.pending_caret.is_none() && !proof.expected.is_empty() {
+                ensure!(proof.anchor.offset(&proof.expected)? == proof.len(), "Shortcut changed");
+                return Ok(());
+            }
+            let text = proof.anchor.field.text()?;
+            if let Some(expected) = proof.pending_caret {
+                loop {
+                    let caret: i32 = text.get_property("CaretOffset")?;
+                    if caret == expected { break; }
+                    ensure!(caret == expected + 1 && Instant::now() < deadline, "Deletion not confirmed");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                proof.anchor.field.check_focus()?;
+            }
+            Ok(())
+        }) else { return false; };
+        if result.recv_timeout(WAIT).is_err() { return false; }
+        self.pending_caret = if backspace {
+            if self.expected.pop().is_none() { return false; }
+            Some(self.anchor.start + self.expected.len() as i32)
+        } else { None };
+        true
     }
 
     pub(super) fn len(&self) -> usize { self.expected.len() }
@@ -90,6 +120,11 @@ impl Proof {
         let proof = self.clone();
         probes.read(move || proof.anchor.offset(&proof.expected))?.recv_timeout(WAIT).ok()
     }
+}
+
+pub(super) fn next_stroke<T>(queue: &mut VecDeque<T>, current: impl FnOnce(&T) -> Result<bool>) -> Result<Option<T>> {
+    if let Some(stroke) = queue.front() && !current(stroke)? { queue.clear(); }
+    Ok(queue.pop_front())
 }
 
 struct Sample {
@@ -150,7 +185,7 @@ impl Recovery {
     }
 
     pub(super) fn proof(&self, text: &str) -> Option<Proof> {
-        Some(Proof { anchor: self.anchor.clone()?, expected: text.to_owned() })
+        Some(Proof { anchor: self.anchor.clone()?, expected: text.to_owned(), pending_caret: None })
     }
 
     pub(super) fn active(&self) -> bool { self.anchor.is_some() }
@@ -162,6 +197,21 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_change_after_first_backspace_discards_the_remainder() {
+        for suffix in ["replacement\n", "\u{16}\n", "\t", "\n"] {
+            let mut queue: VecDeque<_> = "\u{8}\u{8}\u{8}\u{8}".chars().chain(suffix.chars()).collect();
+            let mut fields = [";brb".to_owned(), "KEEP".to_owned()];
+            let mut focused = 0;
+            while let Some(key) = next_stroke(&mut queue, |_| Ok(focused == 0)).unwrap() {
+                if key == '\u{8}' { fields[focused].pop(); } else { fields[focused].push(key); }
+                focused = 1;
+            }
+            assert_eq!(fields, [";br", "KEEP"]);
+            assert!(queue.is_empty());
+        }
+    }
 
     #[test]
     fn prefix_start_uses_accessible_character_offsets() {
