@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 pub(super) struct KeyboardEvent { pub device: u64, pub event: InputEvent }
 struct Keyboard { name: String, identity: String, caps_control: bool, grabbed: bool, idle_since: Option<Instant>, keys_held: bool, device: Device }
 #[derive(Default)]
-pub(super) struct Keyboards { devices: BTreeMap<u64, Keyboard>, held: BTreeMap<u64, BTreeSet<u16>>, next: u64, changed: bool, pub unavailable: Vec<serde_json::Value>, pub pending: VecDeque<KeyboardEvent> }
+pub(super) struct Keyboards { devices: BTreeMap<u64, Keyboard>, held: BTreeMap<u64, BTreeSet<u16>>, next: u64, pub changed: bool, pub unavailable: Vec<serde_json::Value>, pub pending: VecDeque<KeyboardEvent> }
 impl Keyboards {
     pub fn reconcile(&mut self, requested: &str, compositor: &serde_json::Value, devices: &[(String,PathBuf,String)]) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -51,12 +51,6 @@ impl Keyboards {
         self.devices.remove(&id);
         if let Some(keys) = self.held.get(&id) { for code in keys { self.pending.push_back(KeyboardEvent { device:id, event:InputEvent::new(EventType::KEY.0,*code,0) }); } }
         self.changed = true;
-    }
-    pub fn take_changes(&mut self, buffered: &mut VecDeque<KeyboardEvent>) -> bool {
-        if !std::mem::take(&mut self.changed) { return false; }
-        // A disconnected keyboard cannot release a press that is still queued.
-        buffered.retain(|input| input.event.value() == 0 || self.devices.contains_key(&input.device));
-        true
     }
     pub fn buffer_events(&mut self, buffered: &mut VecDeque<KeyboardEvent>, replaying: bool) -> Result<()> {
         // Leave fresh input for the next read, outside the completed expansion's field check.
@@ -122,11 +116,13 @@ impl Keyboards {
         let keys = self.held.entry(event.device).or_default();
         match event.event.value() { 1 => { keys.insert(code); !before }, 0 => { let owned=keys.remove(&code); owned && !self.held.values().any(|keys| keys.contains(&code)) }, 2 => keys.contains(&code), _ => false }
     }
-    pub fn keys_down(&mut self) -> Result<BTreeSet<u16>> {
+    pub fn keys_down(&mut self, buffered: &mut VecDeque<KeyboardEvent>) -> Result<BTreeSet<u16>> {
         let mut held = BTreeSet::new();
         let mut disconnected=vec![];
         for (id,keyboard) in &self.devices { if !keyboard.grabbed { continue; } match keyboard.device.get_key_state() { Ok(keys)=>held.extend(keys.iter().map(|key|key.0)), Err(_)=>disconnected.push(*id) } }
         for id in disconnected { self.remove(id); }
+        // A device can disconnect while we wait for a forwarded key to be released.
+        if self.changed { buffered.retain(|input| input.event.value() == 0 || self.devices.contains_key(&input.device)); }
         Ok(held)
     }
     pub fn caps_control(&self, id: u64) -> bool { self.devices.get(&id).is_some_and(|keyboard| keyboard.caps_control) }
@@ -175,7 +171,8 @@ mod tests {
         assert!(keyboard.transition(&KeyboardEvent::key(1, KeyCode::KEY_LEFTCTRL.0, 1)));
         keyboard.remove(1);
         keyboard.buffer_events(&mut queued, false)?;
-        assert!(keyboard.take_changes(&mut queued));
+        keyboard.keys_down(&mut queued)?;
+        assert!(keyboard.changed);
         while let Some(input) = keyboard.next_buffered(&mut queued, || Ok(false))? {
             keyboard.transition(&input);
         }
