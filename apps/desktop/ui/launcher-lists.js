@@ -1,0 +1,191 @@
+export class LauncherLists {
+	constructor(panel) {
+		this.panel=panel;
+		this.data={pins:[],lists:[]};
+		this.tab=0;
+		this.version=0;
+		this.pinTask=Promise.resolve();
+		this.tabs=document.querySelector('#list-tabs');
+		this.name=document.querySelector('#list-name');
+		this.tabs.onclick=event=>{
+			const button=event.target.closest('button');
+			if(button)this.switchTo([...this.tabs.children].indexOf(button));
+		};
+		this.tabs.onkeydown=event=>{
+			if(!['ArrowLeft','ArrowRight'].includes(event.key))return;
+			event.preventDefault();
+			this.cycle(event.key==='ArrowRight'?1:-1);
+			this.tabs.children[this.tab].focus();
+		};
+		document.querySelector('#new-list').onclick=()=>this.edit(-1);
+		document.querySelector('#edit-list').onclick=()=>this.edit(this.tab-2);
+		document.querySelector('#cancel-list').onclick=()=>this.finish(this.tab);
+		document.querySelector('#list-editor').onsubmit=event=>{event.preventDefault();void this.save();};
+		document.querySelector('#delete-list').onclick=()=>this.remove();
+		this.name.oninput=()=>this.name.setCustomValidity('');
+	}
+	get members(){
+		if(this.draft||!this.tab)return null;
+		return this.tab===1?this.data.pins:this.data.lists[this.tab-2].members;
+	}
+	async load(){
+		if(this.saving)return;
+		const version=++this.version;
+		try{
+			const data=await this.panel.invoke('launcher_lists');
+			if(version!==this.version)return;
+			const before=this.members;
+			this.data=data;
+			this.ready=true;
+			this.renderTabs();
+			if(JSON.stringify(before)!==JSON.stringify(this.members)&&!document.querySelector('#search-view').hidden)await this.panel.search(++this.panel.sequence,true);
+			else if(!this.draft)this.panel.rows.forEach((row,i)=>this.row(this.panel.list.children[i],row));
+		}catch(error){if(version===this.version)await this.panel.notify(error,true);}
+	}
+	renderTabs(){
+		const {pins,lists}=this.data;
+		this.pinned=new Set(pins.map(pair=>JSON.stringify(pair)));
+		document.querySelector('#pin-count').textContent=pins.length;
+		while(this.tabs.children.length>lists.length+2)this.tabs.lastElementChild.remove();
+		lists.forEach(({name},i)=>{
+			if(!this.tabs.children[i+2])this.tabs.append(document.querySelector('#list-tab').content.cloneNode(true));
+			const button=this.tabs.children[i+2];
+			button.textContent=button.title=name;
+		});
+		if(this.tab>=this.tabs.children.length)this.tab=0;
+		for(const [i,button] of [...this.tabs.children].entries()){
+			button.setAttribute('aria-selected',String(this.tab===i));
+			button.tabIndex=this.tab===i?0:-1;
+		}
+		document.querySelector('#new-list').disabled=!this.ready;
+		document.querySelector('#edit-list').hidden=this.tab<2;
+		document.querySelector('#snippet-panel').setAttribute('aria-label',this.draft?'Choose snippets':this.tabs.children[this.tab].textContent);
+		this.tabs.children[this.tab].scrollIntoView({block:'nearest',inline:'nearest'});
+	}
+	cycle(direction){
+		const count=this.tabs.children.length;
+		this.switchTo((this.tab+direction+count)%count);
+	}
+	switchTo(index){
+		this.tab=index;
+		this.renderTabs();
+		this.panel.list.scrollTop=0;
+		this.panel.index=0;
+		this.panel.query.focus({preventScroll:true});
+		void this.panel.search(++this.panel.sequence);
+	}
+	row(node,row){
+		const pair=[row.library,row.id];
+		const key=JSON.stringify(pair);
+		const pin=node.querySelector('.result-pin');
+		const member=node.querySelector('.result-member');
+		const title=row.title||row.abbreviation||'Untitled snippet';
+		const pinned=this.pinned?.has(key);
+		pin.hidden=!!this.draft;
+		member.hidden=!this.draft;
+		if(this.draft){
+			member.setAttribute('aria-label',title+' · '+row.library_name);
+			member.checked=this.draft.members.has(key);
+			member.onchange=()=>{
+				if(member.checked)this.draft.members.set(key,pair);
+				else this.draft.members.delete(key);
+				this.updateCount();
+			};
+			return;
+		}
+		pin.disabled=!this.ready||pin.hasAttribute('aria-busy');
+		pin.setAttribute('aria-pressed',String(!!pinned));
+		pin.title=pinned?'Unpin snippet':'Pin snippet';
+		pin.setAttribute('aria-label',(pinned?'Unpin ':'Pin ')+title);
+		pin.onclick=()=>{
+			pin.disabled=true;
+			pin.setAttribute('aria-busy','true');
+			this.panel.query.focus({preventScroll:true});
+			// Each write replaces the saved set, so build it after the previous pin finishes.
+			this.pinTask=this.pinTask.then(async()=>{
+				const pins=this.data.pins.filter(item=>JSON.stringify(item)!==key);
+				if(!pinned)pins.push(pair);
+				const saved=await this.write({...this.data,pins},pin);
+				pin.removeAttribute('aria-busy');
+				if(!saved)return;
+				if(this.tab===1&&!this.draft)void this.panel.search(++this.panel.sequence,true);
+				else{
+					const index=this.panel.rows.findIndex(item=>item.library===row.library&&item.id===row.id);
+					if(index>=0)this.row(this.panel.list.children[index],this.panel.rows[index]);
+				}
+			});
+			return this.pinTask;
+		};
+	}
+	edit(index){
+		if(!this.ready||this.saving)return;
+		const item=this.data.lists[index];
+		this.draft={index,query:this.panel.query.value,members:new Map(item?.members.map(pair=>[JSON.stringify(pair),pair]))};
+		this.name.value=item?.name||'';
+		this.name.setCustomValidity('');
+		document.querySelector('#save-list').textContent=item?'Save changes':'Create list';
+		document.querySelector('#delete-list').hidden=!item;
+		this.panel.query.value='';
+		this.updateCount();
+		this.editor(true);
+		this.switchTo(this.tab);
+		this.name.focus();
+	}
+	updateCount(){
+		document.querySelector('#list-count').textContent=this.draft.members.size+' selected';
+	}
+	editor(visible){
+		document.querySelector('#list-editor').hidden=!visible;
+		document.querySelector('#list-actions').hidden=!visible;
+		document.querySelector('#search-actions').hidden=visible;
+		document.querySelector('#list-bar').hidden=visible;
+		document.querySelector('#open-settings').hidden=visible;
+		document.querySelector('#query-label').classList.toggle('visually-hidden',!visible);
+		document.querySelector('#window-title').textContent=visible?(this.draft.index<0?'New list':'Edit list'):'TypeRelay';
+		if(!visible)this.draft=null;
+	}
+	finish(tab){
+		if(!this.draft||this.saving)return;
+		this.panel.query.value=this.draft.query;
+		this.editor(false);
+		this.switchTo(tab);
+	}
+	async write(value,button){
+		if(this.saving)return false;
+		this.version++;
+		this.saving=true;
+		button.disabled=true;
+		try{
+			this.data=await this.panel.invoke('launcher_lists',{value});
+			this.renderTabs();
+			return true;
+		}catch(error){
+			await this.panel.notify(error,true);
+			return false;
+		}finally{
+			this.saving=false;
+			button.disabled=false;
+		}
+	}
+	async save(){
+		const draft=this.draft;
+		const name=this.name.value.trim();
+		const lists=[...this.data.lists];
+		const lower=name.toLowerCase();
+		if(!name||['all snippets','pinned'].includes(lower)||lists.some((item,i)=>i!==draft.index&&item.name.toLowerCase()===lower)){
+			this.name.setCustomValidity(name?'Choose a different list name.':'Enter a list name.');
+			this.name.reportValidity();
+			return;
+		}
+		const index=draft.index<0?lists.length:draft.index;
+		lists[index]={name,members:[...draft.members.values()]};
+		if(await this.write({...this.data,lists},document.querySelector('#save-list'))&&draft===this.draft)this.finish(index+2);
+	}
+	async remove(){
+		const draft=this.draft;
+		const result=await Swal.fire({title:'Delete this list?',text:'Your snippets will stay in their libraries.',showCancelButton:true,confirmButtonText:'Delete list',reverseButtons:true,heightAuto:false});
+		if(!result.isConfirmed||draft!==this.draft)return;
+		const lists=this.data.lists.filter((item,i)=>i!==draft.index);
+		if(await this.write({...this.data,lists},document.querySelector('#delete-list'))&&draft===this.draft)this.finish(0);
+	}
+}

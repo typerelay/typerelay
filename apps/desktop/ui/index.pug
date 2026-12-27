@@ -20,19 +20,38 @@ html(lang="en")
 				button#close.icon-button(type="button" aria-label="Close TypeRelay") ×
 			p#input-health.settings-description(role="status" aria-live="polite" hidden)
 			section#search-view
+				form#list-editor(hidden)
+					label(for="list-name") List name
+					input#list-name.form-control-sm(required maxlength="48" autocomplete="off")
+					span#list-count(aria-live="polite")
 				.search-field
-					label.visually-hidden(for="query") Search snippets
+					label#query-label.visually-hidden(for="query") Search snippets
 					input#query(type="search" autocomplete="off" spellcheck="false" aria-controls="results")
 					button#clear-search.icon-button(type="button" hidden aria-label="Clear search" title="Clear search") ×
+				#list-bar
+					#list-tabs(role="tablist" aria-label="Snippet lists")
+						button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="true") All snippets
+						button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="false") Pinned
+							span#pin-count 0
+					button#edit-list.icon-button(type="button" hidden title="Edit list" aria-label="Edit list")
+						svg(viewBox="0 0 24 24" aria-hidden="true")
+							path(d="M15 5l4 4M4 16L17 3a2 2 0 0 1 3 3L7 19l-4 1z")
+					button#new-list.icon-button(type="button" title="New list" aria-label="New list" disabled) +
+					#list-shortcuts
+						span.keycap Ctrl
+						span.keycap [
+						span.keycap ]
+						span Switch tabs
 				#empty-state(hidden)
 					p Hey there, you have no snippets yet. Connect to your server to sync, create your first snippet in the TypeRelay web app, or use TypeRelay TUI.
 					.empty-actions
 						button#empty-sync.link-button(type="button") Sync snippets
 						button#empty-web.link-button(type="button") TypeRelay web app
 						button#empty-tui.link-button(type="button") TypeRelay TUI
-				p#hint Type an abbreviation or part of a snippet.
-				ul#results(role="listbox" aria-label="Snippets")
-				footer
+				#snippet-panel(role="tabpanel" aria-label="All snippets")
+					p#hint(role="status")
+					ul#results(role="grid" aria-label="Snippets")
+				footer#search-actions
 					span
 						span.keycap ↑↓
 						span Select
@@ -41,6 +60,11 @@ html(lang="en")
 						span.keycap esc
 						span Close
 					button#copy.secondary(type="button" disabled aria-keyshortcuts="Control+C Meta+C" title="Copy highlighted snippet") Copy
+				footer#list-actions(hidden)
+					button#cancel-list(type="button") Cancel
+					.action-group
+						button#delete-list(type="button" hidden) Delete list
+						button#save-list.primary(type="submit" form="list-editor") Create list
 			section#fill-view(hidden)
 				form#fill-form
 					h2 Fill template
@@ -220,14 +244,22 @@ html(lang="en")
 						button.about-link(type="button" data-about-url="https://mailtwine.com")
 							strong Mailtwine
 							span.about-arrow(aria-hidden="true") ↗
+		template#list-tab
+			button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="false")
 		template#result-template
-			li(role="option" aria-selected="false")
-				.row
-					strong.result-title
-					span.result-library
-				code.result-abbreviation
-				pre.result-preview
-				small.result-personal-status
+			li(role="row" aria-selected="false")
+				.result-text(role="gridcell")
+					.row
+						strong.result-title
+						code.result-abbreviation
+						span.result-library
+					pre.result-preview
+					small.result-personal-status
+				.result-control(role="gridcell")
+					button.result-pin.icon-button(type="button")
+						svg(viewBox="0 0 24 24" aria-hidden="true")
+							path(d="m14.4 3.3 6.3 6.3a1.3 1.3 0 0 1-1.8 1.8l-.6-.6-4.5 5.5v2.9a.8.8 0 0 1-1.36.56l-8.2-8.2a.8.8 0 0 1 .56-1.36h2.9l5.5-4.5-.6-.6a1.3 1.3 0 0 1 1.8-1.8ZM8.2 15.8l-5.7 5.7")
+					input.result-member(type="checkbox" hidden)
 		template#library-template
 			div.library-row
 				label.check

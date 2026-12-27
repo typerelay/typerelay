@@ -54,3 +54,32 @@ button.server-advanced { display: inline-flex; align-items: center; gap: .45rem;
 #connect-form [hidden] { display: none; }
 
 #login-actions .connect-heading { margin: 0; padding-bottom: .75rem; }
+
+#snippet-panel{display:flex;flex-direction:column;flex:1;min-height:0}
+#list-bar,#list-tabs,#list-shortcuts,#list-editor,#results li,.result-control{display:flex;align-items:center}
+#list-bar{gap:.45rem;margin:.5rem 0 .12rem}
+#list-tabs{overflow-x:auto;scrollbar-width:thin;gap:.1rem;padding:.18rem;background:color-mix(in srgb,var(--foreground) 8%,transparent);border-radius:.55rem}
+#list-tabs button{flex:none;min-width:0;max-width:13rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:none;border:0;box-shadow:none;font-size:.88rem;color:var(--secondary)}
+#list-tabs button[aria-selected=true]{background:var(--surface-strong);box-shadow:0 .06rem .18rem var(--border);color:var(--foreground);font-weight:600}
+#list-tabs button:focus-visible{outline-offset:-.12rem}
+#pin-count{display:inline-block;margin-left:.4rem;min-width:1.2rem;border-radius:1rem;color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,transparent);font-size:.78rem;padding:.06rem .28rem}
+#list-shortcuts{margin-left:auto;gap:.2rem;white-space:nowrap;font-size:.8rem;color:var(--secondary)}
+#list-shortcuts span:last-child{margin-left:.2rem}
+#list-bar .icon-button{flex:none;font-size:1.35rem}
+#list-editor{gap:.7rem;margin-bottom:.45rem;white-space:nowrap}
+#list-name{min-width:0}
+#list-count{font-size:.82rem;color:var(--secondary)}
+#list-editor:not([hidden])+.search-field{display:flex;align-items:center;gap:.65rem;white-space:nowrap}
+#list-editor:not([hidden])+.search-field input{min-width:0}
+#results li{gap:.65rem;padding:.68rem .45rem .68rem .8rem}
+.result-text{flex:1;min-width:0}
+.result-title,.result-abbreviation{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.result-library{margin-left:auto}
+.result-preview{overflow-wrap:anywhere;margin-bottom:0}
+.result-pin.icon-button{display:grid;place-items:center;width:2.35rem;height:2.35rem}
+.result-pin svg,#edit-list svg{height:1.23rem;width:1.23rem;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round;fill:none}
+.result-pin[aria-pressed=true],.result-pin:hover{color:var(--accent)}
+.result-pin[aria-pressed=true] svg{fill:currentColor}
+.result-member{height:1.2rem;width:1.2rem;margin:0 .6rem;cursor:pointer;accent-color:var(--accent)}
+body[data-os=linux] #list-tabs{border-radius:0}
+@media(max-width:36rem){#list-shortcuts{display:none}}

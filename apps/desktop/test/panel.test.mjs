@@ -12,15 +12,241 @@ class Fixture {
   const style=dom.window.document.createElement('style');style.textContent=await readFile('ui/panel.css','utf8');dom.window.document.head.append(style);
   dom.window.HTMLElement.prototype.scrollIntoView=()=>{};
 	  dom.window.Swal={fire:async()=>({isConfirmed:true})};
-  dom.window.__TAURI__={core:{invoke:async(name,args)=>{calls.push({name,args});if(name==='initialize')return{config:{shortcut:'Ctrl+Shift+Semicolon',launch_at_login:false},theme:{os:'linux'},settings:false,accessibility:false,input_monitoring:false,empty:false,version:'1.2.0'};if(name==='search')return new Promise(resolve=>pending.push({query:args.query,resolve}));if(name==='native_ai')return{model:null,models:[{id:'small',name:'Small',bytes:1000000,publisher:'test',license:'apache-2.0',recommended:true,installed:false,downloaded:0}],download:null};if(name==='libraries'||name==='conflicts'||name==='recovery')return[];if(name==='prepare_template')return{fields:[],steps:[{kind:'text',text:'Literal'}],text:'Literal',enter_actions:0,template:{text:'Literal',variables:{}}};return null;}},event:{listen:(name,callback)=>{callbacks[name]=callback;}}};
+  dom.window.__TAURI__={core:{invoke:async(name,args)=>{calls.push({name,args});if(name==='initialize')return{config:{shortcut:'Ctrl+Shift+Semicolon',launch_at_login:false},theme:{os:'linux'},settings:false,accessibility:false,input_monitoring:false,empty:false,version:'1.2.0'};if(name==='launcher_lists')return args.value||{pins:[],lists:[]};if(name==='search'&&!args.query)return [];if(name==='search')return new Promise(resolve=>pending.push({query:args.query,resolve}));if(name==='native_ai')return{model:null,models:[{id:'small',name:'Small',bytes:1000000,publisher:'test',license:'apache-2.0',recommended:true,installed:false,downloaded:0}],download:null};if(name==='libraries'||name==='conflicts'||name==='recovery')return[];if(name==='prepare_template')return{fields:[],steps:[{kind:'text',text:'Literal'}],text:'Literal',enter_actions:0,template:{text:'Literal',variables:{}}};return null;}},event:{listen:(name,callback)=>{callbacks[name]=callback;}}};
   dom.window.eval((await readFile('ui/suggestions.js','utf8')).replace('export class Suggestions','window.Suggestions = class Suggestions'));
   dom.window.eval((await readFile('../server/public/server-region.js','utf8')).replace('export const','const').replace('export class ServerRegion','window.ServerRegion = class ServerRegion'));
-  dom.window.eval((await readFile('ui/panel.js','utf8')).replace("import { ServerRegion } from './server-region.js';",'').replace("import { Suggestions } from './suggestions.js';",'').replace("import { AiClient } from './ai.js';",'').replace('new Panel();','window.panel = new Panel();'));
+  dom.window.eval((await readFile('ui/launcher-lists.js','utf8')).replace('export class LauncherLists','window.LauncherLists = class LauncherLists'));
+  dom.window.eval((await readFile('ui/panel.js','utf8')).replace("import { ServerRegion } from './server-region.js';",'').replace("import { Suggestions } from './suggestions.js';",'').replace("import { LauncherLists } from './launcher-lists.js';",'').replace('new Panel();','window.panel = new Panel();'));
   await new Promise(resolve=>setTimeout(resolve,0));
   return {dom,panel:dom.window.panel,calls,pending,callbacks,timers};
  }
  static hit(id){return{id,library:'one',revision:2,library_name:'Personal',title:'Title '+id,abbreviation:id,preview:'<b>literal</b>\n\tCode'};}
+ static async launcher(rows,lists=[]){
+  const f=await Fixture.create();
+  const invoke=f.panel.invoke;
+  let saved={pins:[],lists};
+  f.panel.invoke=async(name,args={})=>{
+   if(name==='launcher_lists'){
+    if(args.value)saved=structuredClone(args.value);
+    return structuredClone(saved);
+   }
+   if(name!=='search')return invoke(name,args);
+   const {query,members,offset}=args;
+   return rows.filter(row=>row.title.includes(query)&&(!members||members.some(([library,id])=>id===row.id&&row.library===library))).slice(offset,offset+50);
+  };
+  await f.panel.open({generation:1,theme:{os:'macos'}});
+  await f.panel.searchTask;
+  f.document=f.dom.window.document;
+  f.press=(key,options={})=>f.panel.query.dispatchEvent(new f.dom.window.KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...options}));
+  return f;
+ }
 }
+
+test('blank search browses readable snippets and pins without inserting, even with duplicate IDs in other libraries',async()=>{
+ const hit=Fixture.hit('hello');
+ const f=await Fixture.launcher([hit,{...hit,library:'two'}]);
+ try{
+  const {panel,document,press}=f;
+  assert.equal(panel.rows.length,2);
+  const first=panel.list.firstElementChild;
+  panel.list.children[1].querySelector('.result-pin').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(document.querySelector('#pin-count').textContent,'1');
+  assert.equal(panel.list.firstElementChild,first);
+  assert.equal(first.querySelector('.result-pin').getAttribute('aria-pressed'),'false');
+  assert.equal(panel.list.children[1].querySelector('.result-pin').getAttribute('aria-pressed'),'true');
+  await panel.open({generation:2,theme:{os:'linux'}});
+  await panel.searchTask;
+  assert.equal(press(']',{ctrlKey:true}),false);
+  await panel.searchTask;
+  assert.deepEqual(Array.from(panel.rows,row=>row.library),['two']);
+  panel.list.firstElementChild.querySelector('.result-pin').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(panel.rows.length,0);
+  assert.equal(document.querySelector('#copy').disabled,true);
+  assert.match(document.querySelector('#hint').textContent,/pin next to a snippet/);
+  assert.equal(f.calls.some(call=>['insert','prepare_template','copy_snippet'].includes(call.name)),false);
+ }finally{f.dom.window.close();}
+});
+
+test('brackets wrap all tabs and keep search, focus and the latest response',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('hello'),Fixture.hit('other')],[{name:'One',members:[['one','hello']]},{name:'Two',members:[['one','other']]}]);
+ try{
+  const {panel,document,press}=f;
+  panel.query.value='hello';
+  const ctrl={ctrlKey:true};
+  for(const options of [{},{metaKey:true},{...ctrl,altKey:true},{...ctrl,shiftKey:true},{...ctrl,isComposing:true}])assert.equal(press('[',options),true);
+  assert.equal(panel.groups.tab,0);
+  assert.equal(press('[',ctrl),false);
+  await panel.searchTask;
+  assert.equal(panel.groups.tab,3);
+  assert.equal(panel.rows.length,0);
+  press('[',ctrl);await panel.searchTask;
+  assert.equal(panel.rows[0].id,'hello');
+  assert.equal(document.activeElement,panel.query);
+  assert.equal(panel.query.value,'hello');
+  let release;
+  const invoke=panel.invoke;
+  panel.invoke=(name,args)=>name==='search'&&args.members?new Promise(resolve=>{release=resolve;}):invoke(name,args);
+  press(']',ctrl);press(']',ctrl);
+  release([Fixture.hit('old')]);await panel.searchTask;
+  assert.equal(panel.groups.tab,0);
+  assert.equal(panel.rows[0].id,'hello');
+  await panel.settings(true);assert.equal(press(']',ctrl),true);
+  assert.equal(panel.groups.tab,0);
+ }finally{f.dom.window.close();}
+});
+
+test('list editor retains checked snippets across searches, rejects duplicate names and only deletes the list',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('hello'),Fixture.hit('other')]);
+ try{
+  const {panel,document,press}=f;
+  const click=selector=>document.querySelector(selector).click();
+  click('#new-list');await panel.searchTask;
+  panel.groups.name.value='  Work  ';
+  click('.result-member');
+  panel.query.value='other';await panel.search(++panel.sequence);
+  press('Enter');assert.equal(document.querySelector('#list-count').textContent,'2 selected');
+  assert.equal(press(']',{ctrlKey:true}),true);
+  click('#save-list');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(panel.groups.tab,2);
+  assert.equal(panel.groups.data.lists[0].name,'Work');
+  assert.equal(panel.rows.length,2);
+  click('#new-list');await panel.searchTask;
+  for(const name of ['work','Pinned','All snippets','  ']){
+   panel.groups.name.value=name;panel.groups.name.oninput();await panel.groups.save();
+   assert.equal(panel.groups.name.validity.customError,true);
+  }
+  press('Escape');await panel.searchTask;
+  click('#edit-list');await panel.searchTask;
+  panel.groups.name.value='Team';
+  click('.result-member');
+  await panel.groups.save();await panel.searchTask;
+  assert.equal(panel.groups.tabs.lastElementChild.textContent,'Team');
+  assert.deepEqual(Array.from(panel.rows,row=>row.id),['other']);
+  click('#edit-list');await panel.searchTask;
+  f.dom.window.Swal.fire=async()=>({isConfirmed:false});
+  await panel.groups.remove();assert.ok(panel.groups.draft);
+  f.dom.window.Swal.fire=async()=>({isConfirmed:true});
+  await panel.groups.remove();await panel.searchTask;
+  assert.equal(panel.groups.data.lists.length,0);assert.equal(panel.rows.length,2);
+  assert.equal(f.calls.some(call=>['insert','dismiss','copy_snippet'].includes(call.name)),false);
+ }finally{f.dom.window.close();}
+});
+
+test('browse pages preserve selection and ignore a page from a different tab',async()=>{
+ const f=await Fixture.launcher(Array.from({length:105},(_,i)=>Fixture.hit(String(i))));
+ try{
+  const {panel,press}=f;
+  assert.equal(panel.rows.length,50);
+  const node=panel.list.children[48];
+  panel.select(48);await panel.searchTask;
+  assert.equal(panel.list.children[48],node);
+  assert.equal(panel.index,48);assert.equal(panel.rows.length,100);
+  await panel.refreshAfterSync();assert.equal(panel.rows.length,100);
+  let release;
+  const invoke=panel.invoke;
+  panel.invoke=(name,args)=>name==='search'&&args.offset===100?new Promise(resolve=>{release=resolve;}):invoke(name,args);
+  panel.select(99);press(']',{ctrlKey:true});release([Fixture.hit('stale')]);await panel.searchTask;
+  assert.equal(panel.rows.length,0);
+ }finally{f.dom.window.close();}
+});
+
+test('new ranked queries select the top hit instead of retaining the browse selection',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('aaa'),Fixture.hit('abc')]);
+ try{
+  f.panel.list.scrollTop=54;
+  const invoke=f.panel.invoke;
+  f.panel.invoke=(name,args)=>name==='search'?Promise.resolve([Fixture.hit('abc'),Fixture.hit('aaa')]):invoke(name,args);
+  f.panel.query.value='abc';f.panel.query.dispatchEvent(new f.dom.window.Event('input'));
+  f.press('Enter');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.calls.find(call=>call.name==='insert').args.hit.id,'abc');
+  assert.equal(f.panel.list.scrollTop,0);
+ }finally{f.dom.window.close();}
+});
+
+test('Enter never checks a hidden editor result while the next search is pending',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('aaa'),Fixture.hit('abc')]);
+ try{
+  f.document.querySelector('#new-list').click();await f.panel.searchTask;
+  f.panel.query.value='abc';
+  const pending=f.panel.search(++f.panel.sequence);
+  f.press('Enter');await pending;
+  assert.equal(f.panel.groups.draft.members.size,0);
+  f.press('Enter');
+  assert.deepEqual([...f.panel.groups.draft.members.values()].map(pair=>pair[1]),['abc']);
+ }finally{f.dom.window.close();}
+});
+
+test('switching to Pinned before preferences arrive refreshes the visible list',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one'),Fixture.hit('two')]);
+ try{
+  const invoke=f.panel.invoke;
+  const delayed=Promise.withResolvers();
+  f.panel.invoke=(name,args)=>name==='launcher_lists'?delayed.promise:invoke(name,args);
+  const loading=f.panel.groups.load();
+  f.press(']',{ctrlKey:true});await f.panel.searchTask;
+  assert.equal(f.panel.rows.length,0);
+  delayed.resolve({pins:[['one','two']],lists:[]});await loading;
+  assert.equal(f.panel.rows[0].id,'two');assert.equal(f.panel.rows.length,1);
+  assert.equal(f.document.querySelector('#pin-count').textContent,'1');
+ }finally{f.dom.window.close();}
+});
+
+test('rapid pin clicks store each membership and keep the search focused',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one'),Fixture.hit('two')]);
+ try{
+  const {panel,document}=f;
+  const buttons=document.querySelectorAll('.result-pin');
+  buttons[0].click();buttons[1].click();
+  await panel.groups.pinTask;
+  assert.equal(document.activeElement,panel.query);
+  assert.equal(document.querySelector('#pin-count').textContent,'2');
+  assert.deepEqual(Array.from(panel.groups.data.pins,item=>item[1]),['one','two']);
+  assert.ok([...buttons].every(button=>!button.disabled&&button.getAttribute('aria-pressed')==='true'));
+ }finally{f.dom.window.close();}
+});
+
+test('a delayed pin updates the current row after switching away and back',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one')]);
+ try{
+  const {panel,document,press}=f;
+  const invoke=panel.invoke;
+  const delayed=Promise.withResolvers();
+  panel.invoke=async(name,args)=>{
+   if(name==='launcher_lists'&&args.value)await delayed.promise;
+   return invoke(name,args);
+  };
+  const pin=document.querySelector('.result-pin');
+  pin.click();
+  press(']',{ctrlKey:true});await panel.searchTask;
+  press('[',{ctrlKey:true});await panel.searchTask;
+  const current=document.querySelector('.result-pin');
+  assert.notEqual(current,pin);
+  delayed.resolve();await panel.groups.pinTask;
+  assert.equal(current.getAttribute('aria-pressed'),'true');
+  current.click();await panel.groups.pinTask;
+  assert.equal(document.querySelector('#pin-count').textContent,'0');
+ }finally{f.dom.window.close();}
+});
+
+test('failed pin and list writes preserve results and checked drafts',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one')]);
+ try{
+  const {panel,document}=f;
+  const invoke=panel.invoke;
+  panel.invoke=async(name,args)=>{if(name==='launcher_lists'&&args.value)throw Error('Disk full');return invoke(name,args);};
+  const pin=document.querySelector('.result-pin');
+  await pin.onclick();
+  assert.equal(pin.disabled,false);assert.equal(pin.getAttribute('aria-pressed'),'false');
+  document.querySelector('#new-list').click();await panel.searchTask;
+  panel.groups.name.value='Work';document.querySelector('.result-member').click();
+  await panel.groups.save();
+  assert.equal(panel.groups.draft.members.size,1);assert.equal(panel.groups.data.lists.length,0);
+  assert.equal(document.querySelector('#save-list').disabled,false);
+  assert.equal(panel.lastStatus,'Disk full');
+ }finally{f.dom.window.close();}
+});
 
 test('only a confirmed Omarchy title bar replaces the panel close button',async()=>{
  const f=await Fixture.create();
@@ -72,7 +298,7 @@ test('combined search updates retain matching nodes, selection, focus and scroll
  const f=await Fixture.create();try{
   f.panel.aiStatus={model:'small'};f.panel.query.value='describe a reply';f.panel.rows=[Fixture.hit('one'),Fixture.hit('two')];f.panel.index=1;f.panel.render();f.panel.query.focus();f.panel.list.scrollTop=25;
   const node=f.panel.list.children[1];const sequence=f.panel.sequence;let finish;f.panel.invoke=async(name,args)=>{if(name==='search')return new Promise(resolve=>{finish=resolve;});throw Error('No section loader or unrelated command allowed');};
-  const task=f.panel.search(sequence);finish([Fixture.hit('two'),Fixture.hit('three')]);await task;
+  const task=f.panel.search(sequence,true);finish([Fixture.hit('two'),Fixture.hit('three')]);await task;
   assert.equal(f.panel.rows[f.panel.index].id,'two');assert.equal(f.panel.list.children[0],node);assert.equal(f.dom.window.document.activeElement,f.panel.query);assert.equal(f.panel.list.scrollTop,25);
   const stale=f.panel.search(sequence);f.panel.sequence++;finish([Fixture.hit('stale')]);await stale;assert.equal(f.panel.rows[0].id,'two');
  }finally{f.dom.window.close();}
@@ -83,7 +309,7 @@ test('search runs immediately, coalesces typing and publishes only the latest li
   f.panel.query.value='first';const task=f.panel.search(f.panel.sequence);assert.equal(f.pending.length,1);assert.equal(f.dom.window.document.querySelector('#hint').textContent,'Searching…');
   f.panel.query.value='second';f.panel.query.dispatchEvent(new f.dom.window.Event('input'));f.panel.query.value='latest';f.panel.query.dispatchEvent(new f.dom.window.Event('input'));assert.equal(f.pending.length,1);
   f.pending[0].resolve([Fixture.hit('stale')]);await new Promise(resolve=>setTimeout(resolve,0));assert.equal(f.pending.length,2);assert.equal(f.pending[1].query,'latest');assert.equal(f.panel.rows.length,0);
-  f.pending[1].resolve([Fixture.hit('latest')]);await task;assert.equal(f.panel.rows[0].id,'latest');assert.equal(f.panel.searching,false);assert.equal(f.calls.some(call=>call.args?.request?.op==='search'),false);assert.equal(f.calls.filter(call=>call.name==='search').length,2);
+  f.pending[1].resolve([Fixture.hit('latest')]);await task;assert.equal(f.panel.rows[0].id,'latest');assert.equal(f.panel.searching,false);assert.equal(f.calls.some(call=>call.args?.request?.op==='search'),false);assert.equal(f.calls.filter(call=>call.name==='search'&&call.args.query).length,2);
  }finally{f.dom.window.close();}
 });
 
@@ -194,7 +420,7 @@ test('search has no magnifier, reserved left icon space or title bar shortcut ba
 
 test('search results have no abbreviation editor and Clear keeps focus',async()=>{
  const f=await Fixture.create();try{
-  f.panel.rows=[{...Fixture.hit('one'),can_personal:true}];f.panel.query.value='meeting';f.panel.render();assert.equal(f.dom.window.document.querySelector('.result-personal,#personal-view'),null);assert.equal(f.dom.window.document.querySelector('.result-library').tagName,'SPAN');f.dom.window.document.querySelector('#clear-search').click();assert.equal(f.panel.query.value,'');assert.equal(f.dom.window.document.activeElement,f.panel.query);assert.equal(f.panel.rows.length,0);
+  f.panel.rows=[{...Fixture.hit('one'),can_personal:true}];f.panel.query.value='meeting';f.panel.render();assert.equal(f.dom.window.document.querySelector('.result-personal,#personal-view'),null);assert.equal(f.dom.window.document.querySelector('.result-library').tagName,'SPAN');f.dom.window.document.querySelector('#clear-search').click();assert.equal(f.panel.query.value,'');assert.equal(f.dom.window.document.activeElement,f.panel.query);await f.panel.searchTask;assert.equal(f.panel.rows.length,0);
  }finally{f.dom.window.close();}
 });
 test('Enter activates the focused search button',async()=>{
@@ -462,7 +688,7 @@ for(const os of ['macos','windows','linux'])test(`${os} native sync events updat
    f.callbacks['sync-notice']({payload:{message,running:false,visible:true}});
    assert.equal(button.disabled,false);assert.equal(button.textContent,'Sync now');
   }
-  assert.ok(f.calls.slice(before).every(call=>['libraries','conflicts','recovery'].includes(call.name)));assert.equal(server.value,'https://example.test');assert.equal(f.dom.window.document.activeElement,f.panel.query);
+  assert.ok(f.calls.slice(before).every(call=>['libraries','conflicts','recovery','launcher_lists','search'].includes(call.name)));assert.equal(server.value,'https://example.test');assert.equal(f.dom.window.document.activeElement,f.panel.query);
   f.callbacks['sync-notice']({payload:{message:'Sync successful',running:false,visible:false}});
  }finally{f.dom.window.close();}
 });
