@@ -73,6 +73,7 @@ class PrefixSmoke(desktop.Smoke):
                 actual = output.read_text()
                 assert actual == "Be right back.Be right back.,brb Be right back.xCorrect fish.Correct fish.Correct fish.Correct fish.Z", repr(actual)
                 print("PASS: prefix reload, overlapping keys, caret correction with extra Right and following text", flush=True)
+                self.check_terminal_corrections(directory / "terminal.txt")
             finally:
                 if client and client.poll() is None:
                     client.send_signal(signal.SIGINT)
@@ -89,8 +90,30 @@ class PrefixSmoke(desktop.Smoke):
                 if original:
                     self.command("hyprctl", "eval", 'hl.dispatch(hl.dsp.focus({window = ' + json.dumps("address:" + original) + '}))')
 
-    def type_keys(self, identity, text):
-        subprocess.run([str(self.root / "target/debug/examples/send_keys"), text, identity], check=True, timeout=10)
+    def check_terminal_corrections(self, output):
+        title = f"TypeRelay Prefix Terminal Test {os.getpid()}"
+        self.start("foot", "--title=" + title, sys.executable, str(self.root / "scripts/desktop-smoke.py"), "--fixture", "terminal", "--output", str(output))
+        identity = self.focus(title)
+        active = json.loads(self.command("hyprctl", "-j", "activewindow"))
+        assert active["title"] == title, "Disposable terminal lost focus"
+        left, right = "\x1c", "\x1d"
+        replace = ";efish" + left * 4 + "\b" + "s" + right * 6 + " "
+        cases = [
+            ("insert inside shorthand", "A ;fish" + left * 4 + "s" + right * 4 + " ", "A Correct fish."),
+            ("delete inside shorthand", ";esfish" + left * 6 + "\x7f" + right * 5 + " ", "Correct fish."),
+            ("replace with two extra Right taps at the terminal end", replace, "Correct fish."),
+            ("replace with two extra Right taps before adjacent text", "Z" + left + replace, "Correct fish.Z"),
+        ]
+        expected = ""
+        for label, keys, suffix in cases:
+            self.type_keys(identity, keys, active["address"])
+            expected += suffix
+            actual = output.read_text()
+            assert actual == expected, f"{label}: expected {expected!r}, got {actual!r}"
+        print("PASS: terminal shorthand insertion, deletion, replacement, and extra Right taps", flush=True)
+
+    def type_keys(self, identity, text, *address):
+        subprocess.run([str(self.root / "target/debug/examples/send_keys"), text, identity, *address], check=True, timeout=10)
         time.sleep(0.2)
 
 

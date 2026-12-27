@@ -115,6 +115,7 @@ class Smoke:
         import tty
         state = termios.tcgetattr(sys.stdin)
         text = ""
+        caret = 0
         in_paste = False
         escape = ""
         try:
@@ -133,13 +134,29 @@ class Smoke:
                     elif escape == "\x1b[201~":
                         in_paste = False
                         escape = ""
+                    elif escape == "\x1b[D":
+                        caret = max(0, caret - 1)
+                        escape = ""
+                    elif escape == "\x1b[C":
+                        caret = min(len(text), caret + 1)
+                        escape = ""
+                    elif escape == "\x1b[3~":
+                        text = text[:caret] + text[caret + 1:]
+                        output.write_text(text)
+                        escape = ""
                     elif len(escape) > 6:
                         raise AssertionError("Unexpected terminal escape sequence")
                     continue
                 if character in ("\r", "\n"):
                     assert in_paste, "Expansion sent an Enter key outside bracketed paste"
                     character = "\n"
-                text = text[:-1] if character in ("\x7f", "\x08") else text + character
+                if character in ("\x7f", "\x08"):
+                    if caret:
+                        text = text[:caret - 1] + text[caret:]
+                        caret -= 1
+                else:
+                    text = text[:caret] + character + text[caret:]
+                    caret += 1
                 output.write_text(text)
         finally:
             sys.stdout.write("\x1b[?2004l")
