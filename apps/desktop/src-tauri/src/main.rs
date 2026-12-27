@@ -193,6 +193,7 @@ impl Runtime {
                                 commands.push_str(&format!("hl.dispatch(hl.dsp.window.resize({{window={selector},x=640,y=480}}));"));
                                 if let Some((x,y,w,h))=app.state::<Runtime>().target.lock().unwrap().as_ref().and_then(|target|target.bounds) { commands.push_str(&format!("hl.dispatch(hl.dsp.window.move({{window={selector},x={},y={}}}));",x+(w as i32-640)/2,y+(h as i32-480)/2)); }
                                 let _=std::process::Command::new("hyprctl").args(["eval",&commands]).output();
+                                let _=app.emit("panel-placed",generation);
                                 if let Ok(registration)=Registration::panel(address) { *app.state::<Runtime>().registration.lock().unwrap()=Some(registration); }
                             }
                             break;
@@ -290,6 +291,20 @@ impl Runtime {
         #[cfg(target_os="linux")]
         { app.state::<Runtime>().registration.lock().unwrap().take(); }
     }
+    #[cfg(target_os="linux")]
+    fn omarchy_titlebar(query:impl Fn(&str)->Result<Value>)->Result<bool> {
+        let window=query("activewindow")?;
+        if window["pid"]!=std::process::id() || window["floating"]!=true || window["fullscreen"]==2 { return Ok(false); }
+        // Hyprbar stays attached even when Omarchy hides it on a tiled or untagged window.
+        let tagged=|name:&str|window["tags"].as_array().is_some_and(|tags|tags.iter().filter_map(Value::as_str).any(|tag|tag.trim_end_matches('*')==name));
+        if !tagged("omarchy-titlebar") || tagged("pip") { return Ok(false); }
+        let address=window["address"].as_str().context("Missing panel address")?;
+        Ok(query("getoption plugin:hyprbars:enabled")?["bool"]==true
+            && query("getoption plugin:hyprbars:workspace_tag")?["str"]=="omarchy-titlebar"
+            && query("getoption plugin:hyprbars:bar_height")?["int"].as_i64().is_some_and(|height|height>0)
+            && query(&format!("getprop address:{address} decorate"))?["decorate"]==true
+            && query(&format!("decorations address:{address}"))?.as_array().is_some_and(|rows|rows.iter().any(|row|row["decorationName"]=="Hyprbar")))
+    }
     fn theme()->Value {
         let result=json!({"os":std::env::consts::OS});
         #[cfg(target_os="linux")]
@@ -321,6 +336,13 @@ impl Runtime {
         }
         Ok(())
     }
+}
+#[tauri::command]
+async fn panel_titlebar()->bool {
+    #[cfg(target_os="linux")]
+    { tauri::async_runtime::spawn_blocking(|| Runtime::omarchy_titlebar(typerelay_client::desktop::Hyprland::query).unwrap_or(false)).await.unwrap_or(false) }
+    #[cfg(not(target_os="linux"))]
+    { false }
 }
 #[tauri::command]
 fn initialize(app:tauri::AppHandle)->std::result::Result<Value,String> {
@@ -730,12 +752,34 @@ fn main() {
     }).on_window_event(|window,event|{ if window.label() != "panel" { return; } match event {
         tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();dismiss(window.app_handle().clone(),None);},
         tauri::WindowEvent::Focused(false)if Runtime::hide_on_focus_loss() && !window.app_handle().state::<Runtime>().busy.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().settings.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().prompting.load(Ordering::SeqCst)=> {dismiss(window.app_handle().clone(),None);},_=>()
-    }}).invoke_handler(tauri::generate_handler![suggestions,initialize,native_ai,search,personal_status,personal_abbreviation,insert,copy_snippet,prepare_template,set_prompt_view,set_settings_view,dismiss,notify,sync_now,save_settings,connect,cancel_connect,disconnect,libraries,merge_destinations,merge_library,conflicts,resolve_conflict,recovery,export_recovery,dismiss_recovery,enroll,open_accessibility_settings,open_input_monitoring_settings,open_notification_settings,open_tui,open_web_app]).build(tauri::generate_context!());
+    }}).invoke_handler(tauri::generate_handler![suggestions,initialize,panel_titlebar,native_ai,search,personal_status,personal_abbreviation,insert,copy_snippet,prepare_template,set_prompt_view,set_settings_view,dismiss,notify,sync_now,save_settings,connect,cancel_connect,disconnect,libraries,merge_destinations,merge_library,conflicts,resolve_conflict,recovery,export_recovery,dismiss_recovery,enroll,open_accessibility_settings,open_input_monitoring_settings,open_notification_settings,open_tui,open_web_app]).build(tauri::generate_context!());
     match result {Ok(app)=>app.run(|handle,event|{#[cfg(target_os="linux")]if matches!(event,tauri::RunEvent::Exit|tauri::RunEvent::ExitRequested{..}){handle.state::<Runtime>().stop_engine();}if matches!(event,tauri::RunEvent::Exit)&&let Some(runtime)=handle.try_state::<Runtime>(){let _=typerelay_client::native_ai::NativeAi::release(&runtime.root);}}),Err(error)=>{eprintln!("TypeRelay panel: {error}");std::process::exit(1);}}
 }
 
 #[cfg(all(test,target_os="linux"))]
 mod tests {
+    #[test]
+    fn omarchy_titlebar_requires_the_floating_tagged_panel_and_an_enabled_bar() {
+        use serde_json::json;
+        let mut window=json!({"pid":std::process::id(),"address":"0x123","floating":true,"fullscreen":0,"tags":["omarchy-titlebar*"]});
+        let visible=|window:&serde_json::Value,enabled:bool|super::Runtime::omarchy_titlebar(|command|Ok(match command {
+            "activewindow"=>window.clone(),
+            "getoption plugin:hyprbars:enabled"=>json!({"bool":enabled}),
+            "getoption plugin:hyprbars:workspace_tag"=>json!({"str":"omarchy-titlebar"}),
+            "getoption plugin:hyprbars:bar_height"=>json!({"int":30}),
+            "getprop address:0x123 decorate"=>json!({"decorate":true}),
+            "decorations address:0x123"=>json!([{"decorationName":"Hyprbar"}]),
+            _=>panic!("unexpected titlebar query {command}"),
+        })).unwrap();
+        assert!(visible(&window,true));
+        assert!(!visible(&window,false));
+        for (key,value) in [("floating",json!(false)),("fullscreen",json!(2)),("pid",json!(0)),("tags",json!([])),("tags",json!(["omarchy-titlebar","pip*"]))] {
+            let original=window[key].take();
+            window[key]=value;
+            assert!(!visible(&window,true));
+            window[key]=original;
+        }
+    }
     #[test]
     fn busy_linux_setup_leaves_the_engine_running() {
         let runtime=super::Runtime::default();

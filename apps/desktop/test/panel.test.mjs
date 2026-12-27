@@ -22,6 +22,42 @@ class Fixture {
  static hit(id){return{id,library:'one',revision:2,library_name:'Personal',title:'Title '+id,abbreviation:id,preview:'<b>literal</b>\n\tCode'};}
 }
 
+test('only a confirmed Omarchy title bar replaces the panel close button',async()=>{
+ const f=await Fixture.create();
+ try{
+  const {panel,callbacks,dom}=f;
+  const close=dom.window.document.querySelector('#close');
+  const settings=dom.window.document.querySelector('#open-settings');
+  const invoke=panel.invoke;
+  let check=async()=>true;
+  panel.invoke=(name,args)=>name==='panel_titlebar'?check():invoke(name,args);
+  dom.window.clearTimeout(panel.titlebarTimer);
+  let tick;
+  dom.window.setTimeout=callback=>(tick=callback);
+  await panel.open({generation:1,theme:{os:'linux'}});
+  assert.equal(close.hidden,false);
+  await tick();
+  assert.equal(close.hidden,true);
+  assert.equal(dom.window.getComputedStyle(settings).display!=='none',true);
+  check=async()=>false;
+  dom.window.dispatchEvent(new dom.window.Event('resize'));
+  await tick();
+  assert.equal(close.hidden,false);
+  let finish;
+  check=()=>new Promise(resolve=>{finish=resolve;});
+  callbacks['panel-placed']({payload:1});
+  const previous=tick();
+  await panel.open({generation:2,theme:{os:'linux'}});
+  finish(true);await previous;
+  assert.equal(close.hidden,false);
+  check=async()=>{throw new Error('Compositor unavailable');};
+  await tick();
+  assert.equal(close.hidden,false);
+  close.click();
+  assert.equal(f.calls.at(-1).name,'dismiss');
+ }finally{f.dom.window.close();}
+});
+
 test('native AI uses one input and never exposes remote authoring or provider controls',async()=>{
  const f=await Fixture.create();try{
   const document=f.dom.window.document;
@@ -638,6 +674,34 @@ test('desktop conflict review renders both records and submits an edited merge i
   await f.panel.resolveConflict(row,row.querySelector('.conflict-form button[type="submit"]'));
   assert.match(f.calls.findLast(call=>call.name==='notify').args.message,/Conflict resolved.*Sync again/);
   const call=f.calls.findLast(call=>call.name==='resolve_conflict');assert.equal(call.args.baseLibrary,'library-one');assert.equal(call.args.baseRevision,6);assert.equal(call.args.choice,'merged');assert.equal(call.args.value.content.text,'Merged');assert.equal(section.querySelector('[data-id="conflict-one"]'),null);assert.equal(section.hidden,true);
+ }finally{f.dom.window.close();}
+});
+
+test('populated Sync settings keep separate scroll areas and the sync action outside the lists',async()=>{
+ const f=await Fixture.create();try{
+  const {document,getComputedStyle}=f.dom.window;
+  await f.panel.settings(true);f.panel.settingsPage('sync');
+  const records={
+   libraries:Array.from({length:10},(_,i)=>({id:'library-'+i,name:'Library '+i,synced:true,snippets:1})),
+   conflicts:[{_id:'conflict-one'}],
+   recovery:Array.from({length:10},(_,i)=>({id:'recovered-'+i,data:null})),
+  };
+  const original=f.panel.invoke;f.panel.invoke=async(name,args)=>records[name]??original(name,args);
+  await Promise.all([f.panel.refreshLibraries(),f.panel.refreshConflicts()]);
+  const page=document.querySelector('#settings-sync');const sync=page.querySelector('#sync');
+  assert.ok(sync);
+  assert.equal(getComputedStyle(page).overflowY,'auto');
+  assert.equal(getComputedStyle(page.querySelector('#sync-libraries-card')).minHeight,'min-content');
+  for(const [id,count] of [['local-libraries',10],['sync-conflicts',1],['sync-recovery',10]]){
+   const list=page.querySelector('#'+id);const style=getComputedStyle(list);
+   assert.equal(list.children.length,count);
+   assert.equal(list.closest('[hidden]'),null);
+   assert.equal(getComputedStyle(list.parentElement).minHeight,'min-content');
+   assert.equal(style.contain,'size');
+   assert.equal(style.overflowY,'auto');
+   assert.ok(parseFloat(style.minHeight)>0,id+' allows a visible scroll area');
+   assert.ok(!list.contains(sync));
+  }
  }finally{f.dom.window.close();}
 });
 
