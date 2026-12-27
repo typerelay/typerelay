@@ -3,7 +3,7 @@ import nodemailer from 'nodemailer';
 import { AdminSettings } from './admin_settings.js';
 import { AccountAccess } from './account_access.js';
 import { scopes } from '../api/catalog.js';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { mongoose, User, Account, Member, Ticket, Device, Integration, IntegrationToken, OAuthClient, Passkey } from '../model/index.js';
 import { Fault, Support } from './support.js';
 import { Security } from './security.js';
@@ -281,11 +281,17 @@ export class Auth {
 		return url.href;
 	}
 	static async exchange(body) {
-		const access = Support.token();
+		const accessLifetime = 900;
+		const retryable = body.grant_type === 'refresh_token' && body.client_id === 'typerelay-desktop' && body.refresh_request_id !== undefined;
+		const refreshToken = body.grant_type === 'refresh_token' ? Support.text(body.refresh_token, 256) : null;
+		if (retryable) Support.assert(refreshToken === body.refresh_token && typeof body.refresh_request_id === 'string' && /^[a-f0-9]{64}$/.test(body.refresh_request_id), 'Invalid refresh request');
+		// Reconstruct a lost desktop response without storing either token or the retry ID.
+		const token = purpose => retryable ? createHmac('sha256', process.env.JWT_SECRET).update(JSON.stringify(['typerelay-desktop-refresh-v1', purpose, refreshToken, body.refresh_request_id])).digest('base64url') : Support.token();
+		const access = token('access');
 		const reconnect = body.grant_type === 'authorization_code' && body.client_id === 'typerelay-mobile' && body.reconnect_token !== undefined ? Support.text(body.reconnect_token, 256) : null;
-		const refresh = Support.token();
+		const refresh = token('refresh');
 		let device, replaced;
-		await mongoose.connection.transaction(async session => {
+		const expiresIn = await mongoose.connection.transaction(async session => {
 			device = null;
 			replaced = null;
 			if (body.grant_type === 'authorization_code') {
@@ -326,19 +332,25 @@ export class Auth {
 				await Ticket.deleteOne({ _id: ticket._id }, { session });
 			} else {
 				Support.assert(body.grant_type === 'refresh_token', 'Unsupported grant');
-				device = await Device.findOne({ refresh: Support.hash(Support.text(body.refresh_token, 256)), refresh_expires: { $gt: new Date() }, revoked: false }).session(session).read('primary').lean();
+				const current = { refresh: Support.hash(refreshToken) };
+				// The access expiry fixes the ten-minute retry window even if last_active changes.
+				const retry = retryable && { refresh: Support.hash(refresh), access: Support.hash(access), access_expires: { $gt: new Date(Date.now() + (accessLifetime - 600) * 1000) } };
+				const match = retry ? { $or: [current, retry] } : current;
+				device = await Support.transactionRead(Device.findOne({ ...match, refresh_expires: { $gt: new Date() }, revoked: false }).lean(), session);
 				Support.assert(device, 'Invalid refresh token', 401);
 				Support.assert(['typerelay-mobile', 'typerelay-browser'].includes(device.oauth_client) ? body.client_id === device.oauth_client : (!body.client_id || body.client_id === (device.oauth_client || 'typerelay-desktop')), 'Invalid refresh client', 401);
 				const ctx = await Support.context(String(device.user), String(device.account), session);
 				await Security.credential(ctx, device);
 				await Billing.assertDevice(ctx, device, session);
+				if (retry && device.refresh !== current.refresh) return Math.floor((device.access_expires - Date.now()) / 1000);
 			}
 			// Keep the current refresh grant usable if the reconnect response or native credential write fails.
-			const credentials = { access: Support.hash(access), access_expires: new Date(Date.now() + 900000) };
+			const credentials = { access: Support.hash(access), access_expires: new Date(Date.now() + accessLifetime * 1000) };
 			if (!reconnect || replaced) Object.assign(credentials, { refresh: Support.hash(refresh), refresh_expires: new Date(Date.now() + 90 * 86400000) });
 			await Device.updateOne({ _id: device._id }, { $set: credentials, $max: { last_active: new Date() }, ...(!replaced && device.pending_replacement_for && { $unset: { pending_replacement_for: 1 } }) }, { session });
+			return accessLifetime;
 		});
-		return { access_token: access, refresh_token: reconnect && !replaced ? reconnect : refresh, ...(replaced && { replaced_device: replaced }), token_type: 'Bearer', expires_in: 900, account: String(device.account), device: String(device._id), ...(device.oauth_client === 'typerelay-browser' ? {} : { user: String(device.user) }) };
+		return { access_token: access, refresh_token: reconnect && !replaced ? reconnect : refresh, ...(replaced && { replaced_device: replaced }), token_type: 'Bearer', expires_in: expiresIn, account: String(device.account), device: String(device._id), ...(device.oauth_client === 'typerelay-browser' ? {} : { user: String(device.user) }) };
 	}
 	static async bearer(token) {
 		const device = await Device.findOne({ access: Support.hash(token), access_expires: { $gt: new Date() }, revoked: false }).lean();

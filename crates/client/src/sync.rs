@@ -9,6 +9,13 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, io::{ErrorKind, Read, Write}, n
 use uuid::Uuid;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials { pub server: String, pub access_token: String, pub refresh_token: String, #[serde(default)] pub account: Option<String>, #[serde(default)] pub device: Option<String>, #[serde(default)] pub user: Option<String> }
+#[derive(Serialize, Deserialize)]
+struct StoredCredentials {
+    #[serde(flatten)]
+    credentials: Credentials,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_request_id: Option<String>,
+}
 #[derive(Debug)]
 pub struct ServerError { pub status: u16, message: String }
 impl std::fmt::Display for ServerError {
@@ -46,11 +53,54 @@ impl Sync {
         file.try_lock_exclusive().context("Sync already running")?;
         Ok(file)
     }
-    fn credentials(&self) -> Result<Credentials> { Ok(serde_json::from_slice(&fs::read(self.path("credentials.json")).context("Connect first: typerelay connect --server URL")?)?) }
+    fn stored_credentials(&self) -> Result<StoredCredentials> { Ok(serde_json::from_slice(&fs::read(self.path("credentials.json")).context("Connect first: typerelay connect --server URL")?)?) }
+    fn credentials(&self) -> Result<Credentials> { Ok(self.stored_credentials()?.credentials) }
     fn secret(&self, credentials: &Credentials) -> Result<()> {
-        Paths::atomic_write(&self.path("credentials.json"), &serde_json::to_vec(credentials)?, false)?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(self.path("credentials.json"), fs::Permissions::from_mode(0o600))?; }
-        Ok(())
+        self.save_credentials(&StoredCredentials { credentials: credentials.clone(), refresh_request_id: None })
+    }
+    fn save_credentials(&self, stored: &StoredCredentials) -> Result<()> {
+        let path = self.path("credentials.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The atomic writer copies existing permissions onto the temporary file.
+            match fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+                _ => (),
+            }
+        }
+        Paths::atomic_write(&path, &serde_json::to_vec(stored)?, false)
+    }
+    fn refresh_credentials(&self, credentials: &Credentials) -> Result<Credentials> {
+        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(self.path("credentials.lock"))?;
+        lock.lock_exclusive()?;
+        let mut stored = self.stored_credentials()?;
+        let latest = &stored.credentials;
+        ensure!(latest.server == credentials.server && latest.account == credentials.account && latest.device == credentials.device && credentials.user.as_ref().is_none_or(|user| latest.user.as_ref() == Some(user)), "Connection changed; retry from the current account");
+        if latest.access_token != credentials.access_token { return Ok(stored.credentials); }
+        ensure!(!latest.refresh_token.is_empty(), "Missing refresh token");
+        if stored.refresh_request_id.is_none() {
+            stored.refresh_request_id = Some(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
+            self.save_credentials(&stored)?;
+        }
+        let response = self.client.post(format!("{}/oauth/token", latest.server)).json(&json!({"grant_type":"refresh_token","client_id":"typerelay-desktop","refresh_token":latest.refresh_token,"refresh_request_id":stored.refresh_request_id})).send()?;
+        let status = response.status();
+        // A rejected sign-in says nothing about the queued edit that triggered it.
+        ensure!(status.is_success(), "Credential refresh failed (HTTP {})", status.as_u16());
+        let tokens: Value = response.json()?;
+        let latest = &mut stored.credentials;
+        for (name, expected) in [("account", &mut latest.account), ("device", &mut latest.device), ("user", &mut latest.user)] {
+            if let Some(identity) = tokens.get(name) {
+                let identity = identity.as_str().filter(|value| !value.is_empty()).context("Invalid refresh identity")?;
+                ensure!(expected.as_deref().is_none_or(|expected| expected == identity), "Connection changed; reconnect before continuing");
+                *expected = Some(identity.into());
+            }
+        }
+        latest.access_token = tokens["access_token"].as_str().filter(|value| !value.is_empty()).context("Missing access token")?.into();
+        latest.refresh_token = tokens["refresh_token"].as_str().filter(|value| !value.is_empty()).context("Missing refresh token")?.into();
+        stored.refresh_request_id = None;
+        self.save_credentials(&stored)?;
+        Ok(stored.credentials)
     }
     fn response(response: reqwest::blocking::Response) -> Result<Value> {
         let status = response.status();
@@ -78,23 +128,7 @@ impl Sync {
         };
         let mut response = send(credentials)?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && !credentials.refresh_token.is_empty() {
-			let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(self.path("credentials.lock"))?;
-			lock.lock_exclusive()?;
-			let latest = self.credentials()?;
-			ensure!(latest.server == credentials.server && latest.account == credentials.account && latest.device == credentials.device, "Connection changed; retry from the current account");
-			if latest.access_token != credentials.access_token { *credentials = latest; }
-			else {
-            let tokens = Self::response(self.client.post(format!("{}/oauth/token", credentials.server)).json(&json!({"grant_type":"refresh_token","refresh_token":credentials.refresh_token})).send()?)?;
-            credentials.access_token = tokens["access_token"].as_str().context("Missing access token")?.into();
-            credentials.refresh_token = tokens["refresh_token"].as_str().context("Missing refresh token")?.into();
-			credentials.account=tokens["account"].as_str().map(str::to_owned).or(credentials.account.take());credentials.device=tokens["device"].as_str().map(str::to_owned).or(credentials.device.take());
-            if let Some(user) = tokens["user"].as_str() {
-                ensure!(credentials.user.as_deref().is_none_or(|expected| expected == user), "Connection changed; reconnect before continuing");
-                credentials.user = Some(user.into());
-            }
-            self.secret(credentials)?;
-			}
-			fs2::FileExt::unlock(&lock)?;
+            *credentials = self.refresh_credentials(credentials)?;
             response = send(credentials)?;
         }
         Self::response(response)
@@ -528,6 +562,147 @@ mod tests {
     fn mock_server_rejects_truncated_requests() {
         for request in ["", "GET / HTTP/1.1\r\n", "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nab"] {
             assert_eq!(read_request(request.as_bytes()).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn refresh_reuses_the_persisted_request_after_lost_reply_and_failed_save() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let start = || Sync::new(root.path().into(), root.path().join("snippets")).unwrap();
+        let sync = start();
+        sync.secret(&Credentials { server, access_token:"access-0".into(), refresh_token:"refresh-0".into(), account:Some("team".into()), device:Some("device".into()), user:Some("alice".into()) }).unwrap();
+        let path = sync.path("credentials.json");
+        let backup = sync.path("credentials.saved");
+        let worker = std::thread::spawn({
+            let (path, backup) = (path.clone(), backup.clone());
+            move || {
+                let mut committed_request = Value::Null;
+                for step in 0..10 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let (headers, body) = read_request(&stream).unwrap();
+                    let (status, reply) = match step {
+                        1 | 3 | 5 | 8 => {
+                            assert!(headers.starts_with("POST /oauth/token "));
+                            let request: Value = serde_json::from_slice(&body).unwrap();
+                            let id = request["refresh_request_id"].as_str().unwrap();
+                            assert_eq!(id.len(), 64);
+                            assert!(id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+                            let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                            assert_eq!(stored["refresh_request_id"], id);
+                            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); }
+                            let generation = usize::from(step == 8);
+                            assert_eq!(request, json!({"client_id":"typerelay-desktop","grant_type":"refresh_token","refresh_token":format!("refresh-{generation}"),"refresh_request_id":id}));
+                            if step == 1 {
+                                committed_request = request;
+                                continue;
+                            }
+                            if step == 8 { assert_ne!(request["refresh_request_id"], committed_request["refresh_request_id"]); }
+                            else { assert_eq!(request, committed_request); }
+                            if step == 3 {
+                                // Force the atomic replacement to fail after the server has issued tokens.
+                                fs::rename(&path, &backup).unwrap();
+                                fs::create_dir(&path).unwrap();
+                            }
+                            ("200 OK", json!({"access_token":format!("access-{}", generation + 1),"refresh_token":format!("refresh-{}", generation + 1),"account":"team","device":"device","user":"alice"}))
+                        }
+                        _ => {
+                            assert!(headers.starts_with("GET /api/v2/sync "));
+                            let token = match step { 6 | 7 => "access-1", 9 => "access-2", _ => "access-0" };
+                            assert!(headers.contains(&format!("authorization: Bearer {token}\r\n")));
+                            (if step == 6 || step == 9 { "200 OK" } else { "401 Unauthorized" }, json!({}))
+                        }
+                    };
+                    let reply = reply.to_string();
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+                }
+            }
+        });
+        let request = |sync: &Sync, credentials: &mut Credentials| sync.request(credentials, reqwest::Method::GET, "sync", None);
+        assert!(request(&sync, &mut sync.credentials().unwrap()).is_err());
+        let pending = sync.stored_credentials().unwrap().refresh_request_id.unwrap();
+        drop(sync);
+
+        let sync = start();
+        let mut credentials = sync.credentials().unwrap();
+        assert!(request(&sync, &mut credentials).is_err());
+        assert_eq!(credentials.access_token, "access-0");
+        assert_eq!(credentials.refresh_token, "refresh-0");
+        fs::remove_dir(&path).unwrap();
+        fs::rename(backup, &path).unwrap();
+        assert_eq!(sync.stored_credentials().unwrap().refresh_request_id, Some(pending));
+
+        request(&sync, &mut credentials).unwrap();
+        assert_eq!(credentials.access_token, "access-1");
+        assert_eq!(sync.credentials().unwrap().refresh_token, "refresh-1");
+        assert!(sync.stored_credentials().unwrap().refresh_request_id.is_none());
+        request(&sync, &mut credentials).unwrap();
+        assert_eq!(credentials.access_token, "access-2");
+        assert_eq!(sync.credentials().unwrap().refresh_token, "refresh-2");
+        assert!(sync.stored_credentials().unwrap().refresh_request_id.is_none());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn forbidden_refresh_leaves_the_edit_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let sync = Sync::new(root.path().into(), root.path().join("snippets")).unwrap();
+        let db = Database::open(&sync.directory).unwrap();
+        let id = "0123456789abcdef01234567";
+        let library = json!({"_id":id,"name":"Mine","revision":1,"state":"active","permissions":{"read":true,"edit":true,"manage":true},"records":[]});
+        let initial = json!({"protocol":6,"cursor":1,"libraries":[library],"accessible":[id],"assets":[],"conflicts":[]});
+        db.apply(&initial, None).unwrap();
+        db.edit(&db.editor_id(id).unwrap(), None, Some(crate::config::Match { trigger:"test".into(), replace:"keep me".into(), ..Default::default() })).unwrap();
+        let pending = db.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        sync.secret(&Credentials { server, access_token:"access".into(), refresh_token:"refresh".into(), account:None, device:None, user:None }).unwrap();
+        let worker = std::thread::spawn(move || {
+            for (path, status, body) in [("GET /api/v2/sync", "200 OK", initial), ("POST /api/v2/libraries/", "401 Unauthorized", json!({})), ("POST /oauth/token", "403 Forbidden", json!({}))] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (headers, _) = read_request(&stream).unwrap();
+                assert!(headers.starts_with(path));
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let error = sync.cycle().unwrap_err();
+        assert!(error.to_string().contains("HTTP 403"), "{error:#}");
+        assert_eq!(db.pending().unwrap(), pending);
+        assert!(db.recovery().unwrap().is_empty());
+        assert!(sync.stored_credentials().unwrap().refresh_request_id.is_some());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_rejects_changed_account_device_or_user_before_storing_tokens() {
+        for field in ["account", "device", "user"] {
+            let root = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let sync = Sync::new(root.path().into(), root.path().join("snippets")).unwrap();
+            let credentials = Credentials { server, access_token:"access".into(), refresh_token:"refresh".into(), account:Some("team".into()), device:Some("device".into()), user:Some("alice".into()) };
+            sync.secret(&credentials).unwrap();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (headers, _) = read_request(&stream).unwrap();
+                assert!(headers.starts_with("POST /oauth/token "));
+                let mut response = json!({"access_token":"new-access","refresh_token":"new-refresh"});
+                response[field] = json!("other");
+                let response = response.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            });
+            let error = sync.refresh_credentials(&credentials).err().unwrap();
+            assert_eq!(error.to_string(), "Connection changed; reconnect before continuing");
+            let stored = sync.stored_credentials().unwrap();
+            assert!(stored.refresh_request_id.is_some());
+            assert_eq!(stored.credentials.access_token, "access");
+            assert_eq!(stored.credentials.refresh_token, "refresh");
+            worker.join().unwrap();
         }
     }
 
