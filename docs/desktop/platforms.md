@@ -13,7 +13,8 @@ TypeRelay verifies the original window before insertion. If focus cannot be rest
 
 - Continuous expansion uses Omarchy/Hyprland, a selected physical keyboard or keyd's effective virtual keyboard, uinput and a US keyboard layout. Keyd is optional; see [keyboard selection](./omarchy).
 - Native setup persists only the required selected-keyboard, pointer-cancellation and uinput access. The engine runs as the desktop user: directly from AppImage, or through the deb/rpm systemd user service.
-- A pointer click, focus change or lock screen cancels a pending abbreviation. Keyboard reconnects are handled by the managed service restart path.
+- You can [correct a shortcut](../guide/snippets#correct-a-shortcut-as-you-type) with the arrow keys, including in terminals. Mouse corrections require an editor that exposes the focused field, text and cursor through AT-SPI. Use the keyboard for templates that open a form.
+- Switching windows, locking the screen or clicking outside the shortcut cancels the match. The managed service handles keyboard reconnects.
 - Running Espanso at the same time is unsafe. TypeRelay detects its virtual device, sends a notification and stops instead of repeatedly restarting. Stop Espanso, then explicitly restart TypeRelay.
 - AutoKey, xremap, kmonad and other input injectors are reported during installation but cannot all be detected at runtime. keyd and Fcitx are compatible components.
 - Quitting AppImage stops its expansion engine. deb/rpm use a separate expansion service; use `systemctl --user stop typerelay` to stop that service.
@@ -23,6 +24,7 @@ TypeRelay verifies the original window before insertion. If focus cannot be rest
 ## macOS
 
 - macOS requires **System Settings → Privacy & Security → Accessibility** for focus restoration/insertion and **Input Monitoring** for abbreviation detection. The panel’s Settings shows each permission separately and opens the matching pane.
+- You can [correct a shortcut](../guide/snippets#correct-a-shortcut-as-you-type) with the mouse in text fields that let macOS Accessibility verify the shortcut and cursor position. Use the arrow keys in other fields.
 - Continuous expansion listens at the physical HID event tap. Apple Screen Sharing and some VNC tools synthesize input above that tap, so panel insertion can work while typed abbreviations are not detected. Test locally or through a hardware KVM.
 - The current public package target is Apple Silicon. Universal builds are a release option only when both architectures are present and verified.
 - TypeRelay uses the clipboard briefly for insertion and restores it only while it still owns the temporary value. A clipboard state it cannot preserve causes insertion to stop; use Copy.

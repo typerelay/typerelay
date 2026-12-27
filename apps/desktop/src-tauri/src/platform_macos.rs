@@ -82,7 +82,7 @@ unsafe extern "C" { fn CFStringCreateWithCString(allocator:Ref,text:*const i8,en
 struct Window(usize);
 impl Drop for Window { fn drop(&mut self) { unsafe { CFRelease(self.0 as Ref); } } }
 #[derive(Clone,Debug)]
-pub struct Target { pid:i32, window:Arc<Window>, pub bounds:Option<(i32,i32,u32,u32)> }
+pub struct Target { pid:i32, window:Arc<Window>, pub bounds:Option<(i32,i32,u32,u32)>, correction:Option<MouseCorrection> }
 impl Target {
     pub fn input_ready()->&'static std::sync::atomic::AtomicBool {static READY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);&READY}
     pub fn input_epoch()->&'static std::sync::atomic::AtomicU64 {static EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);&EPOCH}
@@ -90,7 +90,7 @@ impl Target {
     pub fn capture()->Result<Self> { unsafe { ensure!(AXIsProcessTrusted(),"Allow TypeRelay in System Settings → Privacy & Security → Accessibility"); let application=NSWorkspace::sharedWorkspace().frontmostApplication().context("No active application")?; let pid=application.processIdentifier(); ensure!(pid != std::process::id() as i32,"Choose another application first"); let app=AXUIElementCreateApplication(pid); let window=Self::attribute(app,"AXFocusedWindow"); CFRelease(app); let window=window?;
         let mut position=[0f64;2];let mut size=[0f64;2];
         let bounds=if let (Ok(p),Ok(s))=(Self::attribute(window,"AXPosition"),Self::attribute(window,"AXSize")){let valid=AXValueGetValue(p,1,position.as_mut_ptr().cast()) && AXValueGetValue(s,2,size.as_mut_ptr().cast());CFRelease(p);CFRelease(s);if valid{Some((position[0] as i32,position[1] as i32,size[0] as u32,size[1] as u32))}else{None}}else{None};
-        Ok(Self{pid,window:Arc::new(Window(window as usize)),bounds}) } }
+        Ok(Self{pid,window:Arc::new(Window(window as usize)),bounds,correction:None}) } }
     pub fn restore(&self)->Result<()> { unsafe { let application=NSRunningApplication::runningApplicationWithProcessIdentifier(self.pid).context("Original application closed")?; let name=CString::new("AXRaise")?; let action=CFStringCreateWithCString(std::ptr::null(),name.as_ptr(),0x08000100); let result=AXUIElementPerformAction(self.window.0 as Ref,action); CFRelease(action); ensure!(result==0,"Original window is unavailable"); #[allow(deprecated)] let _=application.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps); } for _ in 0..40 { if self.focused()? { return Ok(()); } std::thread::sleep(std::time::Duration::from_millis(15)); } anyhow::bail!("Could not restore original window; use Copy") }
     pub fn focused(&self)->Result<bool> { unsafe { if NSWorkspace::sharedWorkspace().frontmostApplication().map(|app|app.processIdentifier()) != Some(self.pid) {return Ok(false);} let app=AXUIElementCreateApplication(self.pid); let current=Self::attribute(app,"AXFocusedWindow"); CFRelease(app); let current=current?; let equal=CFEqual(current,self.window.0 as Ref); CFRelease(current); Ok(equal) } }
 }
@@ -122,6 +122,9 @@ pub fn insert(target:&Target,erase:usize,stroke:Stroke,current:impl Fn()->bool)-
             vec![event(key,true,flags)?,event(key,false,flags)?]
         },
     };
+    if erase>0 && let Some(edit)=&target.correction {
+        ensure!(edit.expected.len()==erase && edit.offset(target,&edit.expected)==Some(erase),"Shortcut or text field changed. Nothing replaced");
+    }
     for _ in 0..erase {
         ensure!(current()&&target.focused()?,"Original window or input changed; remaining actions cancelled");
         post(event(KeyCode::DELETE,true,flags)?);
@@ -186,6 +189,39 @@ impl DeferredInput {
 pub struct ExpansionRequest { pub target:Target,pub expansion:Expansion,pub released:Receiver<()>,pub confirm_enter:bool,pub deferred:DeferredInput }
 struct ExpansionState { reloads:Watcher<(Option<typerelay_core::Snapshot>,Option<String>)>,engine:Engine,target:Option<Target>,sender:SyncSender<ExpansionRequest>,release:Option<(u16,SyncSender<()>)>,deferred:Option<DeferredInput>,suppress_right_up:bool }
 impl ExpansionState {
+    fn click(&mut self)->bool {
+        let Some((text,cursor))=self.engine.pending() else{return false};
+        let Some(target)=&mut self.target else{return false};
+        if target.correction.is_none() {
+            let Ok(field)=CursorTarget::editable(target,0.02) else{return false};
+            let Ok([caret,0])=field.range() else{return false};
+            let start=caret-cursor as isize;
+            if start<0{return false;}
+            target.correction=Some(MouseCorrection{field:Arc::new(field),start,after_click:false,expected:String::new()});
+        }
+        let edit=target.correction.as_ref().unwrap();
+        let Some(offset)=edit.offset(target,text) else{return false};
+        if !edit.after_click && offset!=cursor{return false;}
+        target.correction.as_mut().unwrap().after_click=true;
+        true
+    }
+    fn reconcile_click(&mut self,input:Input)->bool {
+        let Some(target)=&self.target else{return false};
+        let Some(edit)=&target.correction else{return true};
+        let confirm=matches!(input,Input::Space|Input::Enter);
+        if !edit.after_click && !confirm{return true;}
+        let Some((text,cursor))=self.engine.pending() else{return false};
+        let Some(offset)=edit.offset(target,text) else{return false};
+        if !edit.after_click && offset!=cursor{return false;}
+        let edit=self.target.as_mut().unwrap().correction.as_mut().unwrap();
+        if confirm {
+            if offset!=text.len(){return false;}
+            edit.expected=text.to_owned();
+            if matches!(input,Input::Space) {edit.expected.push(' ');}
+        }
+        edit.after_click=false;
+        self.engine.set_cursor(offset)
+    }
     fn new(directory:&std::path::Path,settings_path:std::path::PathBuf,sender:SyncSender<ExpansionRequest>)->Result<Self>{let store=DatabaseSnapshot::open(directory)?;let settings=SettingsStore::open(settings_path)?;let mut engine=Engine::new(store.snapshot.clone());engine.set_prefix(&settings.settings.trigger_prefix).map_err(anyhow::Error::msg)?;
         // SQLite snapshot rebuilds and settings file reads stay off the event tap; the callback only drains this channel.
         let reloads=store.watch_settings(settings);
@@ -212,6 +248,7 @@ impl ExpansionState {
         if key==124&&self.suppress_right_up{if event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT)==0{return true;}self.suppress_right_up=false;self.engine.feed(Input::Cancel);self.target=None;}
         if let Some(deferred)=&self.deferred {if matches!(event_type,CGEventType::KeyDown){let captured=deferred.capture(event_type,event);if !captured{Target::input_epoch().fetch_add(1,std::sync::atomic::Ordering::SeqCst);}return captured;}deferred.cancel();}
         Target::input_epoch().fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        if matches!(event_type,CGEventType::LeftMouseDown) && self.deferred.is_none() && self.click(){return false;}
         if !matches!(event_type,CGEventType::KeyDown){self.engine.feed(Input::Cancel);self.target=None;return false;}
 		if BrowserLease::active(){self.engine.feed(Input::Cancel);self.target=None;return false;}
         self.reload();
@@ -220,7 +257,7 @@ impl ExpansionState {
         if modifiers.intersects(CGEventFlags::CGEventFlagCommand|CGEventFlags::CGEventFlagControl|CGEventFlags::CGEventFlagAlternate|CGEventFlags::CGEventFlagShift|CGEventFlags::CGEventFlagAlphaShift){self.engine.feed(Input::Cancel);self.target=None;return false;}
         let input=Self::input(event,key);
         if matches!(input,Input::Character(character)if character==self.engine.prefix()){self.target=Target::capture().ok();}
-        if self.target.is_none(){self.engine.feed(Input::Cancel);return false;}
+        if !self.reconcile_click(input){self.engine.feed(Input::Cancel);self.target=None;return false;}
         let result=if key==124&&event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT)!=0{self.engine.feed_repeated_event(input)}else{self.engine.feed_event(input)};
         let matched_enter=matches!(input,Input::Enter)&&matches!(result,FeedResult::Expand(_));
         if matches!(result,FeedResult::Suppress){self.suppress_right_up=true;return true;}
@@ -375,7 +412,7 @@ mod expansion_tests {
         assert!(deferred.capture(CGEventType::KeyDown,&event));
         let window=unsafe{CFStringCreateWithCString(std::ptr::null(),c"Unavailable test window".as_ptr(),0x08000100)};
         assert!(!window.is_null());
-        let target=Target{pid:std::process::id() as i32,window:Arc::new(Window(window as usize)),bounds:None};
+        let target=Target{pid:std::process::id() as i32,window:Arc::new(Window(window as usize)),bounds:None,correction:None};
         assert_eq!(deferred.finish(&target,true).unwrap(),0);
         assert!(deferred.finished());
     }
@@ -403,7 +440,19 @@ mod expansion_tests {
     fn return_release_does_not_accept_keypad_release_or_forward_repeats(){let directory=tempfile::tempdir().unwrap();let (sender,_)=sync_channel(1);let mut state=ExpansionState::new(&directory.path().join("snippets"),directory.path().join("settings.json"),sender).unwrap();let (release,released)=sync_channel(1);state.release=Some((36,release));let source=CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();let event=CGEvent::new_keyboard_event(source.clone(),36,true).unwrap();assert!(matches!(ExpansionState::input(&event,36),Input::Enter));assert!(matches!(ExpansionState::input(&event,76),Input::Enter));assert!(state.event(CGEventType::KeyDown,&event));let keypad=CGEvent::new_keyboard_event(source.clone(),76,false).unwrap();assert!(!state.event(CGEventType::KeyUp,&keypad));assert!(released.try_recv().is_err());let up=CGEvent::new_keyboard_event(source,36,false).unwrap();assert!(state.event(CGEventType::KeyUp,&up));assert!(released.try_recv().is_ok());}
 }
 
-// Capture on the expansion worker before paste, never on the keyboard event tap.
+#[derive(Clone,Debug)]
+struct MouseCorrection { field:Arc<CursorTarget>,start:isize,after_click:bool,expected:String }
+impl MouseCorrection {
+    fn offset(&self,target:&Target,text:&str)->Option<usize> {
+        if !self.field.focused(target).ok()? {return None;}
+        let [caret,0]=self.field.range().ok()? else{return None};
+        let offset=usize::try_from(caret-self.start).ok()?;
+        if !(1..=text.len()).contains(&offset) || self.field.range_text([self.start,text.len() as isize]).ok()?!=text {return None;}
+        Some(offset)
+    }
+}
+
+#[derive(Debug)]
 pub struct CursorTarget { field:Window, writable:bool }
 impl CursorTarget {
     fn value(&self,name:&str)->Result<core_foundation::base::CFType> {
@@ -420,12 +469,16 @@ impl CursorTarget {
         ensure!(value.type_of()==CFString::type_id(),"Text attribute is not a string");
         let value=unsafe{CFString::wrap_under_get_rule(value.as_CFTypeRef().cast())};ensure!(value.char_len()<=1_048_576,"Accessible text is too large");Ok(value.to_string())
     }
-    fn text(&self,range:[isize;2])->Result<String> {
+    fn range_text(&self,range:[isize;2])->Result<String> {
         use core_foundation::{base::{CFType,TCFType},string::CFString};
         let parameter=unsafe{AXValueCreate(4,range.as_ptr().cast())};ensure!(!parameter.is_null(),"Cannot create text range");let parameter=unsafe{CFType::wrap_under_create_rule(parameter)};
         let name=CFString::new("AXStringForRange");let mut result=std::ptr::null();
         let status=unsafe{AXUIElementCopyParameterizedAttributeValue(self.field.0 as Ref,name.as_CFTypeRef(),parameter.as_CFTypeRef(),&mut result)};
-        if status==0&&!result.is_null(){return Self::string(&unsafe{CFType::wrap_under_create_rule(result)});}
+        ensure!(status==0&&!result.is_null(),"Cannot read the requested text range");
+        Self::string(&unsafe{CFType::wrap_under_create_rule(result)})
+    }
+    fn text(&self,range:[isize;2])->Result<String> {
+        if let Ok(text)=self.range_text(range){return Ok(text);}
         let value=Self::string(&self.value("AXValue")?)?;let units:Vec<_>=value.encode_utf16().collect();let start=usize::try_from(range[0])?;let end=start.checked_add(usize::try_from(range[1])?).context("Text range overflow")?;
         Ok(String::from_utf16(units.get(start..end).context("Text range changed")?)?)
     }
@@ -434,16 +487,22 @@ impl CursorTarget {
         let app=Window(unsafe{AXUIElementCreateApplication(target.pid)} as usize);unsafe{AXUIElementSetMessagingTimeout(app.0 as Ref,0.1);}
         let field=Window(Target::attribute(app.0 as Ref,"AXFocusedUIElement")? as usize);Ok(unsafe{CFEqual(field.0 as Ref,self.field.0 as Ref)})
     }
+    fn editable(target:&Target,timeout:f32)->Result<Self> {
+        ensure!(!unsafe{IsSecureEventInputEnabled()},"Protected input");
+        let app=Window(unsafe{AXUIElementCreateApplication(target.pid)} as usize);unsafe{AXUIElementSetMessagingTimeout(app.0 as Ref,timeout);}
+        let field=Window(Target::attribute(app.0 as Ref,"AXFocusedUIElement")? as usize);let this=Self{field,writable:false};unsafe{AXUIElementSetMessagingTimeout(this.field.0 as Ref,timeout);}
+        let role=Self::string(&this.value("AXRole")?)?;ensure!(["AXTextArea","AXTextField"].contains(&role.as_str()),"Unsupported text control");
+        if let Ok(subrole)=this.value("AXSubrole"){ensure!(!Self::string(&subrole)?.contains("Secure"),"Protected text control");}
+        else {ensure!(role=="AXTextArea","Unknown protection state");}
+        ensure!(this.focused(target)?,"Text control lost focus");
+        Ok(this)
+    }
     pub fn capture(target:&Target)->Option<Self> {
         use core_foundation::{base::TCFType,string::CFString};
-        (||->Result<Self>{
-            let app=Window(unsafe{AXUIElementCreateApplication(target.pid)} as usize);unsafe{AXUIElementSetMessagingTimeout(app.0 as Ref,0.1);}
-            let field=Window(Target::attribute(app.0 as Ref,"AXFocusedUIElement")? as usize);let mut this=Self{field,writable:false};unsafe{AXUIElementSetMessagingTimeout(this.field.0 as Ref,0.1);}
-            let role=Self::string(&this.value("AXRole")?)?;ensure!(["AXTextArea","AXTextField"].contains(&role.as_str()),"Unsupported text control");
-            if let Ok(subrole)=this.value("AXSubrole"){ensure!(!Self::string(&subrole)?.contains("Secure"),"Protected text control");}
-            ensure!(this.focused(target)?,"Text control lost focus");let mut settable=0u8;let name=CFString::new("AXSelectedTextRange");
-            this.writable=unsafe{AXUIElementIsAttributeSettable(this.field.0 as Ref,name.as_CFTypeRef(),&mut settable)}==0&&settable!=0;Ok(this)
-        })().ok()
+        let mut this=Self::editable(target,0.1).ok()?;
+        let mut settable=0u8;let name=CFString::new("AXSelectedTextRange");
+        this.writable=unsafe{AXUIElementIsAttributeSettable(this.field.0 as Ref,name.as_CFTypeRef(),&mut settable)}==0&&settable!=0;
+        Some(this)
     }
     pub fn position(&self,target:&Target,text:&str,cursor:&typerelay_core::template::Cursor,current:impl Fn()->bool)->Result<bool> {
         use core_foundation::{base::{CFType,TCFType},string::CFString};

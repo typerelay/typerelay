@@ -2,6 +2,7 @@
 pub mod template;
 pub mod rich_text;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
@@ -68,16 +69,28 @@ pub struct Engine {
     pending: String,
     cursor: usize,
     edited: bool,
-    spare_right_used: bool,
+    extra_right: Option<Instant>,
     prefix: char,
 }
 
 impl Engine {
     pub const DEFAULT_PREFIX: char = ';';
-    pub fn new(snapshot: Snapshot) -> Self { Self { snapshot, pending: String::new(), cursor: 0, edited: false, spare_right_used: false, prefix: Self::DEFAULT_PREFIX } }
+    pub fn new(snapshot: Snapshot) -> Self { Self { snapshot, pending: String::new(), cursor: 0, edited: false, extra_right: None, prefix: Self::DEFAULT_PREFIX } }
 
-    fn clear_pending(&mut self) { self.pending.clear(); self.cursor = 0; self.edited = false; self.spare_right_used = false; }
-    fn mark_internal_edit(&mut self) { self.edited = true; self.spare_right_used = false; }
+    fn clear_pending(&mut self) { self.pending.clear(); self.cursor = 0; self.edited = false; self.extra_right = None; }
+    fn mark_edit(&mut self) { self.edited = true; self.extra_right = None; }
+
+    pub fn pending(&self) -> Option<(&str, usize)> {
+        (!self.pending.is_empty()).then_some((&self.pending, self.cursor))
+    }
+
+    /// Only reposition inside the exact shortcut verified by the native editor.
+    pub fn set_cursor(&mut self, offset: usize) -> bool {
+        if !(1..=self.pending.len()).contains(&offset) { self.clear_pending(); return false; }
+        self.cursor = offset;
+        self.mark_edit();
+        true
+    }
 
     pub fn validate_prefix(value: &str) -> Result<char, String> {
         let mut chars = value.chars();
@@ -115,22 +128,23 @@ impl Engine {
         match input {
             Input::Cancel => self.clear_pending(),
             Input::Backspace if self.cursor > 0 => {
-                if self.cursor < self.pending.len() { self.mark_internal_edit(); }
+                self.mark_edit();
                 self.cursor -= 1;
                 self.pending.remove(self.cursor);
                 if self.cursor == 0 { self.clear_pending(); }
             }
             Input::Backspace => self.clear_pending(),
             Input::Delete if self.cursor < self.pending.len() => {
-                self.mark_internal_edit();
+                self.mark_edit();
                 self.pending.remove(self.cursor);
                 if self.cursor == 0 { self.clear_pending(); }
             }
             Input::Delete => self.clear_pending(),
             Input::Left if self.cursor > 0 => self.cursor -= 1,
             Input::Right if self.cursor < self.pending.len() => self.cursor += 1,
-            Input::Right if self.edited && !self.spare_right_used && self.pending.strip_prefix(self.prefix).is_some_and(|abbreviation| self.snapshot.snippets.contains_key(abbreviation)) => {
-                self.spare_right_used = true;
+            // Keep a burst of taps at the corrected end. Never extend the window with each tap.
+            Input::Right if self.edited && self.extra_right.is_none_or(|first| first.elapsed() < Duration::from_millis(300)) && self.pending.strip_prefix(self.prefix).is_some_and(|abbreviation| self.snapshot.snippets.contains_key(abbreviation)) => {
+                self.extra_right.get_or_insert_with(Instant::now);
                 return FeedResult::Suppress;
             }
             Input::Left | Input::Right => self.clear_pending(),
@@ -140,9 +154,9 @@ impl Engine {
                 self.clear_pending();
                 return expansion.map_or(FeedResult::Forward, FeedResult::Expand);
             }
-            Input::Character(c) if c == self.prefix && self.cursor == self.pending.len() => { self.pending = c.to_string(); self.cursor = 1; self.edited = false; self.spare_right_used = false; }
+            Input::Character(c) if c == self.prefix && self.cursor == self.pending.len() => { self.clear_pending(); self.pending.push(c); self.cursor = 1; }
             Input::Character(c) if self.cursor > 0 && (c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') => {
-                if self.cursor < self.pending.len() { self.mark_internal_edit(); }
+                if self.cursor < self.pending.len() { self.mark_edit(); }
                 self.pending.insert(self.cursor, c);
                 self.cursor += 1;
                 if self.pending.len() > 64 { self.clear_pending(); }
@@ -256,7 +270,7 @@ mod tests {
         }
     }
     #[test]
-    fn a_second_right_leaves_the_corrected_abbreviation() {
+    fn a_later_right_leaves_the_corrected_abbreviation() {
         let mut engine = Engine::new(Fixture::snapshot());
         Fixture::type_text(&mut engine, ";brb");
         engine.feed(Input::Left);
@@ -265,12 +279,36 @@ mod tests {
         engine.feed(Input::Character('r'));
         engine.feed(Input::Right);
         assert!(matches!(engine.feed_event(Input::Right), FeedResult::Suppress));
+        let first = engine.extra_right;
+        assert!(matches!(engine.feed_event(Input::Right), FeedResult::Suppress));
+        assert_eq!(engine.extra_right, first);
+        engine.extra_right = Some(Instant::now() - Duration::from_secs(1));
         assert!(matches!(engine.feed_event(Input::Right), FeedResult::Forward));
         assert_eq!(engine.feed(Input::Space), None);
 
         Fixture::type_text(&mut engine, ";brb");
         assert!(matches!(engine.feed_event(Input::Right), FeedResult::Forward));
         assert_eq!(engine.feed(Input::Space), None);
+    }
+    #[test]
+    fn corrected_shortcuts_allow_a_burst_of_right_taps_and_verified_clicks() {
+        for clicked in [false, true] {
+            let mut engine = Engine::new(Fixture::snapshot());
+            Fixture::type_text(&mut engine, ";bb");
+            if clicked { assert!(engine.set_cursor(2)); } else { engine.feed(Input::Left); }
+            engine.feed(Input::Character('r'));
+            assert_eq!(engine.pending(), Some((";brb", 3)));
+            if clicked { assert!(engine.set_cursor(4)); } else { engine.feed(Input::Right); }
+            for _ in 0..3 { assert!(matches!(engine.feed_event(Input::Right), FeedResult::Suppress)); }
+            assert_eq!(engine.feed(Input::Space).unwrap().text, "Be right back.");
+            assert_eq!(engine.pending(), None);
+        }
+        for offset in [0, 5] {
+            let mut engine = Engine::new(Fixture::snapshot());
+            Fixture::type_text(&mut engine, ";brb");
+            assert!(!engine.set_cursor(offset));
+            assert_eq!(engine.feed(Input::Space), None);
+        }
     }
     #[test]
     fn navigation_only_expands_when_caret_is_at_known_end() {
