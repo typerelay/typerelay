@@ -214,7 +214,7 @@ impl Session {
             Self::release_stale_keys(pressed,&keys_down,|events|output.emit(events).map_err(Into::into),|code|capture.repair_release(code))?;
             if pressed.is_empty() { return Ok(true); }
             if Instant::now() >= deadline { return Ok(false); }
-            buffered.extend(keyboard.fetch_events(buffered.is_empty())?);
+            keyboard.buffer_events(buffered, false)?;
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -434,14 +434,14 @@ impl Session {
                 last_conflict_check = Instant::now();
             }
             let watched_target=paste.as_ref().and_then(|state|state.target.as_deref()).or_else(||template_wait.as_ref().map(|wait|wait.target.as_str())).or_else(||confirmation.as_ref().map(|(target,_)|target.as_str())).or(target.as_deref());
+            let inserting = paste.is_some() || template_wait.is_some() || !insertion.is_empty() || confirmation.is_some();
             let strict = recovery.active() || guard.is_some();
             let change = context.poll_change(watched_target, strict)?;
             if context.pointer_changed { capture.pointer(); }
             if context.window_event && change == ContextChange::None { recovery = Recovery::default(); }
             if change != ContextChange::None { *input_generation = input_generation.wrapping_add(1); }
             let recovered_click = matches!(change, ContextChange::LeftClick(pressed)
-                if paste.is_none() && template_wait.is_none() && insertion.is_empty() && confirmation.is_none()
-                    && last_input.elapsed() <= Duration::from_secs(10) && recovery.click(pressed, engine.pending()));
+                if !inserting && last_input.elapsed() <= Duration::from_secs(10) && recovery.click(pressed, engine.pending()));
             if recovered_click { last_input = Instant::now(); }
             if (change != ContextChange::None && !recovered_click) || last_input.elapsed() > Duration::from_secs(10) {
                 engine.feed(Input::Cancel); recovery = Recovery::default(); target = None; insertion.clear(); usage = None;confirmation=None;
@@ -461,7 +461,7 @@ impl Session {
                 last_reload = Instant::now();
             }
             if buffered.is_empty(){cursor_backlog=false;}
-            buffered.extend(keyboard.fetch_events(buffered.is_empty())?);
+            keyboard.buffer_events(&mut buffered, guard.is_some() && !inserting)?;
             if buffered.len()>4096&&paste.as_ref().is_some_and(|state|state.cursor_remaining.is_some()){if let Some(mut state)=paste.take()&&let Some(reply)=state.reply.take(){let _=reply.send(Err("Text inserted; cursor positioning interrupted by buffered typing. Nothing retried".into()));}template_wait=None;engine.feed(Input::Cancel);target=None;cursor_backlog=true;}else if !cursor_backlog&&buffered.len() > 8192 { bail!("Input backlog exceeded safety limit; stopping"); }
             let keys_down = keyboard.keys_down()?;
             if keyboard.changed {
@@ -567,6 +567,8 @@ impl Session {
                 if last_stroke.elapsed() >= Duration::from_millis(2) {
                     if paste.as_ref().is_some_and(|state| state.job.timed_out()) { continue; }
                     let Some(stroke) = Self::next_stroke(&mut insertion, &mut guard, probes, &mut context)? else {
+                        // Include keys pressed while the editor was confirming the deletion.
+                        if guard.is_some() { keyboard.buffer_events(&mut buffered, false)?; }
                         usage = None;
                         confirmation = None;
                         if let Some(state) = &mut paste { state.cancelled = true; state.job.cancel(); }
@@ -574,6 +576,7 @@ impl Session {
                     };
                     for event in stroke { output.emit(&[event])?; }
                     if insertion.is_empty() {
+                        if guard.is_some() { keyboard.buffer_events(&mut buffered, false)?; }
                         if let Some(state) = &mut paste { state.job.pasted(); state.sent = true; }
                         if let Some(expansion) = usage.take() { Self::record_usage(usage_recorder, &expansion); }
                     }
