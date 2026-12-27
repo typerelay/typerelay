@@ -641,6 +641,34 @@ test('desktop conflict review renders both records and submits an edited merge i
  }finally{f.dom.window.close();}
 });
 
+test('populated Sync settings keep separate scroll areas and the sync action outside the lists',async()=>{
+ const f=await Fixture.create();try{
+  const {document,getComputedStyle}=f.dom.window;
+  await f.panel.settings(true);f.panel.settingsPage('sync');
+  const records={
+   libraries:Array.from({length:10},(_,i)=>({id:'library-'+i,name:'Library '+i,synced:true,snippets:1})),
+   conflicts:[{_id:'conflict-one'}],
+   recovery:Array.from({length:10},(_,i)=>({id:'recovered-'+i,data:null})),
+  };
+  const original=f.panel.invoke;f.panel.invoke=async(name,args)=>records[name]??original(name,args);
+  await Promise.all([f.panel.refreshLibraries(),f.panel.refreshConflicts()]);
+  const page=document.querySelector('#settings-sync');const sync=page.querySelector('#sync');
+  assert.ok(sync);
+  assert.equal(getComputedStyle(page).overflowY,'auto');
+  assert.equal(getComputedStyle(page.querySelector('#sync-libraries-card')).minHeight,'min-content');
+  for(const [id,count] of [['local-libraries',10],['sync-conflicts',1],['sync-recovery',10]]){
+   const list=page.querySelector('#'+id);const style=getComputedStyle(list);
+   assert.equal(list.children.length,count);
+   assert.equal(list.closest('[hidden]'),null);
+   assert.equal(getComputedStyle(list.parentElement).minHeight,'min-content');
+   assert.equal(style.contain,'size');
+   assert.equal(style.overflowY,'auto');
+   assert.ok(parseFloat(style.minHeight)>0,id+' allows a visible scroll area');
+   assert.ok(!list.contains(sync));
+  }
+ }finally{f.dom.window.close();}
+});
+
 test('desktop recovery list copies content and dismisses one item without reloading the section',async()=>{
  const f=await Fixture.create();try{
   const document=f.dom.window.document;let copied='';Object.defineProperty(f.dom.window.navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
