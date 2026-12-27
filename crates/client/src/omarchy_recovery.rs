@@ -56,6 +56,7 @@ impl Field {
 #[derive(Clone)]
 struct Anchor {
     field: Field,
+    target: String,
     start: i32,
 }
 
@@ -82,6 +83,12 @@ pub(super) struct Proof {
 }
 
 impl Proof {
+    pub(super) fn focused(&self, probes: &Probes, target: Option<&str>) -> bool {
+        if target != Some(self.anchor.target.as_str()) { return false; }
+        let field = self.anchor.field.clone();
+        probes.read(move || field.check_focus()).is_some_and(|result| result.recv_timeout(WAIT).is_ok())
+    }
+
     pub(super) fn valid(&self, probes: &Probes) -> bool {
         self.offset(probes) == Some(self.expected.len())
     }
@@ -127,6 +134,12 @@ pub(super) fn next_stroke<T>(queue: &mut VecDeque<T>, current: impl FnOnce(&T) -
     Ok(queue.pop_front())
 }
 
+pub(super) fn next_buffered<T>(queue: &mut VecDeque<T>, release: impl Fn(&T) -> bool, current: impl FnOnce() -> Result<bool>) -> Result<Option<T>> {
+    // Releases must still clear held modifiers and the suppressed trigger.
+    if queue.front().is_some_and(|key| !release(key)) && !current()? { queue.retain(release); }
+    Ok(queue.pop_front())
+}
+
 struct Sample {
     anchor: Anchor,
     seen: String,
@@ -149,7 +162,7 @@ fn prefix_sample(target: &str, prefix: char) -> Result<Sample> {
     field.check_focus()?;
     let sampled = SystemTime::now();
     drop(text);
-    Ok(Sample { anchor: Anchor { field, start }, seen, sampled })
+    Ok(Sample { anchor: Anchor { field, target: target.to_owned(), start }, seen, sampled })
 }
 
 fn locate_prefix(before: &str, start: i32, caret: i32, prefix: char) -> Option<(i32, String)> {
@@ -211,6 +224,21 @@ mod tests {
             assert_eq!(fields, [";br", "KEEP"]);
             assert!(queue.is_empty());
         }
+    }
+
+    #[test]
+    fn buffered_typing_stays_in_the_shortcut_field_and_keeps_releases() -> Result<()> {
+        for change_after in 0..=3 {
+            let mut queue = VecDeque::from([(' ', 0), ('x', 1), ('x', 2), ('x', 0), ('\n', 1), ('\n', 0)]);
+            let mut typed = String::new();
+            let mut released = String::new();
+            while let Some((key, value)) = next_buffered(&mut queue, |key| key.1 == 0, || Ok(typed.len() < change_after))? {
+                if value == 0 { released.push(key); } else { typed.push(key); }
+            }
+            assert_eq!(typed, &"xx\n"[..change_after]);
+            assert_eq!(released, " x\n");
+        }
+        Ok(())
     }
 
     #[test]

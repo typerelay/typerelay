@@ -434,8 +434,6 @@ impl Session {
                 last_conflict_check = Instant::now();
             }
             let watched_target=paste.as_ref().and_then(|state|state.target.as_deref()).or_else(||template_wait.as_ref().map(|wait|wait.target.as_str())).or_else(||confirmation.as_ref().map(|(target,_)|target.as_str())).or(target.as_deref());
-            // Keep one field across queued typing, paste, template steps and the final Enter.
-            if paste.is_none() && template_wait.is_none() && insertion.is_empty() && confirmation.is_none() { guard = None; }
             let strict = recovery.active() || guard.is_some();
             let change = context.poll_change(watched_target, strict)?;
             if context.pointer_changed { capture.pointer(); }
@@ -599,7 +597,15 @@ impl Session {
                     Err(std::sync::mpsc::TryRecvError::Disconnected)=>{template_wait=None;}
                 }
             }
-            while let Some(input) = buffered.pop_front() {
+            // Only input queued during this expansion belongs to the original field.
+            let mut replay = guard.take();
+            while let Some(input) = recovery::next_buffered(&mut buffered, |key| key.event.value() == 0, || {
+                let Some(proof) = &replay else { return Ok(true); };
+                progress.fetch_add(1, Ordering::SeqCst);
+                if proof.focused(probes, Self::target()?.as_deref()) && context.poll_change(None, true)? == ContextChange::None { return Ok(true); }
+                capture.reset(); engine.feed(Input::Cancel); recovery = Recovery::default(); target = None;
+                Ok(false)
+            })? {
                 let event = input.event;
                 let code = KeyCode(event.code());
                 let logical = keyboard.transition(&input);
@@ -694,6 +700,7 @@ impl Session {
                             pressed.remove(&code.0);
                             if !Self::wait_for_forwarded_keys(&mut keyboard, &mut output, &mut buffered, &mut pressed, Instant::now() + Duration::from_secs(3),&capture)? || proof.as_ref().is_some_and(|candidate| !candidate.valid(probes)) || Self::target()? != Some(destination.clone()) || context.poll_change(Some(&destination), proof.is_some())? != ContextChange::None {
                                 if proof.is_none() && code==KeyCode::KEY_SPACE {output.emit(&[event])?;pressed.insert(code.0);} else {suppressed.insert((input.device,code.0));}
+                                if proof.is_some() { replay = proof; }
                                 target = None;
                                 continue;
                             }
@@ -711,7 +718,9 @@ impl Session {
                                 }
                                 eprintln!("Prompted expansion requires the TypeRelay panel; abbreviation left unchanged");
                                 std::thread::spawn(||{let _=std::process::Command::new("notify-send").args(["TypeRelay","Prompted expansion requires the TypeRelay panel. Your abbreviation was left unchanged."]).output();});
-                                if code==KeyCode::KEY_SPACE && context.current(target.as_deref(), &mut guard, probes)? {output.emit(&Self::stroke(KeyCode::KEY_SPACE,false))?;} guard=None; target=None; continue;
+                                if code==KeyCode::KEY_SPACE && context.current(target.as_deref(), &mut guard, probes)? {output.emit(&Self::stroke(KeyCode::KEY_SPACE,false))?;}
+                                if guard.is_some() { replay = guard.take(); }
+                                target=None; continue;
                             }
                             if expansion.requires_paste() {
                                 paste = Some(PasteState { job: PasteJob::start(expansion.text.clone()), expansion, target: target.clone(), reply: None, generation:*input_generation, started: false, sent: false, cancelled: false, restore_space:code==KeyCode::KEY_SPACE,confirm_enter:matched_enter,cursor:None,cursor_remaining:None });
