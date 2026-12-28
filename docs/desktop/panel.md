@@ -5,7 +5,7 @@ description: "Pin snippets, create personal lists and switch tabs with keyboard 
 
 # Search panel
 
-Press **Ctrl+Shift+;** or click the **T** icon in the tray or menu bar. **All snippets** opens with the snippets you can read on this device. Scroll or use the arrow keys to browse. Type an abbreviation, title or part of the text to search the current tab. Each result shows its library and a preview.
+Press **Ctrl+Shift+;** or click the **T** icon in the tray or menu bar. **All snippets** opens with the first available snippet selected. Scroll or use the arrow keys to browse. Type an abbreviation, title or part of the text to search the current tab. Each result shows its library and a preview.
 
 Click a result once, or use arrow keys and **Enter**, to insert into the previously active application. Press **Ctrl+C** or **Super/Command+C** to copy the highlighted result, even while the search field has focus; the **Copy** button does the same. TypeRelay rechecks the snippet revision and access before using it. **Escape** or an outside click dismisses the panel.
 

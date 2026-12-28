@@ -1205,18 +1205,37 @@ for(const change of ['tab','query','round trip','pending query'])test(`copy resp
  }finally{f.dom.window.close();}
 });
 
-test('copy after an abbreviation prompt opens All snippets without paging to the template',async()=>{
- const rows=Array.from({length:51},(_,i)=>Fixture.hit(String(i)));
+for(const prompted of [false,true])test(`fresh session selects the first snippet after sync cleared the previous selection (${prompted?'abbreviation prompt':'normal reopen'})`,async()=>{
+ const rows=Array.from({length:52},(_,i)=>Fixture.hit(String(i)));
  const f=await Fixture.launcher(rows);
  try{
-  const {panel}=f;
+  const {panel,callbacks,document,press,calls}=f;
+  rows.shift();
+  await callbacks['background-sync']();
+  assert.equal(panel.list.querySelector('[aria-selected=true]'),null);
+  assert.equal(document.querySelector('#copy').disabled,true);
+  callbacks['panel-dismissed']({payload:2});
+
+  const initial=Promise.withResolvers();
   const invoke=panel.invoke;
-  panel.invoke=(name,args)=>name==='prepare_template'?{fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]}:invoke(name,args);
-  await panel.open({generation:2,prompt:rows.at(-1),theme:{}});
-  await panel.commit(panel.filling,'copy');await panel.searchTask;
+  panel.invoke=async(name,args)=>{
+   if(name==='search')await initial.promise;
+   if(name==='prepare_template'&&args.hit===rows.at(-1))return {fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]};
+   return invoke(name,args);
+  };
+  await callbacks['panel-open']({payload:{generation:3,prompt:prompted?rows.at(-1):null,theme:{}}});
+  initial.resolve();await panel.searchTask;
+  if(prompted){
+   await panel.commit(panel.filling,'copy');await panel.searchTask;
+   assert.equal(calls.find(call=>call.name==='copy_snippet').args.hit,rows.at(-1));
+  }
   assert.equal(panel.groups.tab,0);
   assert.equal(panel.rows.length,50);
   assert.equal(panel.rows[panel.index],rows[0]);
+  assert.equal(panel.list.firstElementChild.getAttribute('aria-selected'),'true');
+  assert.equal(document.querySelector('#copy').disabled,false);
+  press('Enter');await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.find(call=>call.name==='insert').args.hit,rows[0]);
  }finally{f.dom.window.close();}
 });
 
