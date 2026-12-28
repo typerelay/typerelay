@@ -18,6 +18,10 @@ html(lang="en")
 				.brand
 					img(src="icon.svg" alt="" width="24" height="24")
 					h1#window-title TypeRelay
+				button#open-help.icon-button(type="button" aria-label="Shortcuts and help" title="Shortcuts and help" aria-haspopup="dialog" aria-controls="launcher-help")
+					svg(viewBox="0 0 24 24" aria-hidden="true")
+						circle(cx="12" cy="12" r="9")
+						path(d="M9 9a3 3 0 1 1 4.5 2.6c-1 .6-1.5 1-1.5 2.1M12 17h.01")
 				button#open-settings.icon-button(type="button" aria-label="Open settings" title="Settings")
 					span(aria-hidden="true") ⚙︎
 				button#close.icon-button(type="button" aria-label="Close TypeRelay") ×
@@ -85,6 +89,10 @@ html(lang="en")
 								path(d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z")
 							span#preview-library
 							code#preview-abbreviation
+					button#preview-list.secondary(type="button" title="Add to list" aria-label="Add to list" aria-haspopup="dialog" aria-controls="list-picker" disabled)
+						svg(viewBox="0 0 24 24" aria-hidden="true")
+							path(d="M3 5h16M3 11h10M3 17h6M17 13v8M13 17h8")
+						span Add to list
 					button#preview-pin.icon-button(type="button")
 						+pinIcon()
 				pre#preview-body(tabindex="0" aria-labelledby="preview-title" aria-live="polite")
@@ -286,6 +294,53 @@ html(lang="en")
 						button.about-link(type="button" data-about-url="https://mailtwine.com")
 							strong Mailtwine
 							span.about-arrow(aria-hidden="true") ↗
+		#list-feedback(role="status" hidden)
+		dialog#list-picker(aria-labelledby="picker-title")
+			.dialog-heading
+				h2#picker-title Add to list
+				button.icon-button(type="button" aria-label="Close list picker") ×
+			#list-choices
+			button#picker-create(type="button") + New list
+		template#list-choice
+			button(type="button")
+				span
+				small(hidden) ✓ Added
+		dialog#launcher-help(aria-labelledby="help-title")
+			.dialog-heading
+				h2#help-title Shortcuts and help
+				button.icon-button(type="button" aria-label="Close help") ×
+			.help-content(tabindex="0")
+				p Drag a snippet onto a custom tab or press Space and choose #[strong Add to list]. You can add a snippet to several lists.
+				h3 Find and use snippets
+				dl
+					dt#help-shortcut
+					dd Open TypeRelay
+					dt ↑ / ↓
+					dd Select a result
+					dt Space
+					dd Preview or go back. While typing, press ↑ or ↓ first to preview.
+					dt Enter
+					dd Insert a snippet or submit a single-line form
+					dt#help-copy
+					dd Copy the selected snippet
+					dt#help-fill
+					dd Submit a template with multiple lines
+					dt Esc
+					dd Go back, cancel a drag or edit, or close the launcher
+				h3 Organize snippets
+				p Click the pin to keep a snippet in #[strong Pinned]. Click #[strong +] to create a list or the pencil to edit one.
+				p Drag a custom tab to reorder it. Hold near either edge to scroll while dragging. Use the wheel over the tabs or click the arrows to scroll.
+				dl
+					dt Ctrl+[ / Ctrl+]
+					dd Switch to the previous or next tab
+					dt ← / →
+					dd Switch tabs when a tab has focus
+					dt Alt+← / Alt+→
+					dd Move a focused custom tab
+					dt Enter
+					dd In the list editor search field, toggle the highlighted snippet
+					dt Tab / Shift+Tab
+					dd Move focus forward or back
 		template#list-tab
 			button(type="button" role="tab" aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight" aria-controls="snippet-panel" aria-selected="false")
 				span.tab-name

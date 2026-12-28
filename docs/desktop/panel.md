@@ -1,6 +1,6 @@
 ---
 title: "TypeRelay Desktop launcher | Preview, edit and pin snippets"
-description: "Press Space to preview a full snippet in TypeRelay Desktop. Copy it, open it in the terminal editor, or organize snippets with pins and custom lists."
+description: "Learn TypeRelay Desktop shortcuts, preview snippets with Space, and add snippets to custom lists from the preview or by dragging them onto a tab."
 ---
 
 # Search panel
@@ -9,12 +9,15 @@ Press **Ctrl+Shift+;** or click the **T** icon in the tray or menu bar. **All sn
 
 Click a result once, or use the arrow keys and **Enter**, to insert it into the previously active application. **Copy**, **Ctrl+C** and **Super/Command+C** copy the highlighted result, even while the search field has focus. TypeRelay rechecks the snippet revision and access before using it. From the results, press **Escape** or click outside the panel to close it.
 
+Click **?** next to Settings for keyboard shortcuts and tips on using lists. The first shortcut shows how to open TypeRelay on your device.
+
 ## Preview and edit a snippet
 
 Press **Space** while browsing or click **Preview** to read the full snippet. While you type a search, **Space** adds a space between words. Press **↑** or **↓** to select a result, then press **Space** to preview it.
 
 Scroll through long snippets with the arrow keys. The preview shows template fields and key actions without running them.
 
+- Choose **Add to list** and pick a list. A check mark shows which lists already contain this snippet. Choose **+ New list** to start a list with the snippet already selected.
 - Choose **Edit** to open this snippet in the TypeRelay terminal editor (TUI). Read-only libraries disable **Edit**.
 - Choose **Copy** to copy the snippet or press **Enter** to insert it. If the template needs answers, TypeRelay opens the fill form.
 - Press **Space** or **Escape** to return to the same tab, search and scroll position.
@@ -24,6 +27,8 @@ If you switch previews during sync, the new preview stays open even if the snipp
 ## Pin snippets and switch tabs
 
 Click the pin next to a snippet to add it to **Pinned**. Click the filled pin to remove it. Clicking the pin leaves the launcher open and keeps the snippet in its original library.
+
+Drag a search result onto a custom tab to add the snippet to that list. Hold it near an edge of the tab row to reach more lists. Release it on the highlighted tab or press **Escape** to cancel. The snippet stays in its original library and any other lists.
 
 The number on **Pinned** and each custom tab shows how many snippets the list contains. Searching leaves the count unchanged. If the tabs don’t fit, click the arrows at either end or use the mouse wheel over the tabs to scroll sideways. Your selected list stays open.
 

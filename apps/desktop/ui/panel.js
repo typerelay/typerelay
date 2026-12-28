@@ -31,6 +31,20 @@ class Panel {
 		this.previewKey=this.previewButton.querySelector('.keycap');
 		this.previewBody=document.querySelector('#preview-body');
 		this.previewButton.onclick=()=>this.preview();
+		this.help=document.querySelector('#launcher-help');
+		document.querySelector('#open-help').onclick=()=>{
+			this.groups.feedback.hidden=true;
+			const mac=document.body.dataset.os==='macos';
+			document.querySelector('#help-shortcut').textContent=this.shortcut?.replace(/Semicolon$/i,';')||'Unavailable';
+			document.querySelector('#help-copy').textContent=mac?'⌘C / Ctrl+C':'Ctrl+C / Super+C';
+			document.querySelector('#help-fill').textContent=mac?'⌘Enter / Ctrl+Enter':'Ctrl+Enter / Super+Enter';
+			this.help.showModal();
+			this.help.querySelector('.help-content').scrollTop=0;
+		};
+		for(const dialog of [this.help,this.groups.picker]){
+			dialog.querySelector('.icon-button').onclick=()=>dialog.close();
+			dialog.onclick=event=>{if(event.target===dialog)dialog.close();};
+		}
 		document.querySelector('#preview-back').onclick=document.querySelector('#preview-return').onclick=()=>this.back();
 		document.querySelector('#preview-insert').onclick=()=>this.insert();
 		document.querySelector('#preview-copy').onclick=()=>{this.focusResults();this.copy();};
@@ -44,6 +58,7 @@ class Panel {
 		document.querySelector('#clear-search').onclick=()=>{this.query.value='';void this.search(++this.sequence);this.query.focus({preventScroll:true});};
 		document.addEventListener('keydown',event=>{
 			if(event.isComposing||event.keyCode===229||Swal.isVisible?.())return;
+			if(this.help.open||this.groups.picker.open)return;
 			if(this.groups.draft){
 				if(event.key==='Escape'){event.preventDefault();this.groups.finish(this.groups.tab);}
 				else if(event.target===this.query&&event.key==='Enter'){event.preventDefault();if(!this.searching)this.list.children[this.index]?.querySelector('.result-member').click();}
@@ -59,7 +74,7 @@ class Panel {
 			if(this.filling){if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();document.querySelector('#fill-form').requestSubmit();}return;}
 			if(!document.querySelector('#settings-view').hidden||!document.querySelector('#suggestions-view').hidden)return;
 			if(event.key.toLowerCase()==='c'&&(event.ctrlKey||event.metaKey)&&!event.altKey){if(this.rows.length||this.query.value){event.preventDefault();this.copy();}return;}
-			if(event.key==='Enter'&&!event.target.closest?.('button')){event.preventDefault();this.insert();return;}
+			if(event.key==='Enter'&&!event.target.closest?.('button')){event.preventDefault();if(!event.repeat)this.insert();return;}
 			if(event.key===' '&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey&&!event.target.closest?.('button')&&(this.detail||(!this.previewKey.hidden&&!this.previewButton.disabled))){
 				event.preventDefault();
 				if(!event.repeat)this.detail?this.back():this.preview();
@@ -83,7 +98,7 @@ class Panel {
 		}
 		for(const button of document.querySelectorAll('[data-settings-tab]'))button.onclick=()=>this.settingsPage(button.dataset.settingsTab);
 		for(const button of document.querySelectorAll('[data-about-url]'))button.onclick=()=>this.action(()=>this.invoke('open_web_app',{url:button.dataset.aboutUrl}));
-		document.querySelector('#settings-form').onsubmit=event=>{event.preventDefault();this.action(async()=>{await this.invoke('save_settings',{config:{shortcut:document.querySelector('#shortcut').value,launch_at_login:document.querySelector('#autostart').checked,keyboard:document.querySelector('#keyboard-setting').hidden?this.keyboard||'':document.querySelector('#keyboard').value}});await this.notify('Settings saved');});};
+		document.querySelector('#settings-form').onsubmit=event=>{event.preventDefault();this.action(async()=>{const shortcut=document.querySelector('#shortcut').value;await this.invoke('save_settings',{config:{shortcut,launch_at_login:document.querySelector('#autostart').checked,keyboard:document.querySelector('#keyboard-setting').hidden?this.keyboard||'':document.querySelector('#keyboard').value}});this.shortcut=shortcut;await this.notify('Settings saved');});};
 		document.querySelector('#open-accessibility').onclick=()=>this.action(async()=>{await this.invoke('open_accessibility_settings');await this.notify('Enable TypeRelay in Accessibility, then return here.');});
 		document.querySelector('#open-notifications').onclick=()=>this.action(async()=>{await this.invoke('open_notification_settings');});
 		document.querySelector('#open-input-monitoring').onclick=()=>this.action(async()=>{await this.invoke('open_input_monitoring_settings');await this.notify('Enable TypeRelay in Input Monitoring, then return here.');});
@@ -118,7 +133,7 @@ class Panel {
 			if(sequence===this.openSequence&&timer===this.titlebarTimer)document.querySelector('#close').hidden=visible===true;
 		},60);
 	}
-	configure(value){if(!this.settingsEdits.has('shortcut'))document.querySelector('#shortcut').value=value.config.shortcut;if(!this.settingsEdits.has('autostart'))document.querySelector('#autostart').checked=value.config.launch_at_login;this.configureKeyboard(value);if(!this.settingsEdits.has('server')&&value.server&&value.server!==this.savedServer){this.serverRegion.set(value.server);this.savedServer=value.server;}if(value.version)document.querySelector('#app-version').textContent='Version '+value.version;this.connection(value.connection_state||(value.connected?'connected':'disconnected'),value.auth_error);this.empty=!!value.empty;this.configurePermissions(value);this.render();}
+	configure(value){this.shortcut=value.config.shortcut;if(!this.settingsEdits.has('shortcut'))document.querySelector('#shortcut').value=value.config.shortcut;if(!this.settingsEdits.has('autostart'))document.querySelector('#autostart').checked=value.config.launch_at_login;this.configureKeyboard(value);if(!this.settingsEdits.has('server')&&value.server&&value.server!==this.savedServer){this.serverRegion.set(value.server);this.savedServer=value.server;}if(value.version)document.querySelector('#app-version').textContent='Version '+value.version;this.connection(value.connection_state||(value.connected?'connected':'disconnected'),value.auth_error);this.empty=!!value.empty;this.configurePermissions(value);this.render();}
 	configurePermissions(value){for(const [name,allowed]of[['accessibility',!!value.accessibility],['input-monitoring',!!value.input_monitoring]]){const card=document.querySelector('#'+name+'-card');const state=document.querySelector('#'+name+'-state');state.textContent=allowed?'Approved':'Required';state.dataset.allowed=String(allowed);card.hidden=false;card.querySelector('button').hidden=allowed;}const notifications=document.querySelector('#notifications-state');notifications.textContent=value.notifications===true?'Enabled':value.notifications===false?'Disabled':'Unavailable';notifications.dataset.allowed=String(value.notifications===true);}
 	inputHealth(value){if(!value)return;if(value.heartbeat_ms&&value.heartbeat_ms<(this.inputHealthAt||0))return;this.inputHealthAt=value.heartbeat_ms||this.inputHealthAt;const node=document.querySelector('#input-health');if(!node)return;const message=value?.message||'';node.textContent=message;node.hidden=!message;node.dataset.state=value?.state||'';}
 	configureKeyboard(value){this.inputHealth(value.input_health);this.keyboard=value.config.keyboard||'';const keyboardSetting=document.querySelector('#keyboard-setting');keyboardSetting.hidden=value.theme?.os!=='linux';document.querySelector('#keyboard-card').hidden=keyboardSetting.hidden;const select=document.querySelector('#keyboard');const selected=this.settingsEdits.has('keyboard')?select.value:this.keyboard;const existing=new Map([...select.options].filter(option=>option.value).map(option=>[option.value,option]));const names=new Set(value.keyboards||[]);if(this.keyboard)names.add(this.keyboard);if(selected)names.add(selected);for(const name of names){let option=existing.get(name);if(!option){option=document.querySelector('#keyboard-option-template').content.firstElementChild.cloneNode(true);option.value=name;select.append(option);}option.textContent=name+(value.keyboards?.includes(name)?'':' (disconnected)');existing.delete(name);}for(const option of existing.values())option.remove();select.value=selected;}
@@ -358,7 +373,7 @@ class Panel {
 				node=document.querySelector('#result-template').content.firstElementChild.cloneNode(true);
 				node.dataset.key=key;
 				node.onclick=event=>{
-					if(event.target.closest('button,input')||this.searching)return;
+					if(event.target.closest('button,input')||this.searching||(this.groups.dragged&&event.detail))return;
 					this.select(node._index);
 					if(this.groups.draft)node.querySelector('.result-member').click();
 					else this.insert();
@@ -455,6 +470,9 @@ class Panel {
 		}
 	}
 	back(focus=true){
+		if(!focus){this.groups.cancelDrag?.();this.groups.feedback.hidden=true;}
+		if(this.help.open)this.help.close();
+		if(this.groups.picker.open)this.groups.picker.close();
 		if(!this.detail)return;
 		document.querySelector('#preview-view').hidden=true;
 		document.querySelector('#search-view').removeAttribute('inert');

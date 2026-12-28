@@ -11,6 +11,8 @@ class Fixture {
   dom.window.setInterval=(callback,delay)=>timers.set(delay,callback);
   const style=dom.window.document.createElement('style');style.textContent=await readFile('ui/panel.css','utf8');dom.window.document.head.append(style);
   dom.window.HTMLElement.prototype.scrollIntoView=()=>{};
+  dom.window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  dom.window.HTMLDialogElement.prototype.close=function(){this.open=false;};
   dom.window.ResizeObserver=class {
    constructor(callback){this.callback=callback;}
    observe(node){node.resize=this.callback;}
@@ -325,6 +327,149 @@ test('overflow arrows and wheel scroll tabs without switching lists or stealing 
   assert.equal(panel.groups.tab,0);
   width=300;strip.resize();
   assert.ok(left.hidden&&right.hidden);
+ }finally{f.dom.window.close();}
+});
+
+test('dragging a result adds its library and ID once and never inserts or switches tabs',async()=>{
+ const other={...Fixture.hit('a'),library:'other',can_edit:false};
+ const f=await Fixture.launcher([Fixture.hit('a'),other],[{name:'Work',members:[['one','a']]}]);
+ try{
+  const {panel,document,dom,press}=f;
+  const {groups}=panel;
+  const tab=groups.tabs.children[2];
+  const row=panel.list.children[1];
+  const title=row.querySelector('.result-title');
+  const click=()=>title.dispatchEvent(new dom.window.MouseEvent('click',{detail:1,bubbles:true}));
+  const pointer=(type,x,y)=>title.dispatchEvent(new dom.window.PointerEvent(type,{isPrimary:true,pointerId:1,clientX:x,clientY:y,bubbles:true,cancelable:true}));
+  row.setPointerCapture=()=>{};
+  groups.strip.getBoundingClientRect=groups.tabs.getBoundingClientRect=()=>({left:0,right:300,top:0,bottom:40});
+  tab.getBoundingClientRect=()=>({left:200,right:300});
+  let inserted=0;
+  panel.insert=()=>inserted++;
+  panel.query.value='Title';
+  panel.list.scrollTop=92;
+  for(const [x,y,cancel] of [[50,20],[150,20],[250,90],[250,20,true]]){
+   pointer('pointerdown',100,100);pointer('pointermove',x,y);
+   if(cancel)press('Escape');
+   pointer('pointerup',x,y);click();
+  }
+  pointer('pointerdown',100,100);pointer('pointermove',250,20);
+  document.dispatchEvent(new dom.window.PointerEvent('lostpointercapture',{pointerId:1}));
+  assert.equal(document.querySelector('[data-drop],.dragging'),null);
+  await groups.writeTask;
+  assert.equal(tab.querySelector('.tab-count').textContent,'1');
+  for(let i=0;i<2;i++){
+   pointer('pointerdown',100,100);pointer('pointermove',250,20);
+   assert.equal(tab.dataset.drop,'add');
+   pointer('pointerup',250,20);click();
+   await groups.writeTask;
+   assert.equal(document.querySelector('#list-feedback').textContent,i?'Already in Work':'Added to Work');
+  }
+  assert.equal(inserted,0);
+  assert.equal(groups.tab,0);
+  assert.equal(panel.index,0);
+  assert.equal(panel.query.value,'Title');
+  assert.equal(panel.list.scrollTop,92);
+  assert.equal(document.querySelector('[data-drop],.dragging'),null);
+  await groups.load();
+  assert.equal(tab.querySelector('.tab-count').textContent,'2');
+  assert.deepEqual(groups.data.lists[0].members,[['one','a'],['other','a']]);
+  pointer('pointerdown',100,100);pointer('pointerup',100,100);click();
+  assert.equal(inserted,1);
+ }finally{f.dom.window.close();}
+});
+
+test('Space preview adds to a list, shows memberships and seeds a new list with the previewed snippet',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('a'),Fixture.hit('b')],[{name:'<Work>',members:[['one','a']]},{name:'Home',members:[]}]);
+ try{
+  const {panel,document,press}=f;
+  const groups=panel.groups;
+  press(' ');await new Promise(resolve=>setImmediate(resolve));
+  const detail=panel.detail;
+  const choices=document.querySelector('#list-choices');
+  const add=document.querySelector('#preview-list');
+  add.click();
+  assert.ok(groups.picker.open);
+  assert.equal(choices.children[0].querySelector('span').textContent,'<Work>');
+  assert.equal(choices.children[0].disabled,true);
+  choices.children[1].click();await groups.writeTask;
+  assert.ok(!groups.picker.open);
+  assert.equal(panel.detail,detail);
+  assert.equal(document.activeElement,panel.previewBody);
+  let inserted=false;
+  panel.insert=()=>inserted=true;
+  press('Enter',{repeat:true});
+  assert.equal(inserted,false);
+  assert.deepEqual(groups.data.lists[1].members,[['one','a']]);
+  add.click();
+  assert.equal(choices.children[1].disabled,true);
+  document.querySelector('#picker-create').click();await panel.searchTask;
+  assert.ok(!groups.picker.open&&!panel.detail);
+  assert.equal(groups.draft.members.size,1);
+  assert.ok(document.querySelector('.result-member').checked);
+  groups.name.value='New';
+  await groups.save();await panel.searchTask;
+  assert.deepEqual(groups.data.lists[2].members,[['one','a']]);
+  assert.equal(groups.tab,4);
+ }finally{f.dom.window.close();}
+});
+
+test('adding a snippet waits for pending pins and failed writes leave list counts unchanged',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('a')],[{name:'Work',members:[]},{name:'Home',members:[]}]);
+ try{
+  const {panel,document}=f;
+  const groups=panel.groups;
+  const delayed=Promise.withResolvers();
+  const invoke=panel.invoke;
+  panel.invoke=async(name,args)=>{
+   if(name==='launcher_lists'&&args.value){
+    if(args.value.lists[1].members.length)throw Error('Disk full');
+    await delayed.promise;
+   }
+   return invoke(name,args);
+  };
+  document.querySelector('.result-pin').click();
+  await Promise.resolve();
+  groups.add(panel.rows[0],'Work');
+  groups.tabs.children[2].click();await panel.searchTask;
+  assert.equal(panel.rows.length,0);
+  delayed.resolve();await groups.writeTask;await panel.searchTask;
+  assert.equal(panel.rows[0].id,'a');
+  groups.add(panel.rows[0],'Home');await groups.writeTask;
+  assert.equal(panel.lastStatus,'Disk full');
+  assert.deepEqual(groups.data.pins,[['one','a']]);
+  assert.deepEqual(groups.data.lists[0].members,[['one','a']]);
+  assert.equal(groups.tabs.children[3].querySelector('.tab-count').textContent,'0');
+ }finally{f.dom.window.close();}
+});
+
+test('help shows the saved shortcut, explains drag and drop and isolates launcher keys',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('a')]);
+ try{
+  const {panel,document,press,calls}=f;
+  document.querySelector('#shortcut').value='Alt+Q';
+  const help=document.querySelector('#open-help');
+  assert.equal(help.nextElementSibling.id,'open-settings');
+  help.click();
+  assert.ok(panel.help.open);
+  assert.equal(document.querySelector('#help-shortcut').textContent,'Ctrl+Shift+;');
+  assert.match(panel.help.textContent,/Drag a snippet onto a custom tab/);
+  press('Enter');press(' ');press('c',{ctrlKey:true});press(']',{ctrlKey:true});press('Escape');
+  assert.equal(panel.groups.tab,0);
+  assert.ok(!panel.detail);
+  assert.ok(!calls.some(call=>['insert','copy_snippet','dismiss'].includes(call.name)));
+  panel.help.querySelector('button').click();
+  assert.ok(!panel.help.open);
+  panel.shortcut=undefined;
+  help.click();
+  assert.equal(document.querySelector('#help-shortcut').textContent,'Unavailable');
+  panel.help.querySelector('button').click();
+  press(' ');await new Promise(resolve=>setImmediate(resolve));
+  document.querySelector('#preview-list').click();
+  assert.ok(panel.groups.picker.open);
+  assert.equal(document.querySelector('#list-choices').children.length,0);
+  await panel.open({generation:3,theme:{os:'linux'}});
+  assert.ok(!panel.groups.picker.open&&!panel.detail);
  }finally{f.dom.window.close();}
 });
 
