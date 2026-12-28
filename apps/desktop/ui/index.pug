@@ -32,10 +32,17 @@ html(lang="en")
 					input#query(type="search" autocomplete="off" spellcheck="false" aria-controls="results")
 					button#clear-search.icon-button(type="button" hidden aria-label="Clear search" title="Clear search") ×
 				#list-bar
-					#list-tabs(role="tablist" aria-label="Snippet lists")
-						button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="true") All snippets
-						button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="false") Pinned
-							span#pin-count.tab-count 0
+					#list-strip
+						button#list-left.icon-button(type="button" hidden aria-controls="list-tabs" title="Scroll tabs left" aria-label="Scroll tabs left")
+							svg(viewBox="0 0 24 24" aria-hidden="true")
+								path(d="m15 5-7 7 7 7")
+						#list-tabs(role="tablist" aria-label="Snippet lists")
+							button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="true") All snippets
+							button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="false") Pinned
+								span#pin-count.tab-count 0
+						button#list-right.icon-button(type="button" hidden aria-controls="list-tabs" title="Scroll tabs right" aria-label="Scroll tabs right")
+							svg(viewBox="0 0 24 24" aria-hidden="true")
+								path(d="m9 5 7 7-7 7")
 					button#edit-list.icon-button(type="button" hidden title="Edit list" aria-label="Edit list")
 						svg(viewBox="0 0 24 24" aria-hidden="true")
 							path(d="M15 5l4 4M4 16L17 3a2 2 0 0 1 3 3L7 19l-4 1z")

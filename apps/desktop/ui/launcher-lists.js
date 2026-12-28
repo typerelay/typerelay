@@ -7,6 +7,22 @@ export class LauncherLists {
 		this.pinTask=Promise.resolve();
 		this.tabs=document.querySelector('#list-tabs');
 		this.name=document.querySelector('#list-name');
+		this.strip=document.querySelector('#list-strip');
+		this.left=document.querySelector('#list-left');
+		this.right=document.querySelector('#list-right');
+		for(const [button,direction] of [[this.left,-1],[this.right,1]]){
+			button.onclick=()=>{
+				if(button.getAttribute('aria-disabled')!=='true')this.tabs.scrollLeft+=direction*this.tabs.clientWidth*.8;
+			};
+		}
+		this.tabs.onscroll=()=>this.updateArrows();
+		this.strip.addEventListener('wheel',event=>{
+			if(this.left.hidden||event.ctrlKey||event.metaKey||Math.abs(event.deltaY)<=Math.abs(event.deltaX))return;
+			event.preventDefault();
+			const unit=event.deltaMode===1?this.tabs.clientHeight:event.deltaMode===2?this.tabs.clientWidth:1;
+			this.tabs.scrollLeft+=event.deltaY*unit;
+		},{passive:false});
+		new ResizeObserver(()=>this.layoutTabs()).observe(this.strip);
 		this.tabs.onclick=event=>{
 			const button=event.target.closest('button');
 			if(button)this.switchTo([...this.tabs.children].indexOf(button));
@@ -38,7 +54,7 @@ export class LauncherLists {
 			const previous=this.ready&&this.pinned;
 			this.data=data;
 			this.ready=true;
-			this.renderTabs();
+			this.renderTabs(false);
 			if(JSON.stringify(before)!==JSON.stringify(this.members)&&!document.querySelector('#search-view').hidden)await this.panel.search(++this.panel.sequence,true);
 			if(!this.draft)this.panel.rows.forEach((row,i)=>{
 				const key=JSON.stringify([row.library,row.id]);
@@ -46,7 +62,7 @@ export class LauncherLists {
 			});
 		}catch(error){if(version===this.version)await this.panel.notify(error,true);}
 	}
-	renderTabs(){
+	renderTabs(reveal=true){
 		const {pins,lists}=this.data;
 		this.pinned=new Set(pins.map(pair=>JSON.stringify(pair)));
 		document.querySelector('#pin-count').textContent=pins.length;
@@ -65,7 +81,20 @@ export class LauncherLists {
 		document.querySelector('#new-list').disabled=!this.ready;
 		document.querySelector('#edit-list').hidden=this.tab<2;
 		document.querySelector('#snippet-panel').setAttribute('aria-label',this.draft?'Choose snippets':this.tabs.children[this.tab].firstChild.textContent);
-		this.tabs.children[this.tab].scrollIntoView({block:'nearest',inline:'nearest'});
+		this.layoutTabs(reveal);
+	}
+	layoutTabs(reveal=true){
+		if(!this.strip.clientWidth)return;
+		// Measure the whole strip so the arrows never create their own overflow.
+		this.left.hidden=this.right.hidden=this.tabs.scrollWidth<=this.strip.clientWidth;
+		if(reveal)this.tabs.children[this.tab].scrollIntoView({block:'nearest',inline:'nearest'});
+		this.updateArrows();
+	}
+	updateArrows(){
+		const {scrollLeft,scrollWidth,clientWidth}=this.tabs;
+		// Keep focus at the edge so repeated Enter cannot fall through to snippet insertion.
+		this.left.setAttribute('aria-disabled',String(scrollLeft<=0));
+		this.right.setAttribute('aria-disabled',String(scrollLeft+clientWidth>=scrollWidth-1));
 	}
 	cycle(direction){
 		const count=this.tabs.children.length;
@@ -162,7 +191,7 @@ export class LauncherLists {
 		button.disabled=true;
 		try{
 			this.data=await this.panel.invoke('launcher_lists',{value});
-			this.renderTabs();
+			this.renderTabs(false);
 			return true;
 		}catch(error){
 			await this.panel.notify(error,true);

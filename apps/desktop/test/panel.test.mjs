@@ -11,6 +11,10 @@ class Fixture {
   dom.window.setInterval=(callback,delay)=>timers.set(delay,callback);
   const style=dom.window.document.createElement('style');style.textContent=await readFile('ui/panel.css','utf8');dom.window.document.head.append(style);
   dom.window.HTMLElement.prototype.scrollIntoView=()=>{};
+  dom.window.ResizeObserver=class {
+   constructor(callback){this.callback=callback;}
+   observe(node){node.resize=this.callback;}
+  };
 	  dom.window.Swal={fire:async()=>({isConfirmed:true})};
   dom.window.__TAURI__={core:{invoke:async(name,args)=>{calls.push({name,args});if(name==='initialize')return{config:{shortcut:'Ctrl+Shift+Semicolon',launch_at_login:false},theme:{os:'linux'},settings:false,accessibility:false,input_monitoring:false,empty:false,version:'1.2.0'};if(name==='launcher_lists')return args.value||{pins:[],lists:[]};if(name==='search'&&!args.query)return [];if(name==='search')return new Promise(resolve=>pending.push({query:args.query,resolve}));if(name==='native_ai')return{model:null,models:[{id:'small',name:'Small',bytes:1000000,publisher:'test',license:'apache-2.0',recommended:true,installed:false,downloaded:0}],download:null};if(name==='libraries'||name==='conflicts'||name==='recovery')return[];if(name==='prepare_template')return{fields:[],steps:[{kind:'text',text:'Literal'}],text:'Literal',enter_actions:0,template:{text:'Literal',variables:{}}};return null;}},event:{listen:(name,callback)=>{callbacks[name]=callback;}}};
   dom.window.eval((await readFile('ui/suggestions.js','utf8')).replace('export class Suggestions','window.Suggestions = class Suggestions'));
@@ -278,6 +282,49 @@ test('blank search browses readable snippets and pins without inserting, even wi
   assert.equal(document.querySelector('#copy').disabled,true);
   assert.match(document.querySelector('#hint').textContent,/pin next to a snippet/);
   assert.equal(f.calls.some(call=>['insert','prepare_template','copy_snippet'].includes(call.name)),false);
+ }finally{f.dom.window.close();}
+});
+
+test('overflow arrows and wheel scroll tabs without switching lists or stealing native gestures',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one')],[{name:'Work',members:[]}]);
+ try{
+  const {document,panel,dom}=f;
+  const tabs=panel.groups.tabs;
+  const strip=tabs.parentElement;
+  const left=document.querySelector('#list-left');
+  const right=document.querySelector('#list-right');
+  const wheel=options=>tabs.dispatchEvent(new dom.window.WheelEvent('wheel',{bubbles:true,cancelable:true,...options}));
+  let width=300;
+  Object.defineProperty(strip,'clientWidth',{get:()=>width});
+  Object.defineProperties(tabs,{scrollWidth:{value:300},clientWidth:{get:()=>left.hidden?width:width-50}});
+  strip.resize();
+  assert.ok(left.hidden&&right.hidden);
+  assert.equal(wheel({deltaY:60}),true);
+  width=200;strip.resize();
+  assert.ok(!left.hidden&&!right.hidden);
+  assert.equal(left.getAttribute('aria-disabled'),'true');
+  assert.equal(right.getAttribute('aria-disabled'),'false');
+  right.click();
+  assert.ok(tabs.scrollLeft>0);
+  tabs.dispatchEvent(new dom.window.Event('scroll'));
+  left.click();
+  assert.equal(tabs.scrollLeft,0);
+  for(const options of [{ctrlKey:true},{metaKey:true},{deltaX:90}])assert.equal(wheel({deltaY:60,...options}),true);
+  assert.equal(wheel({deltaY:60}),false);
+  assert.equal(tabs.scrollLeft,60);
+  tabs.scrollLeft=150;tabs.dispatchEvent(new dom.window.Event('scroll'));
+  assert.equal(left.getAttribute('aria-disabled'),'false');
+  assert.equal(right.getAttribute('aria-disabled'),'true');
+  right.focus();right.click();
+  assert.equal(tabs.scrollLeft,150);
+  tabs.firstElementChild.scrollIntoView=()=>{tabs.scrollLeft=0;};
+  await panel.groups.load();
+  assert.equal(tabs.scrollLeft,150);
+  assert.equal(wheel({deltaY:-1,deltaMode:2}),false);
+  assert.equal(tabs.scrollLeft,0);
+  assert.equal(panel.groups.tab,0);
+  width=300;strip.resize();
+  assert.ok(left.hidden&&right.hidden);
  }finally{f.dom.window.close();}
 });
 

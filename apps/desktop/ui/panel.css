@@ -56,10 +56,13 @@ button.server-advanced { display: inline-flex; align-items: center; gap: .45rem;
 #login-actions .connect-heading { margin: 0; padding-bottom: .75rem; }
 
 #snippet-panel{display:flex;flex-direction:column;flex:1;min-height:0}
-#list-bar,#list-tabs,#list-editor,#results li,.result-control{display:flex;align-items:center}
+#list-bar,#list-strip,#list-tabs,#list-editor,#results li,.result-control{display:flex;align-items:center}
 #list-bar{gap:.45rem;margin:.5rem 0 .12rem}
-#list-tabs{overflow-x:auto;scrollbar-width:thin;gap:.1rem;padding:.18rem;background:color-mix(in srgb,var(--foreground) 8%,transparent);border-radius:.55rem}
-#list-tabs button{display:flex;align-items:center;flex:none;max-width:13rem;white-space:nowrap;background:none;border:0;box-shadow:none;font-size:.88rem;color:var(--secondary)}
+#list-strip{min-width:0}
+#list-strip .icon-button{display:grid;place-items:center;color:var(--foreground)}
+#list-strip .icon-button[aria-disabled=true]{opacity:.45;cursor:default}
+#list-tabs{overflow-x:auto;scrollbar-width:none;gap:.1rem;padding:.18rem;background:color-mix(in srgb,var(--foreground) 8%,transparent);border-radius:.55rem}
+#list-tabs button{display:flex;align-items:center;flex:none;max-width:min(13rem,100%);white-space:nowrap;background:none;border:0;box-shadow:none;font-size:.88rem;color:var(--secondary)}
 #list-tabs button[aria-selected=true]{background:var(--surface-strong);box-shadow:0 .06rem .18rem var(--border);color:var(--foreground);font-weight:600}
 #list-tabs button:focus-visible{outline-offset:-.12rem}
 .tab-name{overflow:hidden;text-overflow:ellipsis}
@@ -76,7 +79,7 @@ button.server-advanced { display: inline-flex; align-items: center; gap: .45rem;
 .result-library{margin-left:auto}
 .result-preview{overflow-wrap:anywhere;margin-bottom:0}
 .result-pin.icon-button{display:grid;place-items:center;width:2.35rem;height:2.35rem}
-.result-pin svg,#edit-list svg{height:1.23rem;width:1.23rem;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round;fill:none}
+.result-pin svg,#edit-list svg,#list-strip svg{height:1.23rem;width:1.23rem;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round;fill:none}
 .result-pin[aria-pressed=true],.result-pin:hover{color:var(--accent)}
 .result-pin[aria-pressed=true] svg{fill:currentColor}
 .result-member{height:1.2rem;width:1.2rem;margin:0 .6rem;cursor:pointer;accent-color:var(--accent)}
