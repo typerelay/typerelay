@@ -75,7 +75,7 @@ test('Space previews the entire highlighted snippet, then restores the same list
   press(' ',{repeat:true});press('ArrowUp');press(']',{ctrlKey:true});
   assert.equal(panel.detail.hit,selected);
   assert.equal(calls.some(call=>['copy_snippet','insert','open_tui'].includes(call.name)),false);
-  document.querySelector('#preview-pin').click();await panel.groups.pinTask;
+  document.querySelector('#preview-pin').click();await panel.groups.writeTask;
   assert.equal(document.querySelector('#preview-pin').getAttribute('aria-pressed'),'true');
   assert.equal(node.querySelector('.result-pin').getAttribute('aria-pressed'),'true');
   assert.equal(press(' '),false);
@@ -325,6 +325,92 @@ test('overflow arrows and wheel scroll tabs without switching lists or stealing 
   assert.equal(panel.groups.tab,0);
   width=300;strip.resize();
   assert.ok(left.hidden&&right.hidden);
+ }finally{f.dom.window.close();}
+});
+
+test('dragging custom tabs keeps the active list, its results and the saved order on reopen',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one'),Fixture.hit('two')],[{name:'One',members:[['one','one']]},{name:'Two',members:[['one','two']]},{name:'Three',members:[]}]);
+ try{
+  const {panel,dom,document}=f;
+  const groups=panel.groups;
+  const tabs=groups.tabs.children;
+  const names=()=>Array.from(tabs).slice(2).map(tab=>tab.title);
+  groups.strip.getBoundingClientRect=groups.tabs.getBoundingClientRect=()=>({left:0,right:500,top:0,bottom:40});
+  Array.from(tabs).forEach((tab,i)=>{
+   tab.getBoundingClientRect=()=>({right:(i+1)*100});
+   tab.setPointerCapture=()=>{};
+  });
+  const pointer=(i,type,x,y=20)=>tabs[i].firstElementChild.dispatchEvent(new dom.window.PointerEvent(type,{isPrimary:true,pointerId:1,clientX:x,clientY:y,bubbles:true,cancelable:true}));
+  tabs[2].click();await panel.searchTask;
+  panel.query.value='Title';await panel.search(++panel.sequence);
+  const row=panel.list.firstElementChild;
+  pointer(3,'pointerdown',350);
+  document.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  pointer(3,'pointerup',350);
+  tabs[3].dispatchEvent(new dom.window.MouseEvent('click',{detail:1,bubbles:true}));
+  assert.equal(groups.tab,2);
+  pointer(2,'pointerdown',250);pointer(2,'pointermove',450);
+  assert.equal(tabs[4].dataset.drop,'after');
+  pointer(2,'pointerup',450);
+  tabs[2].dispatchEvent(new dom.window.MouseEvent('click',{detail:1,bubbles:true}));
+  await groups.writeTask;
+  assert.deepEqual(names(),['Two','Three','One']);
+  assert.equal(groups.tab,4);
+  assert.equal(panel.list.firstElementChild,row);
+  assert.equal(panel.query.value,'Title');
+  assert.equal(groups.members[0][1],'one');
+  assert.equal(document.querySelector('[data-drop],.dragging'),null);
+  pointer(4,'pointerdown',450);pointer(4,'pointermove',250);
+  document.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  pointer(4,'pointerup',250);
+  pointer(4,'pointerdown',450);pointer(4,'pointermove',250);pointer(4,'pointerup',250,90);
+  await groups.writeTask;
+  assert.deepEqual(names(),['Two','Three','One']);
+  groups.data.lists.reverse();
+  await panel.open({generation:2,theme:{os:'linux'}});await panel.searchTask;
+  assert.deepEqual(names(),['Two','Three','One']);
+  groups.tabs.scrollLeft=50;
+  pointer(4,'pointerdown',450);pointer(4,'pointermove',5);
+  const edge=groups.tabs.scrollLeft;
+  pointer(4,'pointerup',5);
+  assert.equal(groups.tabs.scrollLeft,edge);
+  await groups.writeTask;
+  assert.deepEqual(names(),['One','Two','Three']);
+  assert.equal(groups.tab,0);
+  assert.equal(tabs[0].textContent,'All snippets');
+  assert.equal(tabs[1].firstChild.textContent,'Pinned');
+ }finally{f.dom.window.close();}
+});
+
+test('reordering follows the latest selection, queues pin writes and preserves the old order on failure',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one')],[{name:'One',members:[]},{name:'Two',members:[['one','one']]}]);
+ try{
+  const {panel,document,dom}=f;
+  const groups=panel.groups;
+  const tabs=groups.tabs.children;
+  const invoke=panel.invoke;
+  const delayed=Promise.withResolvers();
+  panel.invoke=async(name,args)=>{
+   if(name==='launcher_lists'&&args.value)await delayed.promise;
+   return invoke(name,args);
+  };
+  tabs[2].click();await panel.searchTask;
+  tabs[2].focus();
+  tabs[2].dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'ArrowRight',altKey:true,bubbles:true}));
+  await Promise.resolve();
+  tabs[3].click();await panel.searchTask;
+  document.querySelector('.result-pin').click();
+  delayed.resolve();await groups.writeTask;
+  assert.equal(groups.tab,2);
+  assert.equal(tabs[2].title,'Two');
+  assert.equal(groups.members[0][1],'one');
+  assert.equal(groups.data.pins.length,1);
+  panel.invoke=async(name,args)=>{if(name==='launcher_lists'&&args.value)throw Error('Disk full');return invoke(name,args);};
+  groups.move(0,1);await groups.writeTask;
+  assert.equal(panel.lastStatus,'Disk full');
+  assert.equal(tabs[2].title,'Two');
+  assert.equal(groups.tab,2);
+  assert.equal(groups.saving,false);
  }finally{f.dom.window.close();}
 });
 
@@ -580,7 +666,7 @@ test('rapid pin clicks store each membership and keep the search focused',async(
   const {panel,document}=f;
   const buttons=document.querySelectorAll('.result-pin');
   buttons[0].click();buttons[1].click();
-  await panel.groups.pinTask;
+  await panel.groups.writeTask;
   assert.equal(document.activeElement,panel.query);
   assert.equal(document.querySelector('#pin-count').textContent,'2');
   assert.deepEqual(Array.from(panel.groups.data.pins,item=>item[1]),['one','two']);
@@ -604,9 +690,9 @@ test('a delayed pin updates the current row after switching away and back',async
   press('[',{ctrlKey:true});await panel.searchTask;
   const current=document.querySelector('.result-pin');
   assert.notEqual(current,pin);
-  delayed.resolve();await panel.groups.pinTask;
+  delayed.resolve();await panel.groups.writeTask;
   assert.equal(current.getAttribute('aria-pressed'),'true');
-  current.click();await panel.groups.pinTask;
+  current.click();await panel.groups.writeTask;
   assert.equal(document.querySelector('#pin-count').textContent,'0');
  }finally{f.dom.window.close();}
 });
@@ -616,16 +702,16 @@ test('switching to All during an unpin refresh keeps the reused pin button curre
  try{
   const {panel,document,press}=f;
   const pin=document.querySelector('.result-pin');
-  pin.click();await panel.groups.pinTask;
+  pin.click();await panel.groups.writeTask;
   press(']',{ctrlKey:true});await panel.searchTask;
   const pending=Promise.withResolvers();
   const invoke=panel.invoke;
   panel.invoke=(name,args)=>name==='search'&&args.members?pending.promise:invoke(name,args);
-  pin.click();await panel.groups.pinTask;
+  pin.click();await panel.groups.writeTask;
   press('[',{ctrlKey:true});pending.resolve([]);await panel.searchTask;
   assert.equal(document.querySelector('.result-pin'),pin);
   assert.equal(pin.getAttribute('aria-pressed'),'false');
-  pin.click();await panel.groups.pinTask;
+  pin.click();await panel.groups.writeTask;
   assert.equal(document.querySelector('#pin-count').textContent,'1');
  }finally{f.dom.window.close();}
 });

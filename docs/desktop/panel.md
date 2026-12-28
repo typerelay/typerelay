@@ -27,6 +27,8 @@ Click the pin next to a snippet to add it to **Pinned**. Click the filled pin to
 
 The number on **Pinned** and each custom tab shows how many snippets the list contains. Searching leaves the count unchanged. If the tabs don’t fit, click the arrows at either end or use the mouse wheel over the tabs to scroll sideways. Your selected list stays open.
 
+Drag a custom tab to move it. Hold it near either end of the row to scroll to more tabs. You can also focus a custom tab and press `Alt+Left` or `Alt+Right`. TypeRelay remembers the order on this device. **All snippets** and **Pinned** stay first.
+
 Press `Ctrl+]` for the next tab or `Ctrl+[` for the previous tab. The shortcuts cycle through **All snippets**, **Pinned** and your custom lists. The search text stays in place as you switch tabs. Clear the search to see everything in the current tab.
 
 ## Create and edit a list

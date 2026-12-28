@@ -65,6 +65,12 @@ button.server-advanced { display: inline-flex; align-items: center; gap: .45rem;
 #list-tabs button{display:flex;align-items:center;flex:none;max-width:min(13rem,100%);white-space:nowrap;background:none;border:0;box-shadow:none;font-size:.88rem;color:var(--secondary)}
 #list-tabs button[aria-selected=true]{background:var(--surface-strong);box-shadow:0 .06rem .18rem var(--border);color:var(--foreground);font-weight:600}
 #list-tabs button:focus-visible{outline-offset:-.12rem}
+#list-tabs button:nth-child(n+3){user-select:none;-webkit-user-select:none;touch-action:none}
+#list-tabs button.dragging{opacity:.5;cursor:grabbing}
+#list-tabs button[data-drop]{position:relative}
+#list-tabs button[data-drop]::after{content:"";position:absolute;inset-block:.15rem;width:.18rem;background:var(--accent)}
+#list-tabs button[data-drop=before]::after{left:0}
+#list-tabs button[data-drop=after]::after{right:0}
 .tab-name{overflow:hidden;text-overflow:ellipsis}
 .tab-count{flex:none;margin-left:.4rem;min-width:1.1rem;border-radius:1rem;color:var(--foreground);background:color-mix(in srgb,var(--accent) 13%,transparent);font-size:.68rem;padding:.04rem .25rem}
 #list-bar .icon-button{flex:none;font-size:1.35rem}

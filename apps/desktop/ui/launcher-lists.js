@@ -4,7 +4,7 @@ export class LauncherLists {
 		this.data={pins:[],lists:[]};
 		this.tab=0;
 		this.version=0;
-		this.pinTask=Promise.resolve();
+		this.writeTask=Promise.resolve();
 		this.tabs=document.querySelector('#list-tabs');
 		this.name=document.querySelector('#list-name');
 		this.strip=document.querySelector('#list-strip');
@@ -23,14 +23,21 @@ export class LauncherLists {
 			this.tabs.scrollLeft+=event.deltaY*unit;
 		},{passive:false});
 		new ResizeObserver(()=>this.layoutTabs()).observe(this.strip);
+		this.tabs.onpointerdown=event=>this.startDrag(event);
 		this.tabs.onclick=event=>{
+			if(this.dragged&&event.detail)return;
 			const button=event.target.closest('button');
 			if(button)this.switchTo([...this.tabs.children].indexOf(button));
 		};
 		this.tabs.onkeydown=event=>{
 			if(!['ArrowLeft','ArrowRight'].includes(event.key))return;
 			event.preventDefault();
-			this.cycle(event.key==='ArrowRight'?1:-1);
+			const direction=event.key==='ArrowRight'?1:-1;
+			if(event.altKey){
+				this.move(this.tab-2,this.tab-2+direction);
+				return;
+			}
+			this.cycle(direction);
 			this.tabs.children[this.tab].focus();
 		};
 		document.querySelector('#new-list').onclick=()=>this.edit(-1);
@@ -96,6 +103,78 @@ export class LauncherLists {
 		this.left.setAttribute('aria-disabled',String(scrollLeft<=0));
 		this.right.setAttribute('aria-disabled',String(scrollLeft+clientWidth>=scrollWidth-1));
 	}
+	startDrag(event){
+		if(event.button!==0||!event.isPrimary)return;
+		this.dragged=false;
+		const button=event.target.closest('button');
+		const tabs=[...this.tabs.children].slice(2);
+		const from=tabs.indexOf(button);
+		if(from<0||tabs.length<2||this.saving)return;
+		event.preventDefault();
+		button.setPointerCapture(event.pointerId);
+		let target,frame;
+		const point=({clientX:x,clientY:y},scroll=true)=>{
+			cancelAnimationFrame(frame);
+			target?.removeAttribute('data-drop');
+			target=null;
+			const strip=this.strip.getBoundingClientRect();
+			if(y<strip.top||y>strip.bottom||x<strip.left||x>strip.right)return;
+			const {left,right}=this.tabs.getBoundingClientRect();
+			const step=x<left+16?-6:x>right-16?6:0;
+			const before=this.tabs.scrollLeft;
+			if(scroll&&step)this.tabs.scrollLeft+=step;
+			if(before!==this.tabs.scrollLeft)frame=requestAnimationFrame(()=>point({clientX:x,clientY:y}));
+			const slot=Math.max(left,Math.min(x,right-1));
+			target=tabs.find(tab=>tab.getBoundingClientRect().right>slot)||tabs.at(-1);
+			if(target!==button)target.dataset.drop=tabs.indexOf(target)<from?'before':'after';
+		};
+		const finish=()=>{
+			cancelAnimationFrame(frame);
+			target?.removeAttribute('data-drop');
+			button.classList.remove('dragging');
+			button.onpointermove=button.onpointerup=button.onlostpointercapture=button.onpointercancel=null;
+			window.removeEventListener('blur',abort);
+			document.removeEventListener('keydown',cancel,true);
+		};
+		const abort=()=>{
+			this.dragged=true;
+			finish();
+		};
+		const cancel=e=>{
+			if(e.key!=='Escape'&&!(e.altKey&&['ArrowLeft','ArrowRight'].includes(e.key)))return;
+			e.preventDefault();
+			e.stopPropagation();
+			if(e.key==='Escape')abort();
+		};
+		document.addEventListener('keydown',cancel,true);
+		window.addEventListener('blur',abort);
+		button.onlostpointercapture=button.onpointercancel=abort;
+		button.onpointermove=e=>{
+			if(e.pointerId!==event.pointerId)return;
+			if(!this.dragged&&Math.hypot(e.clientX-event.clientX,e.clientY-event.clientY)<5)return;
+			this.dragged=true;
+			button.classList.add('dragging');
+			point(e);
+		};
+		button.onpointerup=e=>{
+			if(e.pointerId!==event.pointerId)return;
+			if(this.dragged)point(e,false);
+			finish();
+			if(target)this.move(from,tabs.indexOf(target));
+		};
+	}
+	move(from,to){
+		if(this.saving||this.draft||from===to||!this.data.lists[from]||!this.data.lists[to])return;
+		this.writeTask=this.writeTask.then(async()=>{
+			const lists=[...this.data.lists];
+			lists.splice(to,0,...lists.splice(from,1));
+			if(await this.write({...this.data,lists})){
+				const moved=this.tabs.children[to+2];
+				moved.scrollIntoView({block:'nearest',inline:'nearest'});
+				if(this.tabs.contains(document.activeElement))this.tabs.children[this.tab].focus({preventScroll:true});
+			}
+		});
+	}
 	cycle(direction){
 		const count=this.tabs.children.length;
 		this.switchTo((this.tab+direction+count)%count);
@@ -136,8 +215,8 @@ export class LauncherLists {
 			pin.disabled=true;
 			pin.setAttribute('aria-busy','true');
 			this.panel.focusResults();
-			// Each write replaces the saved set, so build it after the previous pin finishes.
-			this.pinTask=this.pinTask.then(async()=>{
+			// Each write replaces the saved set, so build it after the previous write finishes.
+			this.writeTask=this.writeTask.then(async()=>{
 				const pins=this.data.pins.filter(item=>JSON.stringify(item)!==key);
 				if(!pinned)pins.push(pair);
 				const saved=await this.write({...this.data,pins},pin);
@@ -147,7 +226,7 @@ export class LauncherLists {
 				if(!saved)return;
 				if(this.tab===1&&!this.draft)void this.panel.search(++this.panel.sequence,true);
 			});
-			return this.pinTask;
+			return this.writeTask;
 		};
 		if(this.panel.detail&&this.panel.sameSnippet(row,this.panel.detail.hit))this.panel.previewPin(pin);
 	}
@@ -188,9 +267,13 @@ export class LauncherLists {
 		if(this.saving)return false;
 		this.version++;
 		this.setSaving(true);
-		button.disabled=true;
+		if(button)button.disabled=true;
 		try{
-			this.data=await this.panel.invoke('launcher_lists',{value});
+			const saved=await this.panel.invoke('launcher_lists',{value});
+			// Follow the list that is active when the write finishes, even if the user switched tabs.
+			const selected=value.lists.indexOf(this.data.lists[this.tab-2]);
+			if(selected>=0)this.tab=selected+2;
+			this.data=saved;
 			this.renderTabs(false);
 			return true;
 		}catch(error){
@@ -198,7 +281,7 @@ export class LauncherLists {
 			return false;
 		}finally{
 			this.setSaving(false);
-			button.disabled=false;
+			if(button)button.disabled=false;
 		}
 	}
 	setSaving(saving){
