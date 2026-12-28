@@ -17,6 +17,12 @@ In desktop **Settings → Sync** and the browser extension’s **Options → Con
 
 On the hosted sign-in page, use the button at the bottom to switch to the other region before starting sign-in. Use the same server on the web, desktop, mobile, and browser extension. If you received an invitation or Magic Link, open the link in the message to reach the server that issued it.
 
+### Move an existing EU connection
+
+Update your TypeRelay apps and browser extension to the latest version. Sync any pending changes before signing out or disconnecting. Then choose **EU** again, or enter `https://app.typerelay.eu` as the custom server URL. In the browser extension, enter the hostname `app.typerelay.eu`. Sign in to your existing account.
+
+If you registered a passkey on the previous EU hostname, sign in another way and add a new passkey under **Settings → Security**. If you use integrations, follow the [MCP setup](../mcp/setup) or [API authentication](../api/authentication) steps for the new EU URLs.
+
 ## Create an account
 
 When public sign-up is enabled, choose **Create one** and enter your name and email address. TypeRelay creates your personal account, makes you its owner, and signs you in right away.
@@ -61,7 +67,7 @@ Under **Settings → Security**:
 - **Disable 2FA** requires a current code.
 - **Add passkey** registers a named discoverable credential. Removing a passkey affects only that credential.
 
-Passkeys are bound to the hostname configured as the main TypeRelay application. Hosted branded domains therefore use password, Magic Link and authenticator-code sign-in; register and use passkeys on your regional application hostname. If you registered an EU passkey on the previous hostname, sign in another way and add a new passkey at `app.typerelay.eu`.
+Passkeys are bound to the hostname configured as the main TypeRelay application. Hosted branded domains therefore use password, Magic Link and authenticator-code sign-in; register and use passkeys on your regional application hostname.
 
 ## Multiple accounts
 

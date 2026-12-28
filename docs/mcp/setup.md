@@ -14,6 +14,8 @@ Use the endpoint for the region where your TypeRelay account is hosted.
 | US | `https://mcp.typerelay.com/mcp` | `https://app.typerelay.com` |
 | EU | `https://mcp.typerelay.eu/mcp` | `https://app.typerelay.eu` |
 
+For an existing EU connection, update the client URL to `https://mcp.typerelay.eu/mcp`. If your client uses the dedicated OpenAI endpoint, use `https://mcp.typerelay.eu/mcp/app`. Reconnect and sign in again for OAuth because grants are bound to the exact resource URL.
+
 For development, the MCP endpoint and protected-resource metadata are:
 
 ```text
