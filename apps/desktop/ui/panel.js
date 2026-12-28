@@ -264,7 +264,8 @@ class Panel {
 		const keepSelection=refresh&&(!this.searching||pending?.refresh===true);
 		this.cancelAi();
 		const query=this.query.value;
-		this.searchPending={sequence,query,refresh:keepSelection,template:keepSelection&&(template||pending?.template),offset,members:this.groups.members};
+		const preview=keepSelection&&!offset&&(this.detail?this.rows[this.index]:pending?.preview);
+		this.searchPending={sequence,query,refresh:keepSelection,template:keepSelection&&(template||pending?.template),preview,offset,members:this.groups.members};
 		this.searching=loading;
 		if(this.searching)this.renderState();
 		if(this.searchTask)return this.searchTask;
@@ -286,14 +287,16 @@ class Panel {
 						more=page.length===limit;
 						if(!more)break;
 						if(hits.length<count)continue;
-						const target=job.template||(!job.offset&&this.detail?.hit);
+						// Escape can close the preview while sync is still locating its row.
+						const selected=this.rows[this.index];
+						const target=job.template||(!job.offset&&(this.detail||job.preview===selected)&&selected);
 						if(!target||(reveal?page:hits).some(row=>this.sameSnippet(row,target)))break;
 						if(reveal){count+=1000;continue;}
 						const {library,id}=target;
 						if(job.members&&!job.members.some(([lib,snippet])=>lib===library&&snippet===id))break;
 						// Avoid paging through the whole library for a deleted or revoked selection.
 						const match=await this.invoke('search',{query:job.query,members:[[library,id]],offset:0,limit:1});
-						if(this.aiRequest!==job||!match.length)break;
+						if(this.aiRequest!==job||!match.length||(!job.template&&target!==this.rows[this.index]))break;
 						reveal=true;
 						count+=50;
 					}while(hits.length<count);

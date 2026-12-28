@@ -112,6 +112,32 @@ test('an unchanged preview stays selected when sync moves the snippet to the nex
  }finally{f.dom.window.close();}
 });
 
+for(const move of [false,true])test(`leaving preview while sync is pending follows the ${move?'new':'original'} selection`,async()=>{
+ const rows=Array.from({length:55},(_,i)=>Fixture.hit(String(i)));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,callbacks,press}=f;
+  panel.select(45);
+  await panel.preview();
+  const delay=Promise.withResolvers();
+  const invoke=panel.invoke;
+  panel.invoke=async(name,args)=>{
+   if(name==='search')await delay.promise;
+   return invoke(name,args);
+  };
+  rows.unshift(...Array.from({length:6},(_,i)=>Fixture.hit('new'+i)));
+  const refresh=callbacks['background-sync']();
+  press('Escape');
+  if(move){press('ArrowUp');press('ArrowUp');}
+  const newer=callbacks['background-sync']();
+  delay.resolve();
+  await Promise.all([refresh,newer]);
+  assert.equal(panel.rows[panel.index]?.id,move?'43':'45');
+  assert.equal(panel.rows.length,move?50:61);
+  assert.equal(panel.detail,null);
+ }finally{f.dom.window.close();}
+});
+
 test('Omarchy surfaces follow the supplied theme and reset when the override disappears',async()=>{
  const f=await Fixture.launcher([Fixture.hit('one')]);
  try{
