@@ -136,10 +136,9 @@ dialog::backdrop{background:rgba(0,0,0,.4)}
 #list-picker{width:min(24rem,94vw)}
 #list-choices{padding:.4rem}
 #list-choices:empty{display:none}
-#list-choices button{display:flex;align-items:center;justify-content:space-between;gap:.65rem;border:none;background:transparent;box-shadow:none;width:100%;text-align:left;padding:.65rem}
-#list-choices button span{overflow-wrap:anywhere}
-#list-choices button small{white-space:nowrap}
-#list-choices button:disabled{opacity:.75;cursor:default}
-#list-choices button:enabled:hover,#list-choices button:focus-visible{background:color-mix(in srgb,var(--accent) 15%,transparent)}
+#list-choices label{display:flex;align-items:center;gap:.75rem;padding:.65rem;cursor:pointer;font-weight:inherit}
+#list-choices label span{overflow-wrap:anywhere}
+#list-choices input{flex:none;width:1.1rem;height:1.1rem;margin:0;accent-color:var(--accent);cursor:pointer}
+#list-choices label:hover,#list-choices label:focus-within{background:color-mix(in srgb,var(--accent) 15%,transparent)}
 #picker-create{margin:.75rem;flex:none}
 @media(max-width:25rem){.help-content dl{grid-template-columns:1fr;gap:.1rem}.help-content dd{margin-bottom:.55rem}}

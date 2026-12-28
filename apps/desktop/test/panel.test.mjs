@@ -12,7 +12,10 @@ class Fixture {
   const style=dom.window.document.createElement('style');style.textContent=await readFile('ui/panel.css','utf8');dom.window.document.head.append(style);
   dom.window.HTMLElement.prototype.scrollIntoView=()=>{};
   dom.window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
-  dom.window.HTMLDialogElement.prototype.close=function(){this.open=false;};
+  dom.window.HTMLDialogElement.prototype.close=function(){
+   this.open=false;
+   dom.window.queueMicrotask(()=>this.onclose?.());
+  };
   dom.window.ResizeObserver=class {
    constructor(callback){this.callback=callback;}
    observe(node){node.resize=this.callback;}
@@ -391,9 +394,10 @@ test('Space preview adds to a list, shows memberships and seeds a new list with 
   add.click();
   assert.ok(groups.picker.open);
   assert.equal(choices.children[0].querySelector('span').textContent,'<Work>');
-  assert.equal(choices.children[0].disabled,true);
+  assert.equal(choices.children[0].querySelector('input').checked,true);
   choices.children[1].click();await groups.writeTask;
-  assert.ok(!groups.picker.open);
+  assert.ok(groups.picker.open);
+  groups.picker.close();await Promise.resolve();
   assert.equal(panel.detail,detail);
   assert.equal(document.activeElement,panel.previewBody);
   let inserted=false;
@@ -402,7 +406,7 @@ test('Space preview adds to a list, shows memberships and seeds a new list with 
   assert.equal(inserted,false);
   assert.deepEqual(groups.data.lists[1].members,[['one','a']]);
   add.click();
-  assert.equal(choices.children[1].disabled,true);
+  assert.equal(choices.children[1].querySelector('input').checked,true);
   document.querySelector('#picker-create').click();await panel.searchTask;
   assert.ok(!groups.picker.open&&!panel.detail);
   assert.equal(groups.draft.members.size,1);
@@ -411,6 +415,117 @@ test('Space preview adds to a list, shows memberships and seeds a new list with 
   await groups.save();await panel.searchTask;
   assert.deepEqual(groups.data.lists[2].members,[['one','a']]);
   assert.equal(groups.tab,4);
+ }finally{f.dom.window.close();}
+});
+
+test('unchecking lists from preview removes only the exact snippet and refreshes the current tab when the picker closes',async()=>{
+ const a=Fixture.hit('a');
+ const other={...a,library:'other'};
+ const f=await Fixture.launcher([a,other],[{name:'Work',members:[['one','a'],['other','a']]},{name:'Home',members:[['one','a']]},{name:'Keep',members:[['one','a']]}]);
+ try{
+  const {panel,document,press}=f;
+  const groups=panel.groups;
+  document.querySelector('.result-pin').click();await groups.writeTask;
+  groups.tabs.children[2].click();await panel.searchTask;
+  panel.query.value='Title';await panel.search(++panel.sequence);
+  await panel.preview();
+  document.querySelector('#preview-list').click();
+  const checks=document.querySelectorAll('#list-choices input');
+  assert.ok(Array.from(checks).every(input=>input.checked));
+  checks[0].click();await groups.writeTask;
+  assert.equal(groups.tabs.children[2].querySelector('.tab-count').textContent,'1');
+  await panel.refreshAfterSync();await panel.searchTask;
+  assert.equal(panel.detail.hit,a);
+  assert.ok(groups.picker.open);
+  checks[1].click();await groups.writeTask;
+  assert.equal(groups.tabs.children[3].querySelector('.tab-count').textContent,'0');
+  groups.picker.close();await new Promise(resolve=>setImmediate(resolve));await panel.searchTask;
+  assert.ok(!panel.detail);
+  assert.equal(groups.tab,2);
+  assert.equal(panel.query.value,'Title');
+  assert.deepEqual(Array.from(panel.rows),[other]);
+  await groups.load();
+  assert.deepEqual(groups.data.lists.map(list=>list.members),[[['other','a']],[],[['one','a']]]);
+  assert.deepEqual(groups.data.pins,[['one','a']]);
+  press('[',{ctrlKey:true});await panel.searchTask;
+  assert.equal(panel.rows[0],a);
+ }finally{f.dom.window.close();}
+});
+
+test('closing during a pending recheck keeps the active snippet in preview but sync still enforces access',async()=>{
+ const rows=[Fixture.hit('a')];
+ const f=await Fixture.launcher(rows,[{name:'Work',members:[['one','a']]}]);
+ try{
+  const {panel,document}=f;
+  const groups=panel.groups;
+  groups.tabs.children[2].click();await panel.searchTask;
+  await panel.preview();document.querySelector('#preview-list').click();
+  const input=document.querySelector('#list-choices input');
+  input.click();await groups.writeTask;
+  const invoke=panel.invoke;
+  const delayed=Promise.withResolvers();
+  panel.invoke=async(name,args)=>{
+   if(name==='launcher_lists'&&args.value)await delayed.promise;
+   return invoke(name,args);
+  };
+  input.click();groups.picker.close();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(panel.detail.hit,rows[0]);
+  delayed.resolve();await groups.writeTask;await panel.searchTask;
+  assert.equal(panel.detail.hit,rows[0]);
+  document.querySelector('#preview-list').click();
+  document.querySelector('#list-choices input').click();await groups.writeTask;
+  rows.length=0;
+  await panel.refreshAfterSync();await panel.searchTask;
+  assert.ok(!panel.detail&&!groups.picker.open);
+ }finally{f.dom.window.close();}
+});
+
+test('opening a destination tab before a preview check saves refreshes its results',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('a')],[{name:'Work',members:[]}]);
+ try{
+  const {panel,document}=f;
+  const groups=panel.groups;
+  const delayed=Promise.withResolvers();
+  const invoke=panel.invoke;
+  panel.invoke=async(name,args)=>{
+   if(name==='launcher_lists'&&args.value)await delayed.promise;
+   return invoke(name,args);
+  };
+  await panel.preview();document.querySelector('#preview-list').click();
+  document.querySelector('#list-choices input').click();
+  groups.picker.close();await Promise.resolve();
+  panel.back();groups.tabs.children[2].click();await panel.searchTask;
+  assert.equal(panel.rows.length,0);
+  delayed.resolve();await groups.writeTask;await panel.searchTask;
+  assert.equal(panel.rows[0].id,'a');
+  assert.equal(groups.tabs.children[2].querySelector('.tab-count').textContent,'1');
+ }finally{f.dom.window.close();}
+});
+
+test('failed unchecks restore saved membership and rapid checks keep the latest intent',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('a')],[{name:'Work',members:[['one','a']]}]);
+ try{
+  const {panel,document}=f;
+  const groups=panel.groups;
+  await panel.preview();document.querySelector('#preview-list').click();
+  const input=document.querySelector('#list-choices input');
+  const invoke=panel.invoke;
+  let failures=2;
+  panel.invoke=async(name,args)=>{
+   if(name==='launcher_lists'&&args.value&&failures>0){failures--;throw Error('Disk full');}
+   return invoke(name,args);
+  };
+  input.click();await groups.writeTask;
+  assert.equal(panel.lastStatus,'Disk full');
+  assert.ok(input.checked&&groups.picker.open);
+  assert.equal(groups.tabs.children[2].querySelector('.tab-count').textContent,'1');
+  input.click();input.click();input.click();await groups.writeTask;
+  assert.equal(input.checked,false);
+  assert.deepEqual(groups.data.lists[0].members,[]);
+  input.click();await groups.writeTask;
+  assert.deepEqual(groups.data.lists[0].members,[['one','a']]);
+  assert.ok(input.checked);
  }finally{f.dom.window.close();}
 });
 
@@ -430,12 +545,12 @@ test('adding a snippet waits for pending pins and failed writes leave list count
   };
   document.querySelector('.result-pin').click();
   await Promise.resolve();
-  groups.add(panel.rows[0],'Work');
+  groups.setMembership(panel.rows[0],'Work');
   groups.tabs.children[2].click();await panel.searchTask;
   assert.equal(panel.rows.length,0);
   delayed.resolve();await groups.writeTask;await panel.searchTask;
   assert.equal(panel.rows[0].id,'a');
-  groups.add(panel.rows[0],'Home');await groups.writeTask;
+  groups.setMembership(panel.rows[0],'Home');await groups.writeTask;
   assert.equal(panel.lastStatus,'Disk full');
   assert.deepEqual(groups.data.pins,[['one','a']]);
   assert.deepEqual(groups.data.lists[0].members,[['one','a']]);

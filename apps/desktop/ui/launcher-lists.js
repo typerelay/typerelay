@@ -59,7 +59,12 @@ export class LauncherLists {
 	}
 	get members(){
 		if(this.draft||!this.tab)return null;
-		return this.tab===1?this.data.pins:this.data.lists[this.tab-2].members;
+		if(this.tab===1)return this.data.pins;
+		const members=this.data.lists[this.tab-2].members;
+		const hit=this.pickerHit;
+		// Keep the preview in sync searches until the picker closes. Native search still checks access.
+		if(hit&&hit===this.panel.detail?.hit&&!this.includes(members,hit))return [...members,[hit.library,hit.id]];
+		return members;
 	}
 	async load(){
 		if(this.saving)return;
@@ -188,7 +193,7 @@ export class LauncherLists {
 			if(this.dragged)point(e,false);
 			finish();
 			if(!target)return;
-			if(hit)this.add(hit,target.title);
+			if(hit)this.setMembership(hit,target.title);
 			else this.move(from,tabs.indexOf(target));
 		};
 	}
@@ -198,47 +203,60 @@ export class LauncherLists {
 		const choices=document.querySelector('#list-choices');
 		choices.replaceChildren();
 		for(const {name,members} of this.data.lists){
-			const button=document.querySelector('#list-choice').content.firstElementChild.cloneNode(true);
-			button.querySelector('span').textContent=name;
-			button.disabled=this.includes(members,hit);
-			button.querySelector('small').hidden=!button.disabled;
-			button.onclick=()=>{
-				this.picker.close();
-				this.panel.focusResults();
-				this.add(hit,name);
-			};
-			choices.append(button);
+			const label=document.querySelector('#list-choice').content.firstElementChild.cloneNode(true);
+			label.querySelector('span').textContent=name;
+			const checkbox=label.querySelector('input');
+			checkbox.checked=this.includes(members,hit);
+			checkbox.onchange=()=>this.setMembership(hit,name,checkbox);
+			choices.append(label);
 		}
+		this.pickerHit=hit;
+		const tab=this.tab;
+		const view=this.panel.openSequence;
+		this.picker.onclose=async()=>{
+			if(this.panel.detail?.hit===hit&&!this.picker.open)this.panel.focusResults();
+			await this.writeTask;
+			if(this.picker.open||this.pickerHit!==hit)return;
+			this.pickerHit=null;
+			if(view===this.panel.openSequence&&!this.draft&&tab>=2&&tab===this.tab&&!this.includes(this.members,hit))void this.panel.search(++this.panel.sequence,true);
+		};
 		this.picker.showModal();
 		choices.scrollTop=0;
 	}
 	includes(members,hit){
 		return members.some(([library,id])=>library===hit.library&&id===hit.id);
 	}
-	add(hit,name){
+	setMembership(hit,name,checkbox){
+		const checked=checkbox?.checked??true;
 		const view=this.panel.openSequence;
-		this.writeTask=this.writeTask.then(async()=>{
+		const task=this.writeTask.then(async()=>{
 			this.feedback.hidden=true;
 			const lists=[...this.data.lists];
 			const index=lists.findIndex(list=>list.name===name);
 			if(index<0)return;
 			const {members}=lists[index];
 			const exists=this.includes(members,hit);
-			if(!exists){
-				lists[index]={name,members:[...members,[hit.library,hit.id]]};
-				if(!await this.write({...this.data,lists}))return;
-				if(!this.includes(this.data.lists[index].members,hit)){
-					await this.panel.notify('This snippet is no longer available.',true);
+			if(exists!==checked){
+				const next=checked?[...members,[hit.library,hit.id]]:members.filter(([library,id])=>library!==hit.library||id!==hit.id);
+				lists[index]={name,members:next};
+				const saved=await this.write({...this.data,lists});
+				if(!saved||this.includes(this.data.lists[index].members,hit)!==checked){
+					if(checkbox?.pending===task)checkbox.checked=exists;
+					if(saved)await this.panel.notify('This snippet is no longer available.',true);
 					return;
 				}
+				const previewing=checkbox&&this.pickerHit===hit&&this.panel.detail?.hit===hit;
+				if(this.tab===index+2&&!this.draft&&!previewing)void this.panel.search(++this.panel.sequence,true);
 			}
-			if(!exists&&this.tab===index+2&&!this.draft)void this.panel.search(++this.panel.sequence,true);
-			if(view!==this.panel.openSequence)return;
+			if(checkbox||view!==this.panel.openSequence)return;
 			this.feedback.textContent=(exists?'Already in ':'Added to ')+name;
 			this.feedback.hidden=false;
 			clearTimeout(this.feedbackTimer);
 			this.feedbackTimer=setTimeout(()=>this.feedback.hidden=true,1800);
 		});
+		// A failed earlier write must not undo a more recent click on the same checkbox.
+		if(checkbox)checkbox.pending=task;
+		this.writeTask=task;
 	}
 	move(from,to){
 		if(this.saving||this.draft||from===to||!this.data.lists[from]||!this.data.lists[to])return;

@@ -89,10 +89,10 @@ html(lang="en")
 								path(d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z")
 							span#preview-library
 							code#preview-abbreviation
-					button#preview-list.secondary(type="button" title="Add to list" aria-label="Add to list" aria-haspopup="dialog" aria-controls="list-picker" disabled)
+					button#preview-list.secondary(type="button" title="Manage lists" aria-label="Manage lists" aria-haspopup="dialog" aria-controls="list-picker" disabled)
 						svg(viewBox="0 0 24 24" aria-hidden="true")
 							path(d="M3 5h16M3 11h10M3 17h6M17 13v8M13 17h8")
-						span Add to list
+						span Manage lists
 					button#preview-pin.icon-button(type="button")
 						+pinIcon()
 				pre#preview-body(tabindex="0" aria-labelledby="preview-title" aria-live="polite")
@@ -297,20 +297,20 @@ html(lang="en")
 		#list-feedback(role="status" hidden)
 		dialog#list-picker(aria-labelledby="picker-title")
 			.dialog-heading
-				h2#picker-title Add to list
+				h2#picker-title Manage lists
 				button.icon-button(type="button" aria-label="Close list picker") ×
 			#list-choices
 			button#picker-create(type="button") + New list
 		template#list-choice
-			button(type="button")
+			label
+				input(type="checkbox")
 				span
-				small(hidden) ✓ Added
 		dialog#launcher-help(aria-labelledby="help-title")
 			.dialog-heading
 				h2#help-title Shortcuts and help
 				button.icon-button(type="button" aria-label="Close help") ×
 			.help-content(tabindex="0")
-				p Drag a snippet onto a custom tab or press Space and choose #[strong Add to list]. You can add a snippet to several lists.
+				p Drag a snippet onto a custom tab or press Space and choose #[strong Manage lists]. Check a list to add the snippet or uncheck it to remove it from that list. Changes save immediately.
 				h3 Find and use snippets
 				dl
 					dt#help-shortcut

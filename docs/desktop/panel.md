@@ -17,7 +17,7 @@ Press **Space** while browsing or click **Preview** to read the full snippet. Wh
 
 Scroll through long snippets with the arrow keys. The preview shows template fields and key actions without running them.
 
-- Choose **Add to list** and pick a list. A check mark shows which lists already contain this snippet. Choose **+ New list** to start a list with the snippet already selected.
+- Choose **Manage lists**. Check a list to add the snippet or uncheck it to remove it from that list. Each change saves immediately. The snippet stays in its library. Choose **+ New list** to start a list with the snippet already selected.
 - Choose **Edit** to open this snippet in the TypeRelay terminal editor (TUI). Read-only libraries disable **Edit**.
 - Choose **Copy** to copy the snippet or press **Enter** to insert it. If the template needs answers, TypeRelay opens the fill form.
 - Press **Space** or **Escape** to return to the same tab, search and scroll position.
