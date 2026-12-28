@@ -35,16 +35,11 @@ html(lang="en")
 					#list-tabs(role="tablist" aria-label="Snippet lists")
 						button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="true") All snippets
 						button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="false") Pinned
-							span#pin-count 0
+							span#pin-count.tab-count 0
 					button#edit-list.icon-button(type="button" hidden title="Edit list" aria-label="Edit list")
 						svg(viewBox="0 0 24 24" aria-hidden="true")
 							path(d="M15 5l4 4M4 16L17 3a2 2 0 0 1 3 3L7 19l-4 1z")
 					button#new-list.icon-button(type="button" title="New list" aria-label="New list" disabled) +
-					#list-shortcuts
-						span.keycap Ctrl
-						span.keycap [
-						span.keycap ]
-						span Switch tabs
 				#empty-state(hidden)
 					p Hey there, you have no snippets yet. Connect to your server to sync, create your first snippet in the TypeRelay web app, or use TypeRelay TUI.
 					.empty-actions
@@ -286,6 +281,8 @@ html(lang="en")
 							span.about-arrow(aria-hidden="true") ↗
 		template#list-tab
 			button(type="button" role="tab" aria-controls="snippet-panel" aria-selected="false")
+				span.tab-name
+				span.tab-count
 		template#result-template
 			li(role="row" aria-selected="false")
 				.result-text(role="gridcell")

@@ -56,15 +56,14 @@ button.server-advanced { display: inline-flex; align-items: center; gap: .45rem;
 #login-actions .connect-heading { margin: 0; padding-bottom: .75rem; }
 
 #snippet-panel{display:flex;flex-direction:column;flex:1;min-height:0}
-#list-bar,#list-tabs,#list-shortcuts,#list-editor,#results li,.result-control{display:flex;align-items:center}
+#list-bar,#list-tabs,#list-editor,#results li,.result-control{display:flex;align-items:center}
 #list-bar{gap:.45rem;margin:.5rem 0 .12rem}
 #list-tabs{overflow-x:auto;scrollbar-width:thin;gap:.1rem;padding:.18rem;background:color-mix(in srgb,var(--foreground) 8%,transparent);border-radius:.55rem}
-#list-tabs button{flex:none;min-width:0;max-width:13rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:none;border:0;box-shadow:none;font-size:.88rem;color:var(--secondary)}
+#list-tabs button{display:flex;align-items:center;flex:none;max-width:13rem;white-space:nowrap;background:none;border:0;box-shadow:none;font-size:.88rem;color:var(--secondary)}
 #list-tabs button[aria-selected=true]{background:var(--surface-strong);box-shadow:0 .06rem .18rem var(--border);color:var(--foreground);font-weight:600}
 #list-tabs button:focus-visible{outline-offset:-.12rem}
-#pin-count{display:inline-block;margin-left:.4rem;min-width:1.2rem;border-radius:1rem;color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,transparent);font-size:.78rem;padding:.06rem .28rem}
-#list-shortcuts{margin-left:auto;gap:.2rem;white-space:nowrap;font-size:.8rem;color:var(--secondary)}
-#list-shortcuts span:last-child{margin-left:.2rem}
+.tab-name{overflow:hidden;text-overflow:ellipsis}
+.tab-count{flex:none;margin-left:.4rem;min-width:1.1rem;border-radius:1rem;color:var(--foreground);background:color-mix(in srgb,var(--accent) 13%,transparent);font-size:.68rem;padding:.04rem .25rem}
 #list-bar .icon-button{flex:none;font-size:1.35rem}
 #list-editor{gap:.7rem;margin-bottom:.45rem;white-space:nowrap}
 #list-name{min-width:0}
@@ -82,7 +81,6 @@ button.server-advanced { display: inline-flex; align-items: center; gap: .45rem;
 .result-pin[aria-pressed=true] svg{fill:currentColor}
 .result-member{height:1.2rem;width:1.2rem;margin:0 .6rem;cursor:pointer;accent-color:var(--accent)}
 body[data-os=linux] #list-tabs{border-radius:0}
-@media(max-width:36rem){#list-shortcuts{display:none}}
 
 /* Omarchy colors can differ from the system color scheme. */
 body[data-os=linux][data-custom-theme]{--surface:color-mix(in srgb,var(--background) 92%,var(--foreground));--surface-strong:color-mix(in srgb,var(--background) 94%,var(--foreground));--secondary:color-mix(in srgb,var(--foreground) 75%,var(--background));--border:color-mix(in srgb,var(--foreground) 20%,transparent)}

@@ -285,6 +285,8 @@ test('brackets wrap all tabs and keep search, focus and the latest response',asy
  const f=await Fixture.launcher([Fixture.hit('hello'),Fixture.hit('other')],[{name:'One',members:[['one','hello']]},{name:'Two',members:[['one','other']]}]);
  try{
   const {panel,document,press}=f;
+  assert.equal(document.querySelector('#list-shortcuts'),null);
+  assert.deepEqual(Array.from(panel.groups.tabs.querySelectorAll('.tab-count'),badge=>badge.textContent),['0','1','1']);
   panel.query.value='hello';
   const ctrl={ctrlKey:true};
   for(const options of [{},{metaKey:true},{...ctrl,altKey:true},{...ctrl,shiftKey:true},{...ctrl,isComposing:true}])assert.equal(press('[',options),true);
@@ -293,6 +295,8 @@ test('brackets wrap all tabs and keep search, focus and the latest response',asy
   await panel.searchTask;
   assert.equal(panel.groups.tab,3);
   assert.equal(panel.rows.length,0);
+  assert.equal(panel.groups.tabs.lastElementChild.querySelector('.tab-count').textContent,'1');
+  assert.equal(document.querySelector('#snippet-panel').getAttribute('aria-label'),'Two');
   press('[',ctrl);await panel.searchTask;
   assert.equal(panel.rows[0].id,'hello');
   assert.equal(document.activeElement,panel.query);
@@ -323,6 +327,7 @@ test('list editor retains checked snippets across searches, rejects duplicate na
   click('#save-list');await new Promise(resolve=>setImmediate(resolve));
   assert.equal(panel.groups.tab,2);
   assert.equal(panel.groups.data.lists[0].name,'Work');
+  assert.equal(panel.groups.tabs.lastElementChild.querySelector('.tab-count').textContent,'2');
   assert.equal(panel.rows.length,2);
   click('#new-list');await panel.searchTask;
   for(const name of ['work','Pinned','All snippets','  ']){
@@ -334,7 +339,8 @@ test('list editor retains checked snippets across searches, rejects duplicate na
   panel.groups.name.value='Team';
   click('.result-member');
   await panel.groups.save();await panel.searchTask;
-  assert.equal(panel.groups.tabs.lastElementChild.textContent,'Team');
+  assert.equal(panel.groups.tabs.lastElementChild.querySelector('.tab-name').textContent,'Team');
+  assert.equal(panel.groups.tabs.lastElementChild.querySelector('.tab-count').textContent,'1');
   assert.deepEqual(Array.from(panel.rows,row=>row.id),['other']);
   click('#edit-list');await panel.searchTask;
   f.dom.window.Swal.fire=async()=>({isConfirmed:false});

@@ -51,10 +51,11 @@ export class LauncherLists {
 		this.pinned=new Set(pins.map(pair=>JSON.stringify(pair)));
 		document.querySelector('#pin-count').textContent=pins.length;
 		while(this.tabs.children.length>lists.length+2)this.tabs.lastElementChild.remove();
-		lists.forEach(({name},i)=>{
+		lists.forEach(({name,members},i)=>{
 			if(!this.tabs.children[i+2])this.tabs.append(document.querySelector('#list-tab').content.cloneNode(true));
 			const button=this.tabs.children[i+2];
-			button.textContent=button.title=name;
+			button.querySelector('.tab-name').textContent=button.title=name;
+			button.querySelector('.tab-count').textContent=members.length;
 		});
 		if(this.tab>=this.tabs.children.length)this.tab=0;
 		for(const [i,button] of [...this.tabs.children].entries()){
@@ -63,7 +64,7 @@ export class LauncherLists {
 		}
 		document.querySelector('#new-list').disabled=!this.ready;
 		document.querySelector('#edit-list').hidden=this.tab<2;
-		document.querySelector('#snippet-panel').setAttribute('aria-label',this.draft?'Choose snippets':this.tabs.children[this.tab].textContent);
+		document.querySelector('#snippet-panel').setAttribute('aria-label',this.draft?'Choose snippets':this.tabs.children[this.tab].firstChild.textContent);
 		this.tabs.children[this.tab].scrollIntoView({block:'nearest',inline:'nearest'});
 	}
 	cycle(direction){

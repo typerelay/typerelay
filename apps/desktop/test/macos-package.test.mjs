@@ -94,6 +94,8 @@ test('Omarchy empty-state actions open the web app and installed TUI', async () 
 	const platform = await fs.readFile(path.join(root, 'apps/desktop/src-tauri/src/platform_linux.rs'), 'utf8');
 	assert.match(platform, /Command::new\("xdg-open"\)/);
 	assert.match(platform, /Command::new\("foot"\)/);
+	const desktop = await fs.readFile(path.join(root, 'apps/desktop/src-tauri/linux/typerelay-tui.desktop'), 'utf8');
+	for (const launcher of [platform, desktop]) assert.match(launcher, /--app-id=TUI\.TypeRelay\b/);
 	assert.match(platform, /with_file_name\("typerelay-tui"\)/);
 });
 

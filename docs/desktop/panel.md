@@ -25,6 +25,8 @@ If you switch previews during sync, the new preview stays open even if the snipp
 
 Click the pin next to a snippet to add it to **Pinned**. Click the filled pin to remove it. Clicking the pin leaves the launcher open and keeps the snippet in its original library.
 
+The number on **Pinned** and each custom tab shows how many snippets the list contains. Searching leaves the count unchanged. If the tabs don’t fit, scroll horizontally to see the rest.
+
 Press `Ctrl+]` for the next tab or `Ctrl+[` for the previous tab. The shortcuts cycle through **All snippets**, **Pinned** and your custom lists. The search text stays in place as you switch tabs. Clear the search to see everything in the current tab.
 
 ## Create and edit a list
