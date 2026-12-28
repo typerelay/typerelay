@@ -19,7 +19,7 @@ Scroll through long snippets with the arrow keys. The preview shows template fie
 - Choose **Copy** to copy the snippet or press **Enter** to insert it. If the template needs answers, TypeRelay opens the fill form.
 - Press **Space** or **Escape** to return to the same tab, search and scroll position.
 
-If sync changes or removes the snippet, the preview closes so you can check the updated results.
+If you switch previews during sync, the new preview stays open even if the snippet moves to another page. If sync changes or removes that snippet, the preview closes so you can check the updated results.
 
 ## Pin snippets and switch tabs
 
@@ -46,7 +46,7 @@ Right-click the T icon for **Sync now**, **Settings**, **Check for updates** and
 
 Closing the panel hides it. On Omarchy, quitting the panel leaves the separate expansion service running. Search works offline. Read-only snippets and entries without abbreviations remain searchable.
 
-Background sync refreshes only the pages you’ve loaded and keeps your scroll position. If the highlighted snippet moves off those pages, select a snippet before copying or inserting again. TypeRelay keeps the search index when searchable content and personal abbreviations are unchanged.
+Background sync refreshes the pages you’ve loaded and keeps your scroll position. TypeRelay can load more pages to find a snippet you previewed or a template you just copied. If the highlight disappears, select a snippet before copying or inserting again. TypeRelay keeps the search index when searchable content and personal abbreviations are unchanged.
 
 The default shortcut can be changed to Ctrl, Shift, Alt or Super plus another key. If registration fails because the operating system or another application already owns it, choose a different shortcut. **Start at login** manages the platform’s user startup entry.
 

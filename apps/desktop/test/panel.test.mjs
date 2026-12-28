@@ -138,6 +138,41 @@ for(const move of [false,true])test(`leaving preview while sync is pending follo
  }finally{f.dom.window.close();}
 });
 
+for(const [phase,offset,limit] of [['first page',0,50],['snippet lookup',0,1],['second page',50,50]])test(`sync follows the latest preview while waiting for the ${phase}`,async()=>{
+ const rows=Array.from({length:10000},(_,i)=>Fixture.hit(String(i)));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,callbacks,press}=f;
+  panel.select(45);
+  if(phase!=='first page')await panel.preview();
+  // Move the original hit off page one. Keep its neighbor on page one only in the last case.
+  rows.splice(phase==='second page'?45:0,0,...Array.from({length:7},(_,i)=>Fixture.hit('new'+i)));
+  const started=Promise.withResolvers();
+  const delay=Promise.withResolvers();
+  const invoke=panel.invoke;
+  const offsets=[];
+  panel.invoke=async(name,args)=>{
+   if(name==='search'){
+    offsets.push(args.offset);
+    if(args.offset===offset&&args.limit===limit){started.resolve();await delay.promise;}
+   }
+   return invoke(name,args);
+  };
+  const refresh=callbacks['background-sync']();
+  await started.promise;
+  if(phase!=='first page'){press('Escape');press('ArrowUp');}
+  const selected=panel.rows[panel.index];
+  await panel.preview();
+  if(phase==='first page')press('Escape');
+  delay.resolve();
+  await refresh;
+  assert.equal(panel.rows[panel.index],selected);
+  assert.equal(panel.detail?.hit,phase==='first page'?undefined:selected);
+  assert.ok(Math.max(...offsets)<=50);
+  assert.ok(panel.rows.length<=100);
+ }finally{f.dom.window.close();}
+});
+
 test('Omarchy surfaces follow the supplied theme and reset when the override disappears',async()=>{
  const f=await Fixture.launcher([Fixture.hit('one')]);
  try{

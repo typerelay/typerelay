@@ -288,8 +288,7 @@ class Panel {
 						if(!more)break;
 						if(hits.length<count)continue;
 						// Escape can close the preview while sync is still locating its row.
-						const selected=this.rows[this.index];
-						const target=job.template||(!job.offset&&(this.detail||job.preview===selected)&&selected);
+						const target=job.template||(job.preview===this.rows[this.index]&&job.preview);
 						if(!target||(reveal?page:hits).some(row=>this.sameSnippet(row,target)))break;
 						if(reveal){count+=1000;continue;}
 						const {library,id}=target;
@@ -432,6 +431,9 @@ class Panel {
 		const hit=this.rows[this.index];
 		if(!hit||this.busy||this.searching||this.detail)return;
 		const detail=this.detail={hit,index:this.index,scroll:this.list.scrollTop};
+		// Pages already checked for another preview may contain this hit.
+		const pending=this.searchPending||this.aiRequest;
+		if(pending?.refresh&&!pending.offset&&pending.preview!==hit)void this.search(++this.sequence,true);
 		this.previewHeading(hit);
 		document.querySelector('#search-view').toggleAttribute('inert',true);
 		document.querySelector('#preview-view').hidden=false;
