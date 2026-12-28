@@ -1,4 +1,7 @@
 include ../../server/views/mixins/server-region.pug
+mixin pinIcon()
+	svg(viewBox="0 0 24 24" aria-hidden="true")
+		path(d="m14.4 3.3 6.3 6.3a1.3 1.3 0 0 1-1.8 1.8l-.6-.6-4.5 5.5v2.9a.8.8 0 0 1-1.36.56l-8.2-8.2a.8.8 0 0 1 .56-1.36h2.9l5.5-4.5-.6-.6a1.3 1.3 0 0 1 1.8-1.8ZM8.2 15.8l-5.7 5.7")
 doctype html
 html(lang="en")
 	head
@@ -55,6 +58,9 @@ html(lang="en")
 					span
 						span.keycap ↑↓
 						span Select
+						button#preview.key-action(type="button" disabled)
+							span.keycap Space
+							span Preview
 						span.keycap ↩
 						span Insert
 						span.keycap esc
@@ -65,6 +71,40 @@ html(lang="en")
 					.action-group
 						button#delete-list(type="button" hidden) Delete list
 						button#save-list.primary(type="submit" form="list-editor") Create list
+			section#preview-view(hidden aria-labelledby="preview-title")
+				.preview-heading
+					button#preview-back(type="button" aria-label="Back to results" aria-keyshortcuts="Escape")
+						svg(viewBox="0 0 24 24" aria-hidden="true")
+							path(d="m15 5-7 7 7 7")
+					div
+						h2#preview-title
+						.preview-meta
+							svg(viewBox="0 0 24 24" aria-hidden="true")
+								path(d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z")
+							span#preview-library
+							code#preview-abbreviation
+					button#preview-pin.icon-button(type="button")
+						+pinIcon()
+				pre#preview-body(tabindex="0" aria-labelledby="preview-title" aria-live="polite")
+				footer
+					span
+						button#preview-return.key-action(type="button")
+							span.keycap Space
+							span Back
+						button#preview-insert.key-action(type="button")
+							span.keycap ↩
+							span Insert
+					.action-group
+						button#preview-edit.secondary(type="button" title="Open this snippet in TypeRelay TUI")
+							svg(viewBox="0 0 24 24" aria-hidden="true")
+								path(d="M15 5l4 4M4 16L17 3a2 2 0 0 1 3 3L7 19l-4 1z")
+							span Edit
+						button#preview-copy.primary(type="button" aria-keyshortcuts="Control+C Meta+C")
+							svg(viewBox="0 0 24 24" aria-hidden="true")
+								rect(x="8.5" y="8.5" width="12" height="12" rx="2.3")
+								path(d="M5.5 15.5A2.5 2.5 0 0 1 3 13V5.5A2.5 2.5 0 0 1 5.5 3H13a2.5 2.5 0 0 1 2.5 2.5")
+							span Copy
+							span#preview-copy-key
 			section#fill-view(hidden)
 				form#fill-form
 					h2 Fill template
@@ -257,8 +297,7 @@ html(lang="en")
 					small.result-personal-status
 				.result-control(role="gridcell")
 					button.result-pin.icon-button(type="button")
-						svg(viewBox="0 0 24 24" aria-hidden="true")
-							path(d="m14.4 3.3 6.3 6.3a1.3 1.3 0 0 1-1.8 1.8l-.6-.6-4.5 5.5v2.9a.8.8 0 0 1-1.36.56l-8.2-8.2a.8.8 0 0 1 .56-1.36h2.9l5.5-4.5-.6-.6a1.3 1.3 0 0 1 1.8-1.8ZM8.2 15.8l-5.7 5.7")
+						+pinIcon()
 					input.result-member(type="checkbox" hidden)
 		template#library-template
 			div.library-row

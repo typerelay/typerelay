@@ -42,6 +42,135 @@ class Fixture {
  }
 }
 
+test('Space previews the entire highlighted snippet, then restores the same list, query, scroll and focus',async()=>{
+ const selected={...Fixture.hit('two'),library:'other',library_name:'Sales'};
+ const f=await Fixture.launcher([Fixture.hit('one'),selected],[{name:'Work',members:[['one','one'],['other','two']]}]);
+ try{
+  const {panel,document,press,calls,dom}=f;
+  const text='x'.repeat(1200)+'\n\t<b>literal</b>';
+  const invoke=panel.invoke;
+  panel.invoke=(name,args)=>name==='prepare_template'?Promise.resolve({fields:[],steps:[{kind:'text',text}]}):invoke(name,args);
+  panel.prefix='!';
+  press('[',{ctrlKey:true});await panel.searchTask;
+  panel.query.value='Title';
+  panel.query.dispatchEvent(new dom.window.Event('input'));await panel.searchTask;
+  assert.equal(press(' '),true);
+  press('ArrowDown');
+  const node=panel.list.children[1];
+  panel.list.scrollTop=97;
+  for(const options of [{ctrlKey:true},{altKey:true},{metaKey:true},{shiftKey:true},{isComposing:true}])assert.equal(press(' ',options),true);
+  assert.equal(press(' '),false);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(document.activeElement,panel.previewBody);
+  assert.equal(panel.previewBody.textContent,text);
+  assert.equal(panel.previewBody.children.length,0);
+  assert.equal(document.querySelector('#preview-title').textContent,selected.title);
+  assert.equal(document.querySelector('#preview-library').textContent,'Sales');
+  assert.equal(document.querySelector('#preview-abbreviation').textContent,'!two');
+  assert.equal(document.querySelector('#preview-edit').textContent,'Edit');
+  press(' ',{repeat:true});press('ArrowUp');press(']',{ctrlKey:true});
+  assert.equal(panel.detail.hit,selected);
+  assert.equal(calls.some(call=>['copy_snippet','insert','open_tui'].includes(call.name)),false);
+  document.querySelector('#preview-pin').click();await panel.groups.pinTask;
+  assert.equal(document.querySelector('#preview-pin').getAttribute('aria-pressed'),'true');
+  assert.equal(node.querySelector('.result-pin').getAttribute('aria-pressed'),'true');
+  assert.equal(press(' '),false);
+  assert.equal(document.querySelector('#preview-view').hidden,true);
+  assert.equal(document.activeElement,panel.query);
+  assert.equal(panel.groups.tab,2);
+  assert.equal(panel.query.value,'Title');
+  assert.equal(panel.list.scrollTop,97);
+  assert.equal(panel.list.children[1],node);
+  assert.equal(node.getAttribute('aria-selected'),'true');
+  panel.query.click();
+  assert.equal(press(' '),true);
+  document.querySelector('#preview').click();
+  assert.equal(press('Escape'),false);
+  assert.equal(calls.some(call=>call.name==='dismiss'),false);
+ }finally{f.dom.window.close();}
+});
+
+test('Omarchy surfaces follow the supplied theme and reset when the override disappears',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('one')]);
+ try{
+  const {panel,document}=f;
+  const {body}=document;
+  await panel.open({theme:{os:'linux',background:'#191919',foreground:'#eeeeee',accent:'#abcdef'}});
+  assert.ok(body.hasAttribute('data-custom-theme'));
+  await panel.open({theme:{os:'linux'}});
+  assert.equal(body.hasAttribute('data-custom-theme'),false);
+  for(const key of ['background','foreground','accent','accent-foreground'])assert.equal(body.style.getPropertyValue('--'+key),'');
+ }finally{f.dom.window.close();}
+});
+
+test('preview actions target the highlighted library and snippet, including duplicate IDs',async()=>{
+ const selected={...Fixture.hit('same'),library:'other',fingerprint:'exact'};
+ const f=await Fixture.launcher([Fixture.hit('same'),selected]);
+ try{
+  const {panel,document,press,calls}=f;
+  press('ArrowDown');await panel.preview();
+  document.querySelector('#preview-copy').click();await new Promise(resolve=>setImmediate(resolve));
+  for(const modifiers of [{metaKey:true},{ctrlKey:true}]){
+   press('c',modifiers);await new Promise(resolve=>setImmediate(resolve));
+  }
+  press('Enter');await new Promise(resolve=>setImmediate(resolve));
+  document.querySelector('#preview-edit').click();await new Promise(resolve=>setImmediate(resolve));
+  const actions=calls.filter(call=>['copy_snippet','insert','open_tui'].includes(call.name));
+  assert.deepEqual(actions.map(call=>call.name),['copy_snippet','copy_snippet','copy_snippet','insert','open_tui']);
+  assert.ok(actions.every(call=>call.args.hit===selected));
+  assert.equal(calls.at(-1).name,'dismiss');
+ }finally{f.dom.window.close();}
+});
+
+test('preview ignores a late reply and closes on a changed or removed selection without targeting its replacement',async()=>{
+ const rows=[{...Fixture.hit('one'),can_edit:false},Fixture.hit('two')];
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,document,press,callbacks,calls}=f;
+  const invoke=panel.invoke;
+  const delayed=Promise.withResolvers();
+  panel.invoke=(name,args)=>name==='prepare_template'?delayed.promise:invoke(name,args);
+  const opening=panel.preview();
+  assert.equal(document.querySelector('#preview-edit').disabled,true);
+  assert.equal(document.querySelector('#preview-copy').disabled,true);
+  press('Escape');press('ArrowDown');
+  panel.invoke=invoke;
+  await panel.preview();
+  delayed.resolve({steps:[{kind:'text',text:'Old'}]});await opening;
+  assert.equal(panel.previewBody.textContent,'Literal');
+  rows.unshift(Fixture.hit('new'));await callbacks['background-sync']();
+  assert.equal(panel.detail.hit.id,'two');
+  rows[2]={...rows[2],fingerprint:'changed'};await callbacks['background-sync']();
+  assert.equal(panel.detail,null);
+  await panel.preview();
+  rows.pop();await callbacks['background-sync']();
+  assert.equal(panel.detail,null);
+  assert.equal(panel.index,-1);
+  assert.equal(document.querySelector('#preview').disabled,true);
+  assert.equal(calls.some(call=>['copy_snippet','insert','open_tui'].includes(call.name)),false);
+ }finally{f.dom.window.close();}
+});
+
+test('previewing a template shows fields and key actions without executing them, then Copy asks for answers',async()=>{
+ const f=await Fixture.launcher([Fixture.hit('tpl')]);
+ try{
+  const {panel,document,press,calls}=f;
+  const invoke=panel.invoke;
+  panel.invoke=async(name,args)=>name==='prepare_template'?{fields:['name'],template:{variables:{name:{default:'',label:'Name'}}},steps:[{kind:'text',text:'Hi [Name]'},{kind:'tab'},{kind:'enter'}]}:invoke(name,args);
+  await panel.preview();
+  assert.equal(panel.previewBody.textContent,'Hi [Name]⇥ [Tab key]⏎ [Enter key]');
+  assert.equal(document.querySelector('#fill-view').hidden,true);
+  press('c',{metaKey:true});await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(document.querySelector('#preview-view').hidden,true);
+  assert.equal(document.querySelector('#fill-view').hidden,false);
+  assert.equal(calls.some(call=>['copy_snippet','insert'].includes(call.name)),false);
+  document.querySelector('#fill-name').value='Alex Doe';
+  document.querySelector('#fill-submit').click();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.find(call=>call.name==='copy_snippet').args.values.name,'Alex Doe');
+  assert.equal(document.activeElement,panel.query);
+ }finally{f.dom.window.close();}
+});
+
 test('blank search browses readable snippets and pins without inserting, even with duplicate IDs in other libraries',async()=>{
  const hit=Fixture.hit('hello');
  const f=await Fixture.launcher([hit,{...hit,library:'two'}]);

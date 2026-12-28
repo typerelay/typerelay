@@ -83,3 +83,27 @@ button.server-advanced { display: inline-flex; align-items: center; gap: .45rem;
 .result-member{height:1.2rem;width:1.2rem;margin:0 .6rem;cursor:pointer;accent-color:var(--accent)}
 body[data-os=linux] #list-tabs{border-radius:0}
 @media(max-width:36rem){#list-shortcuts{display:none}}
+
+/* Omarchy colors can differ from the system color scheme. */
+body[data-os=linux][data-custom-theme]{--surface:color-mix(in srgb,var(--background) 92%,var(--foreground));--surface-strong:color-mix(in srgb,var(--background) 94%,var(--foreground));--secondary:color-mix(in srgb,var(--foreground) 75%,var(--background));--border:color-mix(in srgb,var(--foreground) 20%,transparent)}
+#search-view[inert]{display:none}
+#preview-view{display:flex;flex-direction:column;flex:1;min-height:0}
+#preview-view svg{width:1.12rem;height:1.12rem;stroke:currentColor;stroke-width:1.75;stroke-linejoin:round;stroke-linecap:round;fill:none}
+.preview-heading,.preview-meta,#preview-view button,footer button.key-action{display:flex;align-items:center;justify-content:center;gap:.45rem}
+.preview-heading{gap:.9rem;margin:.25rem .15rem 1rem}
+.preview-heading>div{flex:1;min-width:0}
+#preview-title,.preview-meta>span,#preview-abbreviation{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#preview-title{margin:0 0 .2rem;font-size:1.3rem;letter-spacing:-.02em;font-weight:650}
+.preview-meta{justify-content:flex-start;font-size:.88rem;color:var(--secondary)}
+#preview-view .preview-meta svg{width:1rem;flex:none}
+#preview-abbreviation:not(:empty)::before{content:"· ";font-family:inherit}
+#preview-back,#preview-pin.icon-button{width:2.35rem;height:2.35rem;padding:0}
+#preview-pin[aria-pressed=true]{color:var(--accent)}
+#preview-pin[aria-pressed=true] svg{fill:currentColor}
+#preview-body{flex:1;min-height:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4;user-select:text;margin:0 0 .9rem;padding:1.2rem 1.4rem;font:inherit;font-size:1.07rem;line-height:1.54;background:var(--surface-strong);border:.0625rem solid var(--border);border-radius:.68rem}
+body[data-os=linux] #preview-body{border-radius:0}
+footer button.key-action,body[data-os=macos] footer button.key-action{background:transparent;color:inherit;font-size:inherit;padding:.2rem;border:none;box-shadow:none}
+footer button.key-action:hover:not(:disabled){color:var(--accent)}
+#preview-view .action-group button{font-size:.94rem;min-height:2.3rem;padding-inline:.85rem}
+#preview-copy-key{font-size:.84rem;font-weight:500;opacity:.9}
+#preview-view footer,#search-actions,#search-actions>span{flex-wrap:wrap}

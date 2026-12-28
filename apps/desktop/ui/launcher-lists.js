@@ -84,7 +84,6 @@ export class LauncherLists {
 		const pin=node.querySelector('.result-pin');
 		const member=node.querySelector('.result-member');
 		const title=row.title||row.abbreviation||'Untitled snippet';
-		const pinned=this.pinned?.has(key);
 		pin.hidden=!!this.draft;
 		member.hidden=!this.draft;
 		if(this.draft){
@@ -98,6 +97,7 @@ export class LauncherLists {
 			};
 			return;
 		}
+		const pinned=this.pinned?.has(key);
 		pin.disabled=!this.ready||pin.hasAttribute('aria-busy');
 		pin.setAttribute('aria-pressed',String(!!pinned));
 		pin.title=pinned?'Unpin snippet':'Pin snippet';
@@ -105,20 +105,21 @@ export class LauncherLists {
 		pin.onclick=()=>{
 			pin.disabled=true;
 			pin.setAttribute('aria-busy','true');
-			this.panel.query.focus({preventScroll:true});
+			this.panel.focusResults();
 			// Each write replaces the saved set, so build it after the previous pin finishes.
 			this.pinTask=this.pinTask.then(async()=>{
 				const pins=this.data.pins.filter(item=>JSON.stringify(item)!==key);
 				if(!pinned)pins.push(pair);
 				const saved=await this.write({...this.data,pins},pin);
 				pin.removeAttribute('aria-busy');
-				if(!saved)return;
 				const current=this.panel.nodes.get(node.dataset.key);
 				if(current)this.row(current,current._row);
+				if(!saved)return;
 				if(this.tab===1&&!this.draft)void this.panel.search(++this.panel.sequence,true);
 			});
 			return this.pinTask;
 		};
+		if(this.panel.detail&&this.panel.sameSnippet(row,this.panel.detail.hit))this.panel.previewPin(pin);
 	}
 	edit(index){
 		if(!this.ready||this.saving)return;

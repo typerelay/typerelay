@@ -1,13 +1,25 @@
 ---
-title: "TypeRelay Desktop search panel, pinned snippets and custom lists"
-description: "Pin snippets, create personal lists and switch tabs with keyboard shortcuts in the TypeRelay desktop launcher. Search, copy and insert snippets offline."
+title: "TypeRelay Desktop launcher | Preview, edit and pin snippets"
+description: "Press Space to preview a full snippet in TypeRelay Desktop. Copy it, open it in the terminal editor, or organize snippets with pins and custom lists."
 ---
 
 # Search panel
 
 Press **Ctrl+Shift+;** or click the **T** icon in the tray or menu bar. **All snippets** opens with the first available snippet selected. Scroll or use the arrow keys to browse. Type an abbreviation, title or part of the text to search the current tab. Each result shows its library and a preview.
 
-Click a result once, or use arrow keys and **Enter**, to insert into the previously active application. Press **Ctrl+C** or **Super/Command+C** to copy the highlighted result, even while the search field has focus; the **Copy** button does the same. TypeRelay rechecks the snippet revision and access before using it. **Escape** or an outside click dismisses the panel.
+Click a result once, or use the arrow keys and **Enter**, to insert it into the previously active application. **Copy**, **Ctrl+C** and **Super/Command+C** copy the highlighted result, even while the search field has focus. TypeRelay rechecks the snippet revision and access before using it. From the results, press **Escape** or click outside the panel to close it.
+
+## Preview and edit a snippet
+
+Press **Space** while browsing or click **Preview** to read the full snippet. While you type a search, **Space** adds a space between words. Press **↑** or **↓** to select a result, then press **Space** to preview it.
+
+Scroll through long snippets with the arrow keys. The preview shows template fields and key actions without running them.
+
+- Choose **Edit** to open this snippet in the TypeRelay terminal editor (TUI). Read-only libraries disable **Edit**.
+- Choose **Copy** to copy the snippet or press **Enter** to insert it. If the template needs answers, TypeRelay opens the fill form.
+- Press **Space** or **Escape** to return to the same tab, search and scroll position.
+
+If sync changes or removes the snippet, the preview closes so you can check the updated results.
 
 ## Pin snippets and switch tabs
 

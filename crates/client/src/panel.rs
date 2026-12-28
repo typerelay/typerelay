@@ -179,6 +179,7 @@ impl Panel {
             Database::apply_personal(&mut record, shared, &overrides);
             let mut value=serde_json::to_value(hit)?;
             value["abbreviation"]=serde_json::json!(record["effective_trigger"].as_str().unwrap_or_default()); value["shared_trigger"]=record["trigger"].clone(); value["personal"]=record["personal"].clone();
+            value["can_edit"]=serde_json::json!(library["permissions"]["edit"]==true);
             value["can_personal"]=serde_json::json!(shared && library["permissions"]["edit"]==true && capable);
             value["review_personal"]=serde_json::json!(record["personal"]["rejected"].is_object() || record["personal"]["conflicts"].as_array().is_some_and(|rows|!rows.is_empty()));
             value["abbreviation_collision"]=serde_json::json!(collisions.contains(record["effective_trigger"].as_str().unwrap_or("")));
@@ -440,10 +441,13 @@ mod tests {
         assert_eq!(rows[0]["shared_trigger"], "team");
         assert_eq!(rows[0]["abbreviation"], "mine");
         assert_eq!(rows[0]["can_personal"], true);
+        assert_eq!(rows[0]["can_edit"], true);
         assert_eq!(rows[0]["review_personal"], true);
         assert_eq!(rows[0]["abbreviation_collision"], true);
         db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.read',json('false')) WHERE id=?1", [&other.id]).unwrap();
         assert_eq!(Panel::personal_rows(dir.path(), &hits).unwrap()[0]["abbreviation_collision"], false);
+        db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.edit',json('false')) WHERE id=?1", [&file.id]).unwrap();
+        assert_eq!(Panel::personal_rows(dir.path(), &hits).unwrap()[0]["can_edit"], false);
         db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.read',json('false')) WHERE id=?1", [&file.id]).unwrap();
         assert_eq!(Panel::personal_rows(dir.path(), &hits).unwrap(), serde_json::json!([]));
         assert_eq!(Panel::personal_rows(&dir.path().join("unused"), &[]).unwrap(), serde_json::json!([]));
