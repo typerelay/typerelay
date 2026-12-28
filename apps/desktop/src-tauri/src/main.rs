@@ -370,8 +370,7 @@ fn initialize(app:tauri::AppHandle)->std::result::Result<Value,String> {
 		#[cfg(not(target_os="linux"))]
 		let keyboards:Vec<String>=Vec::new();
 		let connected=state.root.join("sync/credentials.json").exists();let authenticating=state.authenticating.load(Ordering::SeqCst);
-		let preferences=typerelay_client::settings::SettingsStore::open(state.root.join("settings.yml")).ok().map(|s|s.settings);
-		Ok(json!({"generation":state.generation.load(Ordering::SeqCst),"config":settings,"keyboards":keyboards,"prompt":state.prompt_hit.lock().unwrap().clone(),"server":preferences.as_ref().map(|s|&s.sync_url),"prefix":preferences.as_ref().map(|s|&s.trigger_prefix),"connected":connected,"connection_state":if authenticating{"authenticating"}else if connected{"connected"}else{"disconnected"},"auth_error":*state.auth_error.lock().unwrap(),"theme":Runtime::theme(),"settings":state.settings.load(Ordering::SeqCst),"suggestions":state.suggestions.load(Ordering::SeqCst),"status":state.status_message(),"input_health":Runtime::input_health(),"update":app.state::<update::UpdateState>().value(),"accessibility":accessibility,"input_monitoring":input_monitoring,"notifications":notifications,"empty":empty,"version":app.package_info().version.to_string()}))
+		Ok(json!({"generation":state.generation.load(Ordering::SeqCst),"config":settings,"keyboards":keyboards,"prompt":state.prompt_hit.lock().unwrap().clone(),"server":typerelay_client::settings::SettingsStore::open(state.root.join("settings.yml")).ok().map(|s|s.settings.sync_url).unwrap_or_default(),"connected":connected,"connection_state":if authenticating{"authenticating"}else if connected{"connected"}else{"disconnected"},"auth_error":*state.auth_error.lock().unwrap(),"theme":Runtime::theme(),"settings":state.settings.load(Ordering::SeqCst),"suggestions":state.suggestions.load(Ordering::SeqCst),"status":state.status_message(),"input_health":Runtime::input_health(),"update":app.state::<update::UpdateState>().value(),"accessibility":accessibility,"input_monitoring":input_monitoring,"notifications":notifications,"empty":empty,"version":app.package_info().version.to_string()}))
 }
 #[tauri::command]
 async fn search(app:tauri::AppHandle,query:String,members:Option<Vec<LauncherMember>>,offset:Option<u32>,limit:Option<u32>)->std::result::Result<Value,String> {
@@ -490,23 +489,29 @@ async fn copy_snippet(app:tauri::AppHandle,hit:Hit,values:Option<std::collection
     }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 #[tauri::command]
-async fn prepare_template(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTreeMap<String,String>>)->std::result::Result<Value,String> {
-    let directory=app.state::<Runtime>().root.join("snippets");
+async fn prepare_template(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTreeMap<String,String>>,details:Option<bool>)->std::result::Result<Value,String> {
+    let root=app.state::<Runtime>().root.clone();
     tauri::async_runtime::spawn_blocking(move||->Result<Value>{
         use typerelay_core::rich_text::RichStep;
+        use typerelay_client::templates::Templates;
+        let directory=root.join("snippets");
         let content=Panel::content(&directory,&hit)?;
         let values=values.unwrap_or_default();
-        if content["type"]=="rich_text" {
-            let rendered=Panel::rich_render(&directory,&content,values,true,typerelay_client::templates::Templates::clock())?;
+        let mut result=if content["type"]=="rich_text" {
+            let rendered=Panel::rich_render(&directory,&content,values,true,Templates::clock())?;
             let steps=rendered.steps.iter().map(|step|match step {
                 RichStep::Content{text,..}=>json!({"kind":"text","text":text}),
                 RichStep::Enter=>json!({"kind":"enter"}),
                 RichStep::Tab=>json!({"kind":"tab"}),
             }).collect::<Vec<_>>();
-            Ok(json!({"template":{"variables":rendered.variables},"fields":rendered.fields,"steps":steps,"text":rendered.text,"enter_actions":rendered.enter_actions,"tab_actions":rendered.tab_actions}))
+            json!({"template":{"variables":rendered.variables},"fields":rendered.fields,"steps":steps,"text":rendered.text,"enter_actions":rendered.enter_actions,"tab_actions":rendered.tab_actions})
         } else {
-            Ok(serde_json::to_value(Panel::render(&directory,&hit,values,true)?)?)
+            serde_json::to_value(Templates::render(&content,values,true)?)?
+        };
+        if details==Some(true) && let Ok(store)=typerelay_client::settings::SettingsStore::open(root.join("settings.yml")) {
+            result["prefix"]=store.settings.trigger_prefix.into();
         }
+        Ok(result)
     }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 #[tauri::command]

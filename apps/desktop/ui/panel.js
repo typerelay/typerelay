@@ -118,7 +118,7 @@ class Panel {
 			if(sequence===this.openSequence&&timer===this.titlebarTimer)document.querySelector('#close').hidden=visible===true;
 		},60);
 	}
-	configure(value){this.prefix=value.prefix;if(!this.settingsEdits.has('shortcut'))document.querySelector('#shortcut').value=value.config.shortcut;if(!this.settingsEdits.has('autostart'))document.querySelector('#autostart').checked=value.config.launch_at_login;this.configureKeyboard(value);if(!this.settingsEdits.has('server')&&value.server&&value.server!==this.savedServer){this.serverRegion.set(value.server);this.savedServer=value.server;}if(value.version)document.querySelector('#app-version').textContent='Version '+value.version;this.connection(value.connection_state||(value.connected?'connected':'disconnected'),value.auth_error);this.empty=!!value.empty;this.configurePermissions(value);this.render();}
+	configure(value){if(!this.settingsEdits.has('shortcut'))document.querySelector('#shortcut').value=value.config.shortcut;if(!this.settingsEdits.has('autostart'))document.querySelector('#autostart').checked=value.config.launch_at_login;this.configureKeyboard(value);if(!this.settingsEdits.has('server')&&value.server&&value.server!==this.savedServer){this.serverRegion.set(value.server);this.savedServer=value.server;}if(value.version)document.querySelector('#app-version').textContent='Version '+value.version;this.connection(value.connection_state||(value.connected?'connected':'disconnected'),value.auth_error);this.empty=!!value.empty;this.configurePermissions(value);this.render();}
 	configurePermissions(value){for(const [name,allowed]of[['accessibility',!!value.accessibility],['input-monitoring',!!value.input_monitoring]]){const card=document.querySelector('#'+name+'-card');const state=document.querySelector('#'+name+'-state');state.textContent=allowed?'Approved':'Required';state.dataset.allowed=String(allowed);card.hidden=false;card.querySelector('button').hidden=allowed;}const notifications=document.querySelector('#notifications-state');notifications.textContent=value.notifications===true?'Enabled':value.notifications===false?'Disabled':'Unavailable';notifications.dataset.allowed=String(value.notifications===true);}
 	inputHealth(value){if(!value)return;if(value.heartbeat_ms&&value.heartbeat_ms<(this.inputHealthAt||0))return;this.inputHealthAt=value.heartbeat_ms||this.inputHealthAt;const node=document.querySelector('#input-health');if(!node)return;const message=value?.message||'';node.textContent=message;node.hidden=!message;node.dataset.state=value?.state||'';}
 	configureKeyboard(value){this.inputHealth(value.input_health);this.keyboard=value.config.keyboard||'';const keyboardSetting=document.querySelector('#keyboard-setting');keyboardSetting.hidden=value.theme?.os!=='linux';document.querySelector('#keyboard-card').hidden=keyboardSetting.hidden;const select=document.querySelector('#keyboard');const selected=this.settingsEdits.has('keyboard')?select.value:this.keyboard;const existing=new Map([...select.options].filter(option=>option.value).map(option=>[option.value,option]));const names=new Set(value.keyboards||[]);if(this.keyboard)names.add(this.keyboard);if(selected)names.add(selected);for(const name of names){let option=existing.get(name);if(!option){option=document.querySelector('#keyboard-option-template').content.firstElementChild.cloneNode(true);option.value=name;select.append(option);}option.textContent=name+(value.keyboards?.includes(name)?'':' (disconnected)');existing.delete(name);}for(const option of existing.values())option.remove();select.value=selected;}
@@ -286,9 +286,10 @@ class Panel {
 						more=page.length===limit;
 						if(!more)break;
 						if(hits.length<count)continue;
-						if(!job.template||(reveal?page:hits).some(row=>this.sameSnippet(row,job.template)))break;
+						const target=job.template||(!job.offset&&this.detail?.hit);
+						if(!target||(reveal?page:hits).some(row=>this.sameSnippet(row,target)))break;
 						if(reveal){count+=1000;continue;}
-						const {library,id}=job.template;
+						const {library,id}=target;
 						if(job.members&&!job.members.some(([lib,snippet])=>lib===library&&snippet===id))break;
 						// Avoid paging through the whole library for a deleted or revoked selection.
 						const match=await this.invoke('search',{query:job.query,members:[[library,id]],offset:0,limit:1});
@@ -419,7 +420,7 @@ class Panel {
 	previewHeading(hit){
 		document.querySelector('#preview-title').textContent=hit.title||hit.abbreviation||'Untitled snippet';
 		document.querySelector('#preview-library').textContent=hit.library_name;
-		document.querySelector('#preview-abbreviation').textContent=hit.abbreviation?(this.prefix||'')+hit.abbreviation:'';
+		document.querySelector('#preview-abbreviation').textContent=hit.abbreviation&&this.detail.prepared?(this.detail.prepared.prefix||'')+hit.abbreviation:'';
 		document.querySelector('#preview-edit').disabled=hit.can_edit===false;
 		document.querySelector('#preview-copy-key').textContent=document.body.dataset.os==='macos'?'⌘C':'Ctrl+C';
 		this.previewPin(this.list.children[this.index].querySelector('.result-pin'));
@@ -427,7 +428,7 @@ class Panel {
 	async preview(){
 		const hit=this.rows[this.index];
 		if(!hit||this.busy||this.searching||this.detail)return;
-		const detail=this.detail={hit,scroll:this.list.scrollTop};
+		const detail=this.detail={hit,index:this.index,scroll:this.list.scrollTop};
 		this.previewHeading(hit);
 		document.querySelector('#search-view').toggleAttribute('inert',true);
 		document.querySelector('#preview-view').hidden=false;
@@ -436,10 +437,11 @@ class Panel {
 		this.focusResults();
 		document.querySelector('#preview-insert').disabled=document.querySelector('#preview-copy').disabled=true;
 		try{
-			const result=await this.invoke('prepare_template',{hit});
+			const result=await this.invoke('prepare_template',{hit,details:true});
 			if(this.detail!==detail)return;
 			this.previewBody.textContent=this.previewText(result);
 			detail.prepared=result;
+			this.previewHeading(this.rows[this.index]);
 			document.querySelector('#preview-insert').disabled=document.querySelector('#preview-copy').disabled=false;
 		}catch(error){
 			if(this.detail!==detail)return;
@@ -453,8 +455,9 @@ class Panel {
 		document.querySelector('#search-view').removeAttribute('inert');
 		this.previewBody.textContent='';
 		this.list.scrollTop=this.detail.scroll;
+		if(focus&&this.index!==this.detail.index)this.list.children[this.index]?.scrollIntoView({block:'nearest'});
 		this.detail=null;
-		if(focus){this.previewKey.hidden=false;this.focusResults();}
+		if(focus)this.focusResults();
 	}
 	activate(mode){
 		this.action(async()=>{

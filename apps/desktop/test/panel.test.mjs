@@ -49,8 +49,8 @@ test('Space previews the entire highlighted snippet, then restores the same list
   const {panel,document,press,calls,dom}=f;
   const text='x'.repeat(1200)+'\n\t<b>literal</b>';
   const invoke=panel.invoke;
-  panel.invoke=(name,args)=>name==='prepare_template'?Promise.resolve({fields:[],steps:[{kind:'text',text}]}):invoke(name,args);
-  panel.prefix='!';
+  let prefix='!';
+  panel.invoke=(name,args)=>name==='prepare_template'&&args.details?Promise.resolve({prefix,fields:[],steps:[{kind:'text',text}]}):invoke(name,args);
   press('[',{ctrlKey:true});await panel.searchTask;
   panel.query.value='Title';
   panel.query.dispatchEvent(new dom.window.Event('input'));await panel.searchTask;
@@ -82,11 +82,33 @@ test('Space previews the entire highlighted snippet, then restores the same list
   assert.equal(panel.list.scrollTop,97);
   assert.equal(panel.list.children[1],node);
   assert.equal(node.getAttribute('aria-selected'),'true');
+  prefix=';';
   panel.query.click();
   assert.equal(press(' '),true);
   document.querySelector('#preview').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(document.querySelector('#preview-abbreviation').textContent,';two');
   assert.equal(press('Escape'),false);
+  assert.equal(press(' '),true);
   assert.equal(calls.some(call=>call.name==='dismiss'),false);
+ }finally{f.dom.window.close();}
+});
+
+test('an unchanged preview stays selected when sync moves the snippet to the next page',async()=>{
+ const rows=Array.from({length:55},(_,i)=>Fixture.hit(String(i)));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel,callbacks,press}=f;
+  panel.select(45);
+  await panel.preview();
+  const selected=panel.rows[45];
+  rows.unshift(...Array.from({length:6},(_,i)=>Fixture.hit('new'+i)));
+  await callbacks['background-sync']();
+  assert.equal(panel.detail?.hit,selected);
+  assert.equal(panel.index,51);
+  assert.equal(panel.rows[51],selected);
+  press('Escape');
+  assert.equal(panel.list.children[51].getAttribute('aria-selected'),'true');
  }finally{f.dom.window.close();}
 });
 
