@@ -10,7 +10,7 @@ description: "Create a TypeRelay account, sign in with passwords, Magic Links or
 | Login choice | Application hostname |
 | --- | --- |
 | US | `app.typerelay.com` |
-| EU | `app-eu.typerelay.com` |
+| EU | `app.typerelay.eu` |
 | Custom | The server URL supplied by your administrator |
 
 In desktop **Settings → Sync** and the browser extension’s **Options → Connect to...**, click **Sign-in to US** or **Sign-in to EU** to start browser sign-in. For a custom server, open **Advanced**, enter the server, and click **Login**. On desktop, enter the full server URL. In the extension, enter the hostname and approve access when prompted.
@@ -61,7 +61,7 @@ Under **Settings → Security**:
 - **Disable 2FA** requires a current code.
 - **Add passkey** registers a named discoverable credential. Removing a passkey affects only that credential.
 
-Passkeys are bound to the hostname configured as the main TypeRelay application. Hosted branded domains therefore use password, Magic Link and authenticator-code sign-in; register and use passkeys on your regional application hostname.
+Passkeys are bound to the hostname configured as the main TypeRelay application. Hosted branded domains therefore use password, Magic Link and authenticator-code sign-in; register and use passkeys on your regional application hostname. If you registered an EU passkey on the previous hostname, sign in another way and add a new passkey at `app.typerelay.eu`.
 
 ## Multiple accounts
 

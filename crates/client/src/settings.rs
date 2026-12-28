@@ -6,7 +6,7 @@ use typerelay_core::Engine;
 use std::{fs, path::PathBuf};
 
 pub const US_SERVER: &str = "https://app.typerelay.com";
-pub const EU_SERVER: &str = "https://app-eu.typerelay.com";
+pub const EU_SERVER: &str = "https://app.typerelay.eu";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]

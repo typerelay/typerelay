@@ -277,7 +277,7 @@ test('iOS completion dismisses the authentication session', async () => {
 
 test('EU sign-in pins the authorization origin and remembers it after sign-out', async () => {
  const f = fixture(); Object.assign(f, { crypto: globalThis.crypto, btoa, Uint8Array, TextEncoder, URLSearchParams });
- const eu = 'https://app-eu.typerelay.com';
+ const eu = 'https://app.typerelay.eu';
  await f.Auth.begin(eu);
  assert.equal(f.storage.get('pending').server, eu);
  assert.equal(new URL(f.opened[0].url).origin, eu);

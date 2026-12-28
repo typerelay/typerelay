@@ -126,7 +126,7 @@ test('options page updates account, sync and prefix controls in place', async ()
 	page('options');
 	let state = { connected: false, authPending: false, count: 0, prefix: ';', origin: 'https://tr.n.lan' };
 	const listeners = [];
-	globalThis.chrome = { permissions: { request: async ({ origins }) => { if (origins[0] === 'https://app-eu.typerelay.com/*') return false; assert.deepEqual(origins, ['https://custom.example.com/*']); return true; } }, storage: { onChanged: { addListener: listener => { listeners.push(listener); } } }, runtime: { getManifest: () => ({ version: '1.2.0' }), sendMessage: async message => {
+	globalThis.chrome = { permissions: { request: async ({ origins }) => { if (origins[0] === 'https://app.typerelay.eu/*') return false; assert.deepEqual(origins, ['https://custom.example.com/*']); return true; } }, storage: { onChanged: { addListener: listener => { listeners.push(listener); } } }, runtime: { getManifest: () => ({ version: '1.2.0' }), sendMessage: async message => {
 		if (message.type === 'prefix' && message.value === '.') return { ok: false, error: 'Save failed' };
 		if (message.type === 'cancel-connect') {
 			state.authPending = false;

@@ -2044,7 +2044,7 @@ test('regional sign-in uses the chosen origin and restores saved custom origins'
   assert.equal(custom.hidden, true);
   assert.equal(custom.disabled, true);
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.equal(f.calls.find(call => call.name === 'connect').args.url, 'https://app-eu.typerelay.com');
+  assert.equal(f.calls.find(call => call.name === 'connect').args.url, 'https://app.typerelay.eu');
   assert.equal(region.disabled, true);
   assert.equal(document.querySelector('#login-actions').hidden, true);
   f.panel.connection('disconnected');

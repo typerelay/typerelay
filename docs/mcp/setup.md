@@ -12,7 +12,7 @@ Use the endpoint for the region where your TypeRelay account is hosted.
 | Region | MCP endpoint | Authorization server |
 | --- | --- | --- |
 | US | `https://mcp.typerelay.com/mcp` | `https://app.typerelay.com` |
-| EU | `https://mcp-eu.typerelay.com/mcp` | `https://app-eu.typerelay.com` |
+| EU | `https://mcp.typerelay.eu/mcp` | `https://app.typerelay.eu` |
 
 For development, the MCP endpoint and protected-resource metadata are:
 
