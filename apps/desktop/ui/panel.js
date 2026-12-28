@@ -110,7 +110,7 @@ class Panel {
 	statusMessage(value){const status=String(value||'').replace(/^Error:\s*/, '').trim();return /^Choose (?:another|an) (?:app|application)\b/i.test(status)?'':status;}
 	async refreshPermissions(){const sequence=this.permissionSequence=(this.permissionSequence||0)+1;try{const value=await this.invoke('initialize');if(sequence!==this.permissionSequence)return;this.configurePermissions(value);this.inputHealth(value.input_health);await this.reportStatus(value.status);}catch(error){if(sequence===this.permissionSequence)await this.notify(error,true);}}
 	settingsPage(name){this.settingsTab=name;if(name==='suggestions')void this.suggestions.load().catch(error=>this.notify(error,true));for(const button of document.querySelectorAll('[data-settings-tab]'))button.setAttribute('aria-selected',String(button.dataset.settingsTab===name));for(const page of document.querySelectorAll('.settings-page'))page.hidden=page.id!=='settings-'+name;}
-	async open(value){if(value.generation!=null&&value.generation<(this.generation??0))return;this.generation=value.generation??this.generation??0;const openSequence=++this.openSequence;this.cancelAi();void this.refreshAi();this.filling=null;document.querySelector('#fill-view').hidden=true;document.querySelector('#fill-fields').replaceChildren();this.sequence++;this.groups.editor(false);this.groups.tab=0;this.groups.renderTabs();this.query.value='';this.rows=[];this.render();await this.reportStatus(value.status);if(openSequence!==this.openSequence)return;document.body.dataset.os=value.theme?.os||'';document.querySelector('#close').hidden=false;this.refreshTitlebar();for(const key of ['background','foreground','accent']){if(/^#[0-9a-f]{6}$/i.test(value.theme?.[key]||''))document.body.style.setProperty('--'+key,value.theme[key]);if(key==='accent'&&/^#[0-9a-f]{6}$/i.test(value.theme?.accent||'')){const channels=value.theme[key].slice(1).match(/../g).map(channel=>parseInt(channel,16)/255).map(channel=>channel<=.04045?channel/12.92:((channel+.055)/1.055)**2.4);document.body.style.setProperty('--accent-foreground',channels[0]*.2126+channels[1]*.7152+channels[2]*.0722>.179?'#000':'#fff');}}if(value.suggestions)await this.suggestions.open(openSequence);else await this.settings(!!value.settings);if(openSequence!==this.openSequence)return;if(value.prompt)try{await this.start(value.prompt,'insert');}catch(error){await this.notify(error,true);}}
+	async open(value){if(value.generation!=null&&value.generation<(this.generation??0))return;this.generation=value.generation??this.generation??0;const openSequence=++this.openSequence;this.cancelAi();void this.refreshAi();this.filling=null;document.querySelector('#fill-view').hidden=true;document.querySelector('#fill-fields').replaceChildren();this.sequence++;this.groups.editor(false);this.groups.tab=0;this.groups.renderTabs();this.query.value='';this.rows=[];this.render();await this.reportStatus(value.status);if(openSequence!==this.openSequence)return;document.body.dataset.os=value.theme?.os||'';document.querySelector('#close').hidden=false;this.refreshTitlebar();for(const key of ['background','foreground','accent']){if(/^#[0-9a-f]{6}$/i.test(value.theme?.[key]||''))document.body.style.setProperty('--'+key,value.theme[key]);if(key==='accent'&&/^#[0-9a-f]{6}$/i.test(value.theme?.accent||'')){const channels=value.theme[key].slice(1).match(/../g).map(channel=>parseInt(channel,16)/255).map(channel=>channel<=.04045?channel/12.92:((channel+.055)/1.055)**2.4);document.body.style.setProperty('--accent-foreground',channels[0]*.2126+channels[1]*.7152+channels[2]*.0722>.179?'#000':'#fff');}}if(value.suggestions)await this.suggestions.open(openSequence);else await this.settings(!!value.settings);if(openSequence!==this.openSequence)return;if(value.prompt)try{await this.start(value.prompt,'insert',true);}catch(error){await this.notify(error,true);}}
 	async settings(visible){
 		const sequence=++this.settingsSequence;
 		const view=this.openSequence;
@@ -217,15 +217,17 @@ class Panel {
 
 	nextPage(){
 		if(!this.more||this.searchTask||this.searching||this.filling||document.querySelector('#search-view').hidden)return;
-		void this.search(this.sequence,true,this.offset);
+		void this.search(this.sequence,true,{offset:this.offset});
 	}
 	sameSnippet(row,selected){return row.id===selected.id&&row.library===selected.library;}
-	async search(sequence=this.sequence,refresh=false,offset=0){
+	async search(sequence=this.sequence,refresh=false,{offset=0,template}={}){
+		if(!refresh)this.restoreAfterCopy=false;
 		const loading=this.searching||!refresh||document.querySelector('#search-view').hidden;
-		const keepSelection=refresh&&(this.searchPending||this.aiRequest)?.refresh!==false;
+		const pending=this.searchPending||this.aiRequest;
+		const keepSelection=refresh&&(!this.searching||pending?.refresh===true);
 		this.cancelAi();
 		const query=this.query.value;
-		this.searchPending={sequence,query,refresh:keepSelection,restoreTemplate:keepSelection&&loading,offset,members:this.groups.members};
+		this.searchPending={sequence,query,refresh:keepSelection,template:keepSelection&&(template||pending?.template),offset,members:this.groups.members};
 		this.searching=loading;
 		if(this.searching)this.renderState();
 		if(this.searchTask)return this.searchTask;
@@ -237,7 +239,7 @@ class Panel {
 				try{
 					const hits=[];
 					let count=job.refresh&&!job.offset?Math.max(1,Math.ceil(this.rows.length/50))*50:50;
-					let target;
+					let reveal=false;
 					let more;
 					do{
 						const limit=Math.min(1000,count-hits.length);
@@ -247,16 +249,14 @@ class Panel {
 						more=page.length===limit;
 						if(!more)break;
 						if(hits.length<count)continue;
-						if(!job.restoreTemplate)break;
-						const selected=this.rows[this.index];
-						if(!selected||(target===selected?page:hits).some(row=>this.sameSnippet(row,selected)))break;
-						if(target===selected){count+=1000;continue;}
-						const {library,id}=selected;
+						if(!job.template||(reveal?page:hits).some(row=>this.sameSnippet(row,job.template)))break;
+						if(reveal){count+=1000;continue;}
+						const {library,id}=job.template;
 						if(job.members&&!job.members.some(([lib,snippet])=>lib===library&&snippet===id))break;
 						// Avoid paging through the whole library for a deleted or revoked selection.
 						const match=await this.invoke('search',{query:job.query,members:[[library,id]],offset:0,limit:1});
 						if(this.aiRequest!==job||!match.length)break;
-						target=selected;
+						reveal=true;
 						count+=50;
 					}while(hits.length<count);
 					if(job.sequence!==this.sequence||this.aiRequest!==job||this.filling||document.querySelector('#search-view').hidden)continue;
@@ -264,13 +264,13 @@ class Panel {
 					this.more=more;
 					this.searching=false;
 					if(job.offset){this.render(hits);continue;}
-					const selected=job.refresh?this.rows[this.index]:null;
+					const selected=job.refresh?job.template||this.rows[this.index]:null;
 					if(!job.refresh)this.list.scrollTop=0;
 					this.rows=[...new Map(hits.map(row=>[row.library+':'+row.id,row])).values()];
 					const index=selected?this.rows.findIndex(row=>this.sameSnippet(row,selected)):-1;
 					this.index=job.refresh&&(selected||this.index<0)?index:0;
 					this.render();
-					if(target&&index>=0)this.list.children[index].scrollIntoView({block:'nearest'});
+					if(reveal&&index>=0)this.list.children[index].scrollIntoView({block:'nearest'});
 				}catch(error){
 					if(job.sequence===this.sequence&&this.aiRequest===job){
 						this.searching=false;
@@ -355,6 +355,7 @@ class Panel {
 	personalStatus(row){return row.abbreviation_collision?'Abbreviation paused: duplicate':row.personal?.conflicts?.length?'Personal abbreviation conflict':row.personal?.rejected?'Personal change rejected — review':row.personal?.pending?'Abbreviation waiting to sync':'';}
 	select(index){
 		if(this.searching)return;
+		this.restoreAfterCopy=false;
 		if(index>=this.rows.length-2)this.nextPage();
 		this.list.children[this.index]?.setAttribute('aria-selected','false');
 		this.index=Math.max(0,Math.min(index,this.rows.length-1));
@@ -368,13 +369,13 @@ class Panel {
 		this.action(async()=>{
 			const sequence=this.sequence;
 			const loading=this.searching;
-			const restoring=(this.searchPending||this.aiRequest)?.restoreTemplate;
-			const selected=this.rows[this.index];
+			const pending=this.searchPending||this.aiRequest;
+			const selected=pending?.template||this.rows[this.index];
 			if(this.searchTask)await this.searchTask;
 			else if(!this.rows.length&&this.query.value)await this.search(sequence);
 			if(sequence!==this.sequence||this.searching||!this.rows.length)return;
 			const current=this.rows[this.index];
-			if(restoring&&(!selected||!current||!this.sameSnippet(current,selected)||current.revision!==selected.revision||current.fingerprint!==selected.fingerprint))return;
+			if(loading&&pending?.refresh&&(!selected||!current||!this.sameSnippet(current,selected)||current.revision!==selected.revision||current.fingerprint!==selected.fingerprint))return;
 			await this.start(loading?current:selected||current,mode);
 		});
 	}
@@ -383,10 +384,11 @@ class Panel {
 	invalidate(){this.openSequence++;this.groups.editor(false);this.sequence++;this.cancelAi();this.settingsEdits.clear();document.querySelector('#settings-view').hidden=true;this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-preview').textContent='';}
 	cancel(){if(!document.querySelector('#suggestions-view').hidden){if(this.suggestions.saving)return;this.suggestions.cancel();}this.invalidate();this.invoke('dismiss',{generation:this.generation});}
 	answers(){return Object.fromEntries([...document.querySelectorAll('[data-answer]')].map(field=>[field.dataset.answer,field.value]));}
-	async start(hit,mode){
+	async start(hit,mode,fromPrompt=false){
 		this.cancelAi();
 		if(!hit)return;
 		const view=this.openSequence;
+		this.restoreAfterCopy=!fromPrompt;
 		const result=await this.invoke('prepare_template',{hit});
 		if(view!==this.openSequence)return;
 		if(!result.fields.length){await this.commit(hit,mode,result);return;}
@@ -415,7 +417,7 @@ class Panel {
 		if(view!==this.openSequence)return;
 		this.filling=null;document.querySelector('#fill-fields').replaceChildren();document.querySelector('#fill-view').hidden=true;
 		if(copied&&filling){
-			void this.search(++this.sequence,true);
+			void this.search(++this.sequence,true,{template:this.restoreAfterCopy?hit:null});
 			document.querySelector('#search-view').hidden=false;
 			this.query.focus();
 		}

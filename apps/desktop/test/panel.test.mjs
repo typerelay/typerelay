@@ -1175,6 +1175,51 @@ for(const direct of [true,false])test(direct?'copy after an abbreviation prompt 
  }finally{f.dom.window.close();}
 });
 
+for(const change of ['tab','query','round trip','pending query'])test(`copy respects navigation while the template opens (${change})`,async()=>{
+ const rows=[Fixture.hit('Alpha'),Fixture.hit('Beta')];
+ const f=await Fixture.launcher(rows,[{name:'Customers',members:[['one','Beta']]}]);
+ try{
+  const {panel,press,document,dom}=f;
+  const invoke=panel.invoke;
+  const delayed=Promise.withResolvers();
+  const results=Promise.withResolvers();
+  panel.invoke=async(name,args)=>{
+   if(name==='prepare_template')return delayed.promise;
+   if(name==='search'&&change==='pending query')await results.promise;
+   return invoke(name,args);
+  };
+  const opening=panel.start(rows[0],'copy');
+  if(change==='tab')press('[',{ctrlKey:true});
+  else{panel.query.value='Beta';panel.query.dispatchEvent(new dom.window.Event('input'));}
+  if(change!=='pending query')await panel.searchTask;
+  if(change==='round trip'){
+   panel.query.value='';panel.query.dispatchEvent(new dom.window.Event('input'));
+   await panel.searchTask;panel.select(1);
+  }
+  delayed.resolve({fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]});
+  await opening;
+  results.resolve();await panel.searchTask;
+  await panel.commit();await panel.searchTask;
+  assert.equal(panel.rows[panel.index],rows[1]);
+  assert.equal(document.querySelector('#copy').disabled,false);
+ }finally{f.dom.window.close();}
+});
+
+test('copy after an abbreviation prompt opens All snippets without paging to the template',async()=>{
+ const rows=Array.from({length:51},(_,i)=>Fixture.hit(String(i)));
+ const f=await Fixture.launcher(rows);
+ try{
+  const {panel}=f;
+  const invoke=panel.invoke;
+  panel.invoke=(name,args)=>name==='prepare_template'?{fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]}:invoke(name,args);
+  await panel.open({generation:2,prompt:rows.at(-1),theme:{}});
+  await panel.commit(panel.filling,'copy');await panel.searchTask;
+  assert.equal(panel.groups.tab,0);
+  assert.equal(panel.rows.length,50);
+  assert.equal(panel.rows[panel.index],rows[0]);
+ }finally{f.dom.window.close();}
+});
+
 test('copy reloads changed pin membership before restoring a selection past the first page',async()=>{
  const rows=Array.from({length:106},(_,i)=>Fixture.hit(String(i)));
  const f=await Fixture.launcher(rows);
@@ -1198,7 +1243,7 @@ test('copy reloads changed pin membership before restoring a selection past the 
  }finally{f.dom.window.close();}
 });
 
-for(const boundary of [50,1000])test(`Enter during a template refresh follows the selection past row ${boundary}`,async()=>{
+for(const boundary of [50,1000])for(const opening of [false,true])test(`copy and queued Enter follow a template past row ${boundary} when sync runs while the form is ${opening?'opening':'open'}`,async()=>{
  const rows=Array.from({length:boundary-1},(_,i)=>Fixture.hit(String(i)));
  const selected=rows.at(-1);
  const f=await Fixture.launcher(rows);
@@ -1207,23 +1252,37 @@ for(const boundary of [50,1000])test(`Enter during a template refresh follows th
   for(let offset=50;offset<boundary;offset+=50){panel.nextPage();await panel.searchTask;}
   panel.select(rows.length-1);
   const invoke=panel.invoke;
+  const preparing=Promise.withResolvers();
   const delayed=Promise.withResolvers();
   panel.invoke=async(name,args)=>{
-   if(name==='prepare_template'&&args.hit.library===selected.library&&args.hit.id===selected.id)return {fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]};
-   if(name==='search')await delayed.promise;
+   if(name==='prepare_template'&&args.hit.library===selected.library&&args.hit.id===selected.id){
+    if(opening)await preparing.promise;
+    return {fields:['name'],template:{variables:{name:{default:'Ada',label:'Name'}}},steps:[]};
+   }
+   if(name==='search'&&panel.searching)await delayed.promise;
    return invoke(name,args);
   };
   press('c',{ctrlKey:true});await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(panel.filling,selected);
+  assert.equal(panel.filling,opening?null:selected);
   rows[rows.length-1]={...selected};
   rows.unshift({...selected,library:'other'},Fixture.hit('new'));
   await callbacks['background-sync']();
+  if(opening){
+   assert.equal(panel.rows.length,boundary);
+   assert.equal(panel.list.querySelector('[aria-selected=true]'),null);
+   preparing.resolve();await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(panel.filling,selected);
+  }
   document.querySelector('#fill-submit').click();await new Promise(resolve=>setImmediate(resolve));
   assert.equal(panel.searching,true);
-  press('Enter');delayed.resolve();await panel.searchTask;await new Promise(resolve=>setImmediate(resolve));
+  const refresh=opening?callbacks['background-sync']():panel.searchTask;
+  press('Enter');delayed.resolve();await refresh;await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.find(call=>call.name==='copy_snippet').args.hit,selected);
   assert.equal(calls.some(call=>call.name==='insert'),false);
   assert.equal(panel.index,boundary);
   assert.equal(panel.rows[panel.index],rows[boundary]);
+  assert.equal(panel.list.children[boundary].getAttribute('aria-selected'),'true');
+  assert.equal(document.querySelector('#copy').disabled,false);
   assert.equal(panel.filling?.library,selected.library);
   assert.equal(panel.filling?.id,selected.id);
  }finally{f.dom.window.close();}
