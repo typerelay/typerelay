@@ -8,6 +8,13 @@ use base64::{Engine as _,engine::general_purpose::STANDARD};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hit { pub id: String, pub library: String, pub library_name: String, pub revision: i64, pub fingerprint: String, pub title: String, pub abbreviation: String, pub preview: String }
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EditTarget { pub library: String, pub id: String, pub revision: i64, pub fingerprint: String }
+impl From<&Hit> for EditTarget {
+    fn from(hit: &Hit) -> Self {
+        Self { library: hit.library.clone(), id: hit.id.clone(), revision: hit.revision, fingerprint: hit.fingerprint.clone() }
+    }
+}
 pub type LauncherMember = (String, String);
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,12 +197,20 @@ impl Panel {
     pub fn content(directory: &Path, hit: &Hit) -> Result<serde_json::Value> {
         let db = Database::open(directory)?;
         let transaction = db.connection.unchecked_transaction()?;
-        let library = db.library(&hit.library)?;
-        ensure!(library["state"] == "active" && library["permissions"]["read"] == true, "Library is no longer available");
-        let entry = db.record(&hit.library, &hit.id)?.filter(|entry|entry["state"] == "active").context("Snippet moved or was removed; search again")?;
-        ensure!(entry["revision"] == hit.revision && Database::fingerprint(&entry)? == hit.fingerprint, "Snippet changed; search again");
-        let content = entry["content"].clone();
+        let content = Self::hit_record(&db, &hit.library, &hit.id, hit.revision, &hit.fingerprint)?["content"].take();
         transaction.commit()?; Ok(content)
+    }
+    fn hit_record(db: &Database, library: &str, id: &str, revision: i64, fingerprint: &str) -> Result<serde_json::Value> {
+        let library_data = db.library(library).context("Library is no longer available")?;
+        ensure!(library_data["state"] == "active" && library_data["permissions"]["read"] == true, "Library is no longer available");
+        let entry = db.record(library, id)?.filter(|entry|entry["state"] == "active").context("Snippet moved or was removed; search again")?;
+        ensure!(entry["revision"] == revision && Database::fingerprint(&entry)? == fingerprint, "Snippet changed; search again");
+        Ok(entry)
+    }
+    // The caller holds the read transaction through any subsequent editor lookup.
+    pub fn editable_hit(db: &Database, target: &EditTarget) -> Result<()> {
+        Self::hit_record(db, &target.library, &target.id, target.revision, &target.fingerprint)?;
+        db.editable(&target.library)
     }
     pub fn record_usage(directory: &Path, hit: &Hit, action: &str, client: &str, characters: usize) {
         if let Err(error) = Database::open(directory).and_then(|db| db.usage(&hit.library, &hit.id, action, client, characters)) { eprintln!("TypeRelay usage could not be queued: {error}"); }

@@ -105,7 +105,53 @@ pub fn input_monitoring(prompt:bool)->bool { let _=prompt;unsafe{IOHIDCheckAcces
 pub fn open_accessibility_settings()->Result<()> { let status=Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").status()?;ensure!(status.success(),"Could not open Accessibility settings");Ok(()) }
 pub fn open_input_monitoring_settings()->Result<()> { let status=Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent").status()?;ensure!(status.success(),"Could not open Input Monitoring settings");Ok(()) }
 pub fn open_url(url:&str)->Result<()> { let status=Command::new("/usr/bin/open").arg(url).status()?;ensure!(status.success(),"Could not open link");Ok(()) }
-pub fn open_tui()->Result<()> { let executable=std::env::current_exe()?.with_file_name("typerelay-tui");ensure!(executable.is_file(),"TypeRelay TUI is missing from this application");let status=Command::new("/usr/bin/open").arg(executable).status()?;ensure!(status.success(),"Could not open TypeRelay TUI");Ok(()) }
+pub fn open_tui(args:&[&std::ffi::OsStr])->Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable=std::env::current_exe()?.with_file_name("typerelay-tui");
+    ensure!(executable.is_file(),"TypeRelay TUI is missing from this application");
+    if args.is_empty() {
+        let status=Command::new("/usr/bin/open").arg(executable).status()?;
+        ensure!(status.success(),"Could not open TypeRelay TUI");
+        return Ok(());
+    }
+    // Terminal opens .command documents in a TTY. LaunchServices cannot give a CLI executable its arguments.
+    let script=std::env::temp_dir().join(format!("TypeRelay-{}.command",uuid::Uuid::new_v4()));
+    typerelay_client::editor::Paths::atomic_write(&script,&tui_command(&executable,args),true)?;
+    let result=(|| -> Result<()> {
+        std::fs::set_permissions(&script,std::fs::Permissions::from_mode(0o700))?;
+        let status=Command::new("/usr/bin/open").args(["-b","com.apple.Terminal"]).arg(&script).status()?;
+        ensure!(status.success(),"Could not open TypeRelay TUI in Terminal");
+        Ok(())
+    })();
+    if result.is_err() { let _=std::fs::remove_file(script); }
+    result
+}
+fn tui_command(executable:&std::path::Path,args:&[&std::ffi::OsStr])->Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut script=b"#!/bin/sh\n/bin/rm -f -- \"$0\"\nexec".to_vec();
+    for argument in std::iter::once(executable.as_os_str()).chain(args.iter().copied()) {
+        script.extend_from_slice(b" '");
+        for byte in argument.as_bytes() {
+            if *byte==b'\'' { script.extend_from_slice(b"'\\''"); } else { script.push(*byte); }
+        }
+        script.push(b'\'');
+    }
+    script.push(b'\n');
+    script
+}
+#[cfg(test)]
+#[test]
+fn tui_command_passes_literal_arguments_and_removes_itself() {
+    use std::{ffi::OsStr,path::Path};
+    let temp=tempfile::tempdir().unwrap();
+    let script=temp.path().join("Type Relay.command");
+    let value="path with 'quotes', $HOME and $(printf oops)\nnew line";
+    std::fs::write(&script,tui_command(Path::new("/bin/echo"),&[OsStr::new(value)])).unwrap();
+    let output=Command::new("/bin/sh").arg(&script).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout,format!("{value}\n").as_bytes());
+    assert!(!script.exists());
+}
 pub fn insert(target:&Target,erase:usize,stroke:Stroke,current:impl Fn()->bool)->Result<()> {
     let source=CGEventSource::new(CGEventSourceStateID::Private).map_err(|_|anyhow::anyhow!("Cannot create keyboard event source; allow TypeRelay Accessibility permission"))?;
     let event=|key,down,flags|->Result<CGEvent>{

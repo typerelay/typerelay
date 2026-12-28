@@ -628,7 +628,18 @@ fn open_input_monitoring_settings()->std::result::Result<(),String>{platform::op
 #[tauri::command]
 fn open_notification_settings()->std::result::Result<(),String>{#[cfg(target_os="macos")] {platform::NativeNotifications::open_settings().map_err(|e|e.to_string())} #[cfg(not(target_os="macos"))] {Err("Notification settings are available on macOS".into())}}
 #[tauri::command]
-fn open_tui()->std::result::Result<(),String>{platform::open_tui().map_err(|e|e.to_string())}
+async fn open_tui(app:tauri::AppHandle,hit:Option<Hit>)->std::result::Result<(),String> {
+    let root=app.state::<Runtime>().root.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        let Some(hit)=hit else { return platform::open_tui(None); };
+        let target=typerelay_client::panel::EditTarget::from(&hit);
+        let db=Database::open(&root.join("snippets"))?;
+        let transaction=db.connection.unchecked_transaction()?;
+        Panel::editable_hit(&db,&target)?;
+        transaction.commit()?;
+        platform::open_tui(Some((&root,&target)))
+    }).await.map_err(|error|error.to_string())?.map_err(|error|error.to_string())
+}
 #[tauri::command]
 fn open_web_app(url:Option<String>)->std::result::Result<(),String>{platform::open_web_app(url.as_deref()).map_err(|e|e.to_string())}
 #[tauri::command]
@@ -693,7 +704,7 @@ fn main() {
 
     #[cfg(target_os="linux")]
     if std::env::args().any(|a|a=="clipboard-serve") {let _=typerelay_client::clipboard::PasteJob::serve_clipboard();return;}
-	let builder=tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app,args,_|{#[cfg(any(target_os="windows",target_os="macos"))]if observation::Observation::diagnostics_response(app,&args){return;}let callback=Runtime::receive_callback(&args);if args.iter().any(|arg|arg=="--uninstall"){let _=app.autolaunch().disable();Runtime::quit(app);}else if args.iter().any(|arg|arg=="--quit"){Runtime::quit(app);}else if args.iter().any(|arg|arg=="--tui"){if let Err(error)=platform::open_tui(){Runtime::notice(app,&error.to_string(),true);}}else if !callback&&!args.iter().any(|arg|arg=="--background"){Runtime::open(app,false);}})).plugin(tauri_plugin_deep_link::init()).plugin(tauri_plugin_autostart::Builder::new().args(["--background"]).build()).plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_updater::Builder::new().build());
+	let builder=tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app,args,_|{#[cfg(any(target_os="windows",target_os="macos"))]if observation::Observation::diagnostics_response(app,&args){return;}let callback=Runtime::receive_callback(&args);if args.iter().any(|arg|arg=="--uninstall"){let _=app.autolaunch().disable();Runtime::quit(app);}else if args.iter().any(|arg|arg=="--quit"){Runtime::quit(app);}else if args.iter().any(|arg|arg=="--tui"){if let Err(error)=platform::open_tui(None){Runtime::notice(app,&error.to_string(),true);}}else if !callback&&!args.iter().any(|arg|arg=="--background"){Runtime::open(app,false);}})).plugin(tauri_plugin_deep_link::init()).plugin(tauri_plugin_autostart::Builder::new().args(["--background"]).build()).plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(not(target_os="linux"))]
     let builder=builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     let result=builder.setup(|app| {
@@ -754,7 +765,7 @@ fn main() {
                 } else {let quit=&bytes[..length]==b"quit";let app=handle.clone();let _=handle.run_on_main_thread(move||if quit{Runtime::quit(&app);}else{Runtime::open(&app,false);});}
             }}});
         }
-        if std::env::args().any(|a|a=="--tui"){platform::open_tui()?;}
+        if std::env::args().any(|a|a=="--tui"){platform::open_tui(None)?;}
         else if !std::env::args().any(|a|a=="--background"){
             #[cfg(target_os="macos")]
             Runtime::open(app.handle(),missing_permissions);

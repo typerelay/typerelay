@@ -7,7 +7,7 @@ use ratatui::{Frame, layout::{Constraint, Layout, Rect, Position}, style::{Color
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, KeyEvent, MouseButton, MouseEventKind};
 use ratatui_textarea::TextArea;
 use typerelay_core::Engine;
-use typerelay_client::{config::Match, database::Database, editor::{EditorStore, OpenFile}, settings::SettingsStore};
+use typerelay_client::{config::Match, database::Database, editor::{EditorStore, OpenFile}, panel::{EditTarget, Panel}, settings::SettingsStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen { Files, Browse, Edit, Image, NewFile, Settings, Trash, Recovery, Move, Confirm }
@@ -303,7 +303,24 @@ impl App {
     fn open_global_hit(&mut self) -> Result<()> {
         let hit = self.selected_global().cloned().context("Select a snippet")?;
         let current = Database::open(&self.store.directory)?.editor_id(&hit.library_id).context("Library changed; search again")?;
-        let index = current.ids.iter().position(|id| id == &hit.snippet_id).context("Snippet moved or was removed; search again")?;
+        self.edit_hit(current, &hit.snippet_id)
+    }
+    pub fn open_launcher_hit(&mut self, target: &EditTarget) -> bool {
+        if self.draft_gate || self.workflow.is_some() || self.screen != Screen::Files { return false; }
+        let result = (|| -> Result<()> {
+            self.check_identity()?;
+            let db = Database::open(&self.store.directory)?;
+            let transaction = db.connection.unchecked_transaction()?;
+            Panel::editable_hit(&db, target)?;
+            let file = db.editor_id(&target.library)?;
+            transaction.commit()?;
+            self.edit_hit(file, &target.id)
+        })();
+        if let Err(error) = result { self.message(error.to_string(), true); }
+        true
+    }
+    fn edit_hit(&mut self, current: OpenFile, id: &str) -> Result<()> {
+        let index = current.ids.iter().position(|candidate| candidate == id).context("Snippet moved or was removed; search again")?;
         let previous_file = self.file.replace(current);
         let previous_search = std::mem::take(&mut self.search);
         let previous_state = std::mem::take(&mut self.snippets_state);
@@ -320,7 +337,7 @@ impl App {
         self.move_destination = None;
         let file = self.file.as_ref().context("Choose a file first")?;
         self.move_audience = file.audience.clone();
-        typerelay_client::sync::Sync::editable(self.settings.config_dir(), &self.store.directory, &file.name)?;
+        Database::open(&self.store.directory)?.editable(&file.id)?;
         self.editing = if new { None } else { Some(self.selected().context("Select a snippet")?) };
         let entry = self.editing.map(|index| file.entries[index].clone()).unwrap_or(Match { variables: Default::default(), trigger: String::new(), replace: String::new(), ..Match::default() });
 		self.title = Self::text(&entry.title); self.language = entry.language.clone(); self.code = entry.kind == "code"; self.template=entry.kind=="template"; self.rich=entry.kind=="rich_text";self.rich_preview=false;self.rich_image=None; self.variables=entry.variables.clone();
@@ -1387,6 +1404,69 @@ mod tests {
         let rendered = typerelay_client::templates::Templates::render(&saved.value()["content"], Default::default(), false).unwrap();
         assert_eq!(rendered.enter_actions, 1);
         assert_eq!(rendered.text, "Escaped {{key:enter}} then ");
+    }
+
+    #[test]
+    fn launcher_opens_exact_snippet_despite_duplicate_titles_and_reordering() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Fixture::app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let library = db.import("Mine", "matches: [{title: Same, replace: First}, {title: Same, replace: Target}]").unwrap();
+        db.import("Other", "matches: [{title: Same, replace: Unrelated}]").unwrap();
+        let hit = Panel::search(&app.store.directory, "Same", None).unwrap().into_iter().find(|hit|hit.id==library.ids[1]).unwrap();
+        db.edit(&library, Some(0), None).unwrap();
+        assert!(app.open_launcher_hit(&EditTarget::from(&hit)));
+        assert_eq!(app.screen, Screen::Edit);
+        let file = app.file.as_ref().unwrap();
+        assert_eq!((&file.id, &file.ids[app.editing.unwrap()]), (&hit.library, &hit.id));
+        assert_eq!(app.draft().replace, "Target");
+    }
+
+    #[test]
+    fn launcher_rejects_changed_moved_or_read_only_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Fixture::app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let library = db.import("Mine", "matches: [{replace: First}, {replace: Target}]").unwrap();
+        let other = db.create("Other").unwrap();
+        let hit = Panel::search(&app.store.directory, "Target", None).unwrap().remove(0);
+        let target = EditTarget::from(&hit);
+        db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.edit',json('false')) WHERE id=?1", [&library.id]).unwrap();
+        assert!(app.open_launcher_hit(&target));
+        assert!(app.status.contains("read-only"));
+        db.connection.execute("UPDATE libraries SET data=json_set(data,'$.permissions.edit',json('true')) WHERE id=?1", [&library.id]).unwrap();
+        db.connection.execute("UPDATE snippets SET data=json_set(data,'$.content.text','Other text') WHERE id=?1", [&hit.id]).unwrap();
+        assert!(app.open_launcher_hit(&target));
+        assert!(app.status.contains("Snippet changed"));
+        db.connection.execute("UPDATE snippets SET library=?2 WHERE id=?1", [&hit.id, &other.id]).unwrap();
+        assert!(app.open_launcher_hit(&target));
+        assert!(app.status.contains("Snippet moved or was removed"));
+        assert_eq!(app.screen, Screen::Files);
+        assert!(app.file.is_none());
+    }
+
+    #[test]
+    fn launcher_waits_for_draft_recovery_before_opening_the_requested_snippet() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = Fixture::app(root.path());
+        let db = Database::open(&app.store.directory).unwrap();
+        let library = db.import("Mine", "matches: [{replace: First}, {replace: Target}]").unwrap();
+        let hit = Panel::search(&app.store.directory, "Target", None).unwrap().remove(0);
+        let target = EditTarget::from(&hit);
+        app.edit_hit(library.clone(), &library.ids[0]).unwrap();
+        app.expansion = App::text("Unsaved draft");
+        app.persist_draft(true).unwrap();
+        drop(app);
+        let mut app = Fixture::app(root.path());
+        assert!(!app.open_launcher_hit(&target));
+        assert_eq!(db.drafts(&serde_json::Value::Null).unwrap()[0].entry.replace, "Unsaved draft");
+        Fixture::key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.draft().replace, "Unsaved draft");
+        assert!(!app.open_launcher_hit(&target));
+        Fixture::key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(app.open_launcher_hit(&target));
+        assert_eq!(app.draft().replace, "Target");
+        assert_eq!(db.editor_id(&library.id).unwrap().entries[0].replace, "Unsaved draft");
     }
 
     #[test]

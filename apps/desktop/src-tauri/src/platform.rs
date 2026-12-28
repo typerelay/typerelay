@@ -30,7 +30,13 @@ pub fn accessibility(prompt:bool)->bool { #[cfg(target_os="macos")] {native::acc
 pub fn input_monitoring(prompt:bool)->bool { #[cfg(target_os="macos")] {native::input_monitoring(prompt)} #[cfg(not(target_os="macos"))] {let _=prompt;true} }
 pub fn open_accessibility_settings()->Result<()> { #[cfg(target_os="macos")] {native::open_accessibility_settings()} #[cfg(not(target_os="macos"))] {anyhow::bail!("Accessibility settings are available on macOS")} }
 pub fn open_input_monitoring_settings()->Result<()> { #[cfg(target_os="macos")] {native::open_input_monitoring_settings()} #[cfg(not(target_os="macos"))] {anyhow::bail!("Input Monitoring settings are available on macOS")} }
-pub fn open_tui()->Result<()> {native::open_tui()}
+pub fn open_tui(target:Option<(&std::path::Path,&typerelay_client::panel::EditTarget)>)->Result<()> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::ffi::OsStr;
+    let Some((root,target))=target else { return native::open_tui(&[]); };
+    let payload=URL_SAFE_NO_PAD.encode(serde_json::to_vec(target)?);
+    native::open_tui(&[OsStr::new("--launcher-edit"),OsStr::new(&payload),OsStr::new("--config-dir"),root.as_os_str()])
+}
 pub fn open_web_app(url:Option<&str>)->Result<()> {
     use typerelay_client::settings::{SettingsStore, US_SERVER};
     if let Some(url)=url.filter(|url|*url!="#statistics") {
