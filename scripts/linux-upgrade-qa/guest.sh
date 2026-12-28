@@ -205,14 +205,17 @@ panel_ready() {
 }
 
 test_tui() (
-    local tmux_command=(tmux -f /dev/null -S "$HOME/tmux.sock")
+    local phase=initial
     export SHELL=/bin/bash
     unset DBUS_SESSION_BUS_ADDRESS
-    trap '"${tmux_command[@]}" kill-server 2>/dev/null || true' EXIT
+    editor_tmux() {
+        tmux -f /dev/null -S "$HOME/tmux-$phase.sock" "$@"
+    }
+    trap 'editor_tmux kill-server 2>/dev/null || true' EXIT
     screen_has() {
         local screen
         for ((attempt=0; attempt<40; attempt++)); do
-            screen=$("${tmux_command[@]}" capture-pane -pt editor -S -200) || return 1
+            screen=$(editor_tmux capture-pane -pt editor -S -200) || return 1
             if [[ $screen == *"$1"* ]]; then return; fi
             sleep .25
         done
@@ -220,11 +223,12 @@ test_tui() (
         fail "TUI did not show $1"
     }
     keys() {
-        "${tmux_command[@]}" send-keys -t editor "$@"
+        editor_tmux send-keys -t editor "$@"
         sleep .25
     }
     open_editor() {
-        "${tmux_command[@]}" new-session -d -s editor -x 140 -y 42 'typerelay-tui; status=$?; printf "TUI exited %s\n" "$status"; sleep 10'
+        printf 'Starting %s TUI session\n' "$phase"
+        editor_tmux new-session -d -s editor -x 140 -y 42 'typerelay-tui; status=$?; printf "TUI exited %s\n" "$status"; sleep 10' || fail "Could not start $phase TUI session."
         screen_has 'upgrade-qa'
         keys Down Enter
         screen_has 'qa-upgrade'
@@ -245,7 +249,9 @@ test_tui() (
     grep -Fq '{{key:tab}}' "$HOME/tab-export.yml"
     keys C-q
     screen_has 'TUI exited 0'
-    "${tmux_command[@]}" kill-server
+    editor_tmux kill-server
+    # The previous server can still be exiting after kill-server returns.
+    phase=reopened
     open_editor
     screen_has '{{key:tab}}'
     keys C-q
