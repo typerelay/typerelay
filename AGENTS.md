@@ -85,3 +85,7 @@
 - Select the site by user product intent; clarify ambiguous shared-product scope rather than inferring from paths. Roadmap entries require a separate request; use `managani-task-updates` for roadmap/both and let it invoke the changelog skill once when both are requested.
 - Plans, research, internal maintenance, and unfinished work do not trigger changelog drafts. Report unavailable skills/access as blockers.
 - Final response: implemented changes, review/tests and remaining blockers, merge/push/cleanup result, dbh sync and restart/recreation status, testing URL, and changelog link. Never report an unrun check as passing.
+
+## Existing functionality
+- For authorized implementation work, reuse existing components and interactions rather than building alternatives unless explicitly requested.
+- Acceptance tests and independent reviews must compare behavior with the original workflow, not just the new implementation. Exercise affected actions and report differences or untested paths.
