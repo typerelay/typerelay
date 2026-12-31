@@ -10,12 +10,18 @@ description: "Create a TypeRelay account, sign in with passwords, Magic Links or
 | Login choice | Application hostname |
 | --- | --- |
 | US | `app.typerelay.com` |
-| EU | `app-eu.typerelay.com` |
+| EU | `app.typerelay.eu` |
 | Custom | The server URL supplied by your administrator |
 
 In desktop **Settings → Sync** and the browser extension’s **Options → Connect to...**, click **Sign-in to US** or **Sign-in to EU** to start browser sign-in. For a custom server, open **Advanced**, enter the server, and click **Login**. On desktop, enter the full server URL. In the extension, enter the hostname and approve access when prompted.
 
 On the hosted sign-in page, use the button at the bottom to switch to the other region before starting sign-in. Use the same server on the web, desktop, mobile, and browser extension. If you received an invitation or Magic Link, open the link in the message to reach the server that issued it.
+
+### Move an existing EU connection
+
+Update your TypeRelay apps and browser extension to the latest version. Sync any pending changes before signing out or disconnecting. Then choose **EU** again, or enter `https://app.typerelay.eu` as the custom server URL. In the browser extension, enter the hostname `app.typerelay.eu`. Sign in to your existing account.
+
+If you registered a passkey on the previous EU hostname, sign in another way and add a new passkey under **Settings → Security**. If you use integrations, follow the [MCP setup](../mcp/setup) or [API authentication](../api/authentication) steps for the new EU URLs.
 
 ## Create an account
 

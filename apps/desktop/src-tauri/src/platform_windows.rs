@@ -52,7 +52,16 @@ pub fn insert(target:&Target,erase:usize,stroke:Stroke,current:impl Fn()->bool)-
 }
 pub fn fallback_allowed()->bool { unsafe { let window=GetForegroundWindow();let mut pid=0;GetWindowThreadProcessId(window,Some(&mut pid));let mut class=[0u16;256];let length=GetClassNameW(window,&mut class);pid==std::process::id() || ["Shell_TrayWnd","NotifyIconOverflowWindow","#32768"].contains(&String::from_utf16_lossy(&class[..length as usize]).as_str()) } }
 pub fn open_url(url:&str)->Result<()> { std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler",url]).spawn().context("Could not open link")?;Ok(()) }
-pub fn open_tui()->Result<()> { let executable=std::env::current_exe()?.with_file_name("typerelay-tui.exe");ensure!(executable.is_file(),"TypeRelay TUI is missing from this installation");std::process::Command::new(executable).spawn().context("Could not open TypeRelay TUI")?;Ok(()) }
+pub fn open_tui(args:&[&std::ffi::OsStr])->Result<()> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
+    let executable=std::env::current_exe()?.with_file_name("typerelay-tui.exe");
+    ensure!(executable.is_file(),"TypeRelay TUI is missing from this installation");
+    let mut command=std::process::Command::new(executable);
+    if !args.is_empty() { command.creation_flags(CREATE_NEW_CONSOLE.0); }
+    command.args(args).spawn().context("Could not open TypeRelay TUI")?;
+    Ok(())
+}
 
 pub struct ExpansionRequest { pub target:Target, pub expansion:Expansion, pub released:Receiver<()>,pub confirm_enter:bool,pub cancelled:Arc<std::sync::atomic::AtomicBool>, pub restore_space:bool }
 struct HookState { reloads:Watcher<(Option<typerelay_core::Snapshot>,Option<String>)>, engine:Engine, target:Option<Target>, sender:SyncSender<ExpansionRequest>, suppress_delimiter:Option<((u32,u32,bool),SyncSender<()>)>, pending:Option<Arc<std::sync::atomic::AtomicBool>>, suppress_right:bool, right_forwarded:bool, enter_forwarded:std::collections::BTreeSet<(u32,bool)> }

@@ -44,7 +44,7 @@ export class WhiteLabel {
 		if (hostname.length > 253 || labels.length < 2 || labels.some(label => !label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) throw WhiteLabel.error(400, 'Enter a valid hostname', 'hostname_invalid');
 		let canonical = '';
 		try { canonical = new URL(process.env.APP_URL || 'http://localhost').hostname; } catch {}
-		if (hostname === canonical || hostname === WhiteLabel.cnameTarget() || hostname.endsWith('.typerelay.com')) throw WhiteLabel.error(400, 'Use a hostname on your own domain', 'hostname_reserved');
+		if (hostname === canonical || hostname === WhiteLabel.cnameTarget() || hostname.endsWith('.typerelay.com') || hostname === 'typerelay.eu' || hostname.endsWith('.typerelay.eu')) throw WhiteLabel.error(400, 'Use a hostname on your own domain', 'hostname_reserved');
 		return hostname;
 	}
 

@@ -139,7 +139,23 @@ test('counts unseen updates and returns modal posts newer than the user marker',
 	assert.equal(capturedCounts[0].published_at.$gt, seenAt);
 	assert.equal(capturedCounts[1].show_modal, true);
 	assert.equal(modal.updates.length, 1);
+	assert.equal(modal.total_count, 1);
 	assert.equal(modal.through_update_id, throughUpdate._id.toString());
+});
+
+test('the modal counts unseen tagged posts beyond its preview limit', async () => {
+	const seenAt = new Date('2026-08-20');
+	const userModel = { findById: () => Fixture.queryResult({ product_updates_seen_at: seenAt }) };
+	const productUpdateModel = {
+		find: () => Fixture.queryResult(Array.from({ length: 10 }, () => ({}))),
+		findOne: () => Fixture.queryResult(null),
+		countDocuments: async filter => {
+			assert.deepEqual(filter, { active: true, show_modal: true, published_at: { $gt: seenAt } });
+			return 13;
+		},
+	};
+	const modal = await getModalProductUpdates('user-1', { productUpdateModel, userModel });
+	assert.equal(modal.total_count, 13);
 });
 
 test('marks seen state monotonically and backfills only missing users', async () => {

@@ -408,7 +408,7 @@ test('mobile signup shares the sign-in guard and restores the EU server on retur
  const shell = pug.renderFile(fileURLToPath(new URL('../views/ajax/shell.pug', import.meta.url)));
  const dom = new JSDOM(shell, { runScripts: 'outside-only' });
  const { document } = dom.window;
- const hostedServers = { us: 'https://app.typerelay.com', eu: 'https://app-eu.typerelay.com' };
+ const hostedServers = { us: 'https://app.typerelay.com', eu: 'https://app.typerelay.eu' };
  const calls = [];
  let finish;
  const Auth = { begin: async (server, signup) => {

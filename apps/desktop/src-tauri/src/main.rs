@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{json,Value};
 use std::{sync::{Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},path::PathBuf};
 use tauri::{Manager,Emitter};
-use typerelay_client::{clipboard_payload::ClipboardStep,panel::{Panel,PanelSettings,Hit},editor::Paths,database::Database,sync::Sync};
+use typerelay_client::{clipboard_payload::ClipboardStep,panel::{Panel,PanelSettings,Hit,LauncherLists,LauncherMember},editor::Paths,database::Database,sync::Sync};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt;
 #[cfg(not(target_os="linux"))]
@@ -160,10 +160,11 @@ impl Runtime {
     fn open(app:&tauri::AppHandle,settings:bool){Self::open_panel(app,settings,false);}
     fn open_panel(app:&tauri::AppHandle,settings:bool,suggestions:bool) {
         let state=app.state::<Runtime>(); if state.busy.load(Ordering::SeqCst) {return;}
-        if state.prompt_hit.lock().unwrap().is_none(){*state.erase.lock().unwrap()=0;*state.confirm_enter.lock().unwrap()=false;}
+        let prompted=state.prompt_hit.lock().unwrap().is_some();
+        if !prompted {*state.erase.lock().unwrap()=0;*state.confirm_enter.lock().unwrap()=false;}
         let Some(window)=app.get_webview_window("panel") else{return;};
         if state.prompting.load(Ordering::SeqCst) && window.is_visible().unwrap_or(false) { let _=window.set_focus(); return; }
-        if !settings&&!window.is_visible().unwrap_or(false) {
+        if !settings && !prompted && !window.is_visible().unwrap_or(false) {
             let captured=platform::Target::capture();
             state.update_capture(platform::Target::for_panel(captured,state.last.lock().unwrap().clone()));
         }
@@ -206,9 +207,9 @@ impl Runtime {
     #[cfg(any(target_os="windows",target_os="macos"))]
     fn expand(app:&tauri::AppHandle,request:platform::ExpansionRequest)->Result<()>{
         #[cfg(target_os="windows")]
-        let platform::ExpansionRequest{target,expansion,released,restore_space,confirm_enter,cancelled}=request;
+        let platform::ExpansionRequest{mut target,expansion,released,restore_space,confirm_enter,cancelled}=request;
         #[cfg(target_os="macos")]
-        let platform::ExpansionRequest{target,expansion,released,deferred,confirm_enter}=request;
+        let platform::ExpansionRequest{mut target,expansion,released,deferred,confirm_enter}=request;
         let release=released.recv_timeout(std::time::Duration::from_secs(2)).context("Release the confirming key before expansion");
         #[cfg(target_os="windows")]
         release?;
@@ -228,7 +229,7 @@ impl Runtime {
             if replayed>0||!target.focused()? {return Ok(());}
         }
         #[cfg(target_os="macos")]
-        let current=|has_tab|!(confirm_enter||has_tab)||!deferred.cancelled();
+        let current=|_|!deferred.cancelled();
         #[cfg(target_os="windows")]
         let current=|_|!cancelled.load(Ordering::SeqCst);
         #[cfg(target_os="macos")]
@@ -250,7 +251,7 @@ impl Runtime {
                 let prompt_app=app.clone();let main_app=prompt_app.clone();let prompt_target=target.clone();prompt_app.run_on_main_thread(move||{
                 #[cfg(target_os="windows")]
                 if prompt_cancelled.load(Ordering::SeqCst)||prompt_target.focused().ok()!=Some(true){return;}
-                let state=main_app.state::<Runtime>();*state.target.lock().unwrap()=Some(prompt_target);*state.erase.lock().unwrap()=expansion.erase;*state.confirm_enter.lock().unwrap()=confirm_enter;
+                let state=main_app.state::<Runtime>();state.update_capture(Ok(Some(prompt_target)));*state.erase.lock().unwrap()=expansion.erase;*state.confirm_enter.lock().unwrap()=confirm_enter;
                 #[cfg(target_os="macos")]
                 if confirm_enter {*state.deferred.lock().unwrap()=Some(prompt_deferred);}
                 #[cfg(target_os="windows")]
@@ -262,7 +263,7 @@ impl Runtime {
             #[cfg(target_os="macos")]
             {has_tab=steps.contains(&ClipboardStep::Tab);}
             let characters=Panel::usage_characters(&steps,expansion.erase);
-            Self::insert_steps(&directory,&hit,&target,steps,expansion.erase,epoch,&current)?;
+            Self::insert_steps(&directory,&hit,&mut target,steps,expansion.erase,epoch,&current)?;
             if let Some(usage)=&app.state::<Runtime>().usage{let _=usage.try_send((hit,"insert",characters));}
         } else {
             let characters = expansion.text.chars().count().saturating_sub(expansion.erase);
@@ -277,12 +278,16 @@ impl Runtime {
         result
     }
     #[cfg(not(target_os="linux"))]
-    fn insert_steps(directory:&std::path::Path,hit:&Hit,target:&platform::Target,steps:Vec<ClipboardStep>,mut erase:usize,epoch:u64,current:impl Fn(bool)->bool)->Result<()> {
+    fn insert_steps(directory:&std::path::Path,hit:&Hit,target:&mut platform::Target,steps:Vec<ClipboardStep>,mut erase:usize,epoch:u64,current:impl Fn(bool)->bool)->Result<()> {
         let has_tab=steps.contains(&ClipboardStep::Tab);
         let guarded=||current(has_tab)&&(!has_tab||platform::Target::input_epoch().load(Ordering::SeqCst)==epoch);
         for step in steps {
             Panel::content(directory,hit)?;
+            #[cfg(target_os="macos")]
+            let tab=matches!(step,ClipboardStep::Tab);
             platform::insert_step(target,std::mem::take(&mut erase),step,&guarded)?;
+            #[cfg(target_os="macos")]
+            if tab {target.after_tab();}
         }
         Ok(())
     }
@@ -368,9 +373,14 @@ fn initialize(app:tauri::AppHandle)->std::result::Result<Value,String> {
 		Ok(json!({"generation":state.generation.load(Ordering::SeqCst),"config":settings,"keyboards":keyboards,"prompt":state.prompt_hit.lock().unwrap().clone(),"server":typerelay_client::settings::SettingsStore::open(state.root.join("settings.yml")).ok().map(|s|s.settings.sync_url).unwrap_or_default(),"connected":connected,"connection_state":if authenticating{"authenticating"}else if connected{"connected"}else{"disconnected"},"auth_error":*state.auth_error.lock().unwrap(),"theme":Runtime::theme(),"settings":state.settings.load(Ordering::SeqCst),"suggestions":state.suggestions.load(Ordering::SeqCst),"status":state.status_message(),"input_health":Runtime::input_health(),"update":app.state::<update::UpdateState>().value(),"accessibility":accessibility,"input_monitoring":input_monitoring,"notifications":notifications,"empty":empty,"version":app.package_info().version.to_string()}))
 }
 #[tauri::command]
-async fn search(app:tauri::AppHandle,query:String)->std::result::Result<Value,String> {
+async fn search(app:tauri::AppHandle,query:String,members:Option<Vec<LauncherMember>>,offset:Option<u32>,limit:Option<u32>)->std::result::Result<Value,String> {
     let directory=app.state::<Runtime>().root.join("snippets");
-    tauri::async_runtime::spawn_blocking(move ||Panel::search(&directory,&query, None).and_then(|hits|Panel::personal_rows(&directory,&hits)).map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move ||Panel::launcher_search(&directory,&query,members.as_deref(),offset.unwrap_or_default(),limit.unwrap_or(50)).and_then(|hits|Panel::personal_rows(&directory,&hits)).map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn launcher_lists(app:tauri::AppHandle,value:Option<LauncherLists>)->std::result::Result<LauncherLists,String> {
+    let directory=app.state::<Runtime>().root.join("snippets");
+    tauri::async_runtime::spawn_blocking(move ||Panel::launcher_lists(&directory,value).map_err(|error|error.to_string())).await.map_err(|error|error.to_string())?
 }
 #[tauri::command]
 async fn native_ai(app:tauri::AppHandle,request:Value)->std::result::Result<Value,String>{
@@ -414,6 +424,8 @@ async fn insert(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTr
     let clock=typerelay_client::templates::Templates::clock();
     let insertion_app=app.clone();
     let result=tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        #[cfg(not(target_os="linux"))]
+        let mut target=target;
         #[cfg(target_os="macos")]
         if confirm_enter&&let Some(deferred)=&deferred {deferred.begin();}
         #[cfg(target_os="windows")]
@@ -440,7 +452,7 @@ async fn insert(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTr
         {
             let epoch=platform::Target::input_epoch().load(Ordering::SeqCst);
             let characters=Panel::usage_characters(&steps,erase);
-            Runtime::insert_steps(&directory,&hit,&target,steps,erase,epoch,|_|current())?;
+            Runtime::insert_steps(&directory,&hit,&mut target,steps,erase,epoch,|_|current())?;
             Panel::record_usage(&directory,&hit,"insert","desktop",characters);
         }
         Ok(())})();
@@ -477,23 +489,29 @@ async fn copy_snippet(app:tauri::AppHandle,hit:Hit,values:Option<std::collection
     }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 #[tauri::command]
-async fn prepare_template(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTreeMap<String,String>>)->std::result::Result<Value,String> {
-    let directory=app.state::<Runtime>().root.join("snippets");
+async fn prepare_template(app:tauri::AppHandle,hit:Hit,values:Option<std::collections::BTreeMap<String,String>>,details:Option<bool>)->std::result::Result<Value,String> {
+    let root=app.state::<Runtime>().root.clone();
     tauri::async_runtime::spawn_blocking(move||->Result<Value>{
         use typerelay_core::rich_text::RichStep;
+        use typerelay_client::templates::Templates;
+        let directory=root.join("snippets");
         let content=Panel::content(&directory,&hit)?;
         let values=values.unwrap_or_default();
-        if content["type"]=="rich_text" {
-            let rendered=Panel::rich_render(&directory,&content,values,true,typerelay_client::templates::Templates::clock())?;
+        let mut result=if content["type"]=="rich_text" {
+            let rendered=Panel::rich_render(&directory,&content,values,true,Templates::clock())?;
             let steps=rendered.steps.iter().map(|step|match step {
                 RichStep::Content{text,..}=>json!({"kind":"text","text":text}),
                 RichStep::Enter=>json!({"kind":"enter"}),
                 RichStep::Tab=>json!({"kind":"tab"}),
             }).collect::<Vec<_>>();
-            Ok(json!({"template":{"variables":rendered.variables},"fields":rendered.fields,"steps":steps,"text":rendered.text,"enter_actions":rendered.enter_actions,"tab_actions":rendered.tab_actions}))
+            json!({"template":{"variables":rendered.variables},"fields":rendered.fields,"steps":steps,"text":rendered.text,"enter_actions":rendered.enter_actions,"tab_actions":rendered.tab_actions})
         } else {
-            Ok(serde_json::to_value(Panel::render(&directory,&hit,values,true)?)?)
+            serde_json::to_value(Templates::render(&content,values,true)?)?
+        };
+        if details==Some(true) && let Ok(store)=typerelay_client::settings::SettingsStore::open(root.join("settings.yml")) {
+            result["prefix"]=store.settings.trigger_prefix.into();
         }
+        Ok(result)
     }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 #[tauri::command]
@@ -615,7 +633,18 @@ fn open_input_monitoring_settings()->std::result::Result<(),String>{platform::op
 #[tauri::command]
 fn open_notification_settings()->std::result::Result<(),String>{#[cfg(target_os="macos")] {platform::NativeNotifications::open_settings().map_err(|e|e.to_string())} #[cfg(not(target_os="macos"))] {Err("Notification settings are available on macOS".into())}}
 #[tauri::command]
-fn open_tui()->std::result::Result<(),String>{platform::open_tui().map_err(|e|e.to_string())}
+async fn open_tui(app:tauri::AppHandle,hit:Option<Hit>)->std::result::Result<(),String> {
+    let root=app.state::<Runtime>().root.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        let Some(hit)=hit else { return platform::open_tui(None); };
+        let target=typerelay_client::panel::EditTarget::from(&hit);
+        let db=Database::open(&root.join("snippets"))?;
+        let transaction=db.connection.unchecked_transaction()?;
+        Panel::editable_hit(&db,&target)?;
+        transaction.commit()?;
+        platform::open_tui(Some((&root,&target)))
+    }).await.map_err(|error|error.to_string())?.map_err(|error|error.to_string())
+}
 #[tauri::command]
 fn open_web_app(url:Option<String>)->std::result::Result<(),String>{platform::open_web_app(url.as_deref()).map_err(|e|e.to_string())}
 #[tauri::command]
@@ -680,7 +709,7 @@ fn main() {
 
     #[cfg(target_os="linux")]
     if std::env::args().any(|a|a=="clipboard-serve") {let _=typerelay_client::clipboard::PasteJob::serve_clipboard();return;}
-	let builder=tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app,args,_|{#[cfg(any(target_os="windows",target_os="macos"))]if observation::Observation::diagnostics_response(app,&args){return;}let callback=Runtime::receive_callback(&args);if args.iter().any(|arg|arg=="--uninstall"){let _=app.autolaunch().disable();Runtime::quit(app);}else if args.iter().any(|arg|arg=="--quit"){Runtime::quit(app);}else if args.iter().any(|arg|arg=="--tui"){if let Err(error)=platform::open_tui(){Runtime::notice(app,&error.to_string(),true);}}else if !callback&&!args.iter().any(|arg|arg=="--background"){Runtime::open(app,false);}})).plugin(tauri_plugin_deep_link::init()).plugin(tauri_plugin_autostart::Builder::new().args(["--background"]).build()).plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_updater::Builder::new().build());
+	let builder=tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app,args,_|{#[cfg(any(target_os="windows",target_os="macos"))]if observation::Observation::diagnostics_response(app,&args){return;}let callback=Runtime::receive_callback(&args);if args.iter().any(|arg|arg=="--uninstall"){let _=app.autolaunch().disable();Runtime::quit(app);}else if args.iter().any(|arg|arg=="--quit"){Runtime::quit(app);}else if args.iter().any(|arg|arg=="--tui"){if let Err(error)=platform::open_tui(None){Runtime::notice(app,&error.to_string(),true);}}else if !callback&&!args.iter().any(|arg|arg=="--background"){Runtime::open(app,false);}})).plugin(tauri_plugin_deep_link::init()).plugin(tauri_plugin_autostart::Builder::new().args(["--background"]).build()).plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(not(target_os="linux"))]
     let builder=builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     let result=builder.setup(|app| {
@@ -741,7 +770,7 @@ fn main() {
                 } else {let quit=&bytes[..length]==b"quit";let app=handle.clone();let _=handle.run_on_main_thread(move||if quit{Runtime::quit(&app);}else{Runtime::open(&app,false);});}
             }}});
         }
-        if std::env::args().any(|a|a=="--tui"){platform::open_tui()?;}
+        if std::env::args().any(|a|a=="--tui"){platform::open_tui(None)?;}
         else if !std::env::args().any(|a|a=="--background"){
             #[cfg(target_os="macos")]
             Runtime::open(app.handle(),missing_permissions);
@@ -752,7 +781,7 @@ fn main() {
     }).on_window_event(|window,event|{ if window.label() != "panel" { return; } match event {
         tauri::WindowEvent::CloseRequested{api,..}=>{api.prevent_close();dismiss(window.app_handle().clone(),None);},
         tauri::WindowEvent::Focused(false)if Runtime::hide_on_focus_loss() && !window.app_handle().state::<Runtime>().busy.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().settings.load(Ordering::SeqCst) && !window.app_handle().state::<Runtime>().prompting.load(Ordering::SeqCst)=> {dismiss(window.app_handle().clone(),None);},_=>()
-    }}).invoke_handler(tauri::generate_handler![suggestions,initialize,panel_titlebar,native_ai,search,personal_status,personal_abbreviation,insert,copy_snippet,prepare_template,set_prompt_view,set_settings_view,dismiss,notify,sync_now,save_settings,connect,cancel_connect,disconnect,libraries,merge_destinations,merge_library,conflicts,resolve_conflict,recovery,export_recovery,dismiss_recovery,enroll,open_accessibility_settings,open_input_monitoring_settings,open_notification_settings,open_tui,open_web_app]).build(tauri::generate_context!());
+    }}).invoke_handler(tauri::generate_handler![suggestions,initialize,panel_titlebar,native_ai,search,launcher_lists,personal_status,personal_abbreviation,insert,copy_snippet,prepare_template,set_prompt_view,set_settings_view,dismiss,notify,sync_now,save_settings,connect,cancel_connect,disconnect,libraries,merge_destinations,merge_library,conflicts,resolve_conflict,recovery,export_recovery,dismiss_recovery,enroll,open_accessibility_settings,open_input_monitoring_settings,open_notification_settings,open_tui,open_web_app]).build(tauri::generate_context!());
     match result {Ok(app)=>app.run(|handle,event|{#[cfg(target_os="linux")]if matches!(event,tauri::RunEvent::Exit|tauri::RunEvent::ExitRequested{..}){handle.state::<Runtime>().stop_engine();}if matches!(event,tauri::RunEvent::Exit)&&let Some(runtime)=handle.try_state::<Runtime>(){let _=typerelay_client::native_ai::NativeAi::release(&runtime.root);}}),Err(error)=>{eprintln!("TypeRelay panel: {error}");std::process::exit(1);}}
 }
 

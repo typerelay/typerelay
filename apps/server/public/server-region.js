@@ -1,4 +1,4 @@
-export const hostedServers = Object.freeze({ us: 'https://app.typerelay.com', eu: 'https://app-eu.typerelay.com' });
+export const hostedServers = Object.freeze({ us: 'https://app.typerelay.com', eu: 'https://app.typerelay.eu' });
 
 export class ServerRegion {
 	constructor(form, hostOnly = false) {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-for (const [region, origin] of Object.entries({ us: 'https://app.typerelay.com', eu: 'https://app-eu.typerelay.com', custom: 'https://custom.example.com' })) test(`browser sign-in captures callbacks and syncs images on the ${region} server`, async () => {
+for (const [region, origin] of Object.entries({ us: 'https://app.typerelay.com', eu: 'https://app.typerelay.eu', custom: 'https://custom.example.com' })) test(`browser sign-in captures callbacks and syncs images on the ${region} server`, async () => {
 	const values = () => {
 		const data = {};
 		return { get: async keys => Object.fromEntries((keys === null ? Object.keys(data) : typeof keys === 'string' ? [keys] : keys).map(key => [key, data[key]])), set: async entries => Object.assign(data, entries), remove: async keys => { for (const key of keys === null ? Object.keys(data) : typeof keys === 'string' ? [keys] : keys) delete data[key]; } };

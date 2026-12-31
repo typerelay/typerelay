@@ -5,10 +5,12 @@ import { Account, Ticket } from '../model/index.js';
 import { Security } from '../services/security.js';
 import { Auth } from '../services/auth.js';
 import { Billing } from '../services/billing.js';
+import { WhiteLabel } from '../services/white_label.js';
 import { StripeProvisioner } from '../scripts/provision-stripe.js';
 import { hostedServers } from '../public/server-region.js';
 
 test('both hosted regions identify their own sign-in, passkey, and browser OAuth origin', async t => {
+	assert.deepEqual(hostedServers, { us: 'https://app.typerelay.com', eu: 'https://app.typerelay.eu' });
 	t.mock.method(Ticket, 'create', async () => undefined);
 	const prior = Auth.origin;
 	t.after(() => { Auth.origin = prior; });
@@ -34,12 +36,18 @@ test('both hosted regions identify their own sign-in, passkey, and browser OAuth
 	assert.equal(Billing.hosted(), false);
 	const signup = pug.renderFile('views/auth.pug', { kind: 'signup', signupEnabled: true, regionLinks: [{ name: 'Europe', href: hostedServers.eu + '/signup' }] });
 	assert.match(signup, /id="signup-form"/);
-	assert.doesNotMatch(signup, /Hosting region|app-eu\.typerelay\.com/);
+	assert.doesNotMatch(signup, /Hosting region|app\.typerelay\.eu/);
 	process.env.NODE_ENV = 'development';
 	assert.equal(Auth.regionLinks({ hostname: 'custom.example', session: {} }), null);
 	process.env.TYPERELAY_HOSTED_EDITION = 'true';
 	assert.deepEqual(Auth.regionLinks({ hostname: 'custom.example', session: {} }).map(link => link.name), ['Sign in to Europe']);
 	assert.equal(Auth.regionLinks({ hostname: 'untrusted.example', session: {} }), null);
+});
+
+test('US white-label settings reserve TypeRelay EU hostnames', t => {
+	t.mock.property(process, 'env', { ...process.env, APP_URL: hostedServers.us });
+	for (const hostname of ['typerelay.eu', 'app.typerelay.eu', 'mcp.typerelay.eu']) assert.throws(() => WhiteLabel.normalizeHostname(hostname), error => error.code === 'hostname_reserved');
+	assert.equal(WhiteLabel.normalizeHostname('mytyperelay.eu'), 'mytyperelay.eu');
 });
 
 test('EU webhook provisioning leaves the existing US endpoint intact', async t => {

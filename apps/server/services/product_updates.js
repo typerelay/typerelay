@@ -173,11 +173,13 @@ export class ProductUpdates {
 
 	static async getModalProductUpdates(userId, { productUpdateModel = ProductUpdate, userModel = User, limit = 10 } = {}) {
 		const seenAt = await ProductUpdates.getUserSeenAt(userId, userModel);
+		const filter = { active: true, show_modal: true, published_at: { $gt: seenAt } };
 		const [updates, throughUpdate] = await Promise.all([
-			productUpdateModel.find({ active: true, show_modal: true, published_at: { $gt: seenAt } }).sort({ published_at: -1, _id: -1 }).limit(limit).lean(),
+			productUpdateModel.find(filter).sort({ published_at: -1, _id: -1 }).limit(limit).lean(),
 			productUpdateModel.findOne({ active: true, published_at: { $gt: seenAt } }).sort({ published_at: -1, _id: -1 }).lean(),
 		]);
-		return { updates, through_update_id: throughUpdate?._id?.toString() || '' };
+		const total_count = updates.length === limit ? await productUpdateModel.countDocuments(filter) : updates.length;
+		return { updates, total_count, through_update_id: throughUpdate?._id?.toString() || '' };
 	}
 
 	static async markProductUpdatesSeen(userId, updateId, { productUpdateModel = ProductUpdate, userModel = User } = {}) {

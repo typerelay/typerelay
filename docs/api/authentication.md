@@ -40,6 +40,8 @@ OAuth clients request scopes explicitly. Available scopes are `content:read`, `c
 
 Users can revoke their grants under **Authorized Apps**. Owners and admins can also delete a pre-registered client, which revokes every grant issued to that client in the account. Either action invalidates refresh and delegated access immediately.
 
+For an existing EU integration, use `https://app.typerelay.eu` for discovery and `https://app.typerelay.eu/api/v3` as the protected resource. Reconnect the OAuth integration and approve access again because the previous grant is bound to the old resource URL.
+
 ## Discovery endpoints
 
 Replace `http://localhost:3040` with the public TypeRelay application origin:

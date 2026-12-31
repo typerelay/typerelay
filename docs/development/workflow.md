@@ -33,4 +33,4 @@ The GitHub settings use `develop` as the default branch and separate `main` rule
 
 The production configuration lives in the helpmonks-install-script repository. Use `docker/compose.swarm.typerelay.eu.yml` for the EU stack and `caddy-eu/Caddyfile` for ingress. Verify the app, scheduler, and MCP service use the EU database and regional credentials before enabling traffic.
 
-Point `app-eu.typerelay.com` and `mcp-eu.typerelay.com` at EU ingress. Verify TLS for both names. Check that `https://mcp-eu.typerelay.com/.well-known/oauth-protected-resource/mcp` advertises `https://app-eu.typerelay.com` as the authorization server. Open an EU Magic Link and authorize a device on that host. The corresponding US hosts are `app.typerelay.com` and `mcp.typerelay.com`.
+Point `app.typerelay.eu` and `mcp.typerelay.eu` at EU ingress. Verify TLS for both names. Check that `https://mcp.typerelay.eu/.well-known/oauth-protected-resource/mcp` advertises `https://app.typerelay.eu` as the authorization server. Open an EU Magic Link and authorize a device on that host. The corresponding US hosts are `app.typerelay.com` and `mcp.typerelay.com`.

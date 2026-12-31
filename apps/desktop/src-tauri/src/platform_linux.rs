@@ -48,7 +48,14 @@ impl Target {
     pub fn focused(&self) -> Result<bool> { let window = Hyprland::query("activewindow")?; Ok(window["address"] == self.address && window["pid"] == self.pid && Self::start(self.pid).ok().as_ref() == Some(&self.start)) }
 }
 pub fn open_url(url:&str)->Result<()> { std::process::Command::new("xdg-open").arg(url).spawn().context("Could not open link")?;Ok(()) }
-pub fn open_tui()->Result<()> { let executable=std::env::current_exe()?.with_file_name("typerelay-tui");ensure!(executable.is_file(),"TypeRelay TUI is missing from this installation");std::process::Command::new("foot").args(["--app-id=com.typerelay.tui","--title=TypeRelay TUI"]).arg(executable).spawn().context("Could not open TypeRelay TUI")?;Ok(()) }
+pub fn open_tui(args:&[&std::ffi::OsStr])->Result<()> {
+    let executable=std::env::current_exe()?.with_file_name("typerelay-tui");
+    ensure!(executable.is_file(),"TypeRelay TUI is missing from this installation");
+    // Omarchy tags TUI.* windows as terminals, which the editor checks at startup.
+    let mut child=std::process::Command::new("foot").args(["--app-id=TUI.TypeRelay","--title=TypeRelay TUI","--"]).arg(executable).args(args).spawn().context("Could not open TypeRelay TUI")?;
+    std::thread::spawn(move || { let _=child.wait(); });
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

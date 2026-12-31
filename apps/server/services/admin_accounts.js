@@ -297,8 +297,12 @@ export class AdminAccounts {
 		const account = await Models.Account.findOneAndUpdate({ _id: id, 'deletion.requested_at': { $ne: null }, 'deletion.stage': { $ne: 'failed' }, $or: [{ 'deletion.lease_until': null }, { 'deletion.lease_until': { $lt: new Date() } }] }, { $set: { 'deletion.lease': token, 'deletion.lease_until': new Date(Date.now() + 300000) } }, { returnDocument: 'after' }).select('+billing.stripe_customer_id +billing.stripe_subscription_id +billing.stripe_free_subscription_id +billing.scheduled_change.schedule_id +white_label.cloudflare_hostname_id').lean();
 		if (!account) return { pending: true };
 		const lock = { _id: account._id, 'deletion.lease': token };
+		const attempt = randomUUID();
 		let stage = 'draining';
-		const heartbeat = setInterval(() => Models.Account.updateOne(lock, { $set: { 'deletion.lease_until': new Date(Date.now() + 300000) } }).catch(() => console.error('Purge lease renewal failed')), 30000); heartbeat.unref();
+		let check;
+		let outcome = 'pending';
+		console.info(`Account purge started attempt=${attempt}`);
+		const heartbeat = setInterval(() => Models.Account.updateOne(lock, { $set: { 'deletion.lease_until': new Date(Date.now() + 300000) } }).catch(() => console.error(`Purge lease renewal failed attempt=${attempt}`)), 30000); heartbeat.unref();
 		try {
 			if (await Models.AccountLease.exists({ account: account._id, expires: { $gt: new Date() } })) return { pending: true };
 			const memberships = await Models.Member.find({ account: account._id }).select('user').lean();
@@ -337,17 +341,35 @@ export class AdminAccounts {
 				await Models.User.deleteOne({ _id: userId }, { session });
 			});
 			stage = 'verification';
-			for (const name of AdminAccounts.owned) Support.assert(!await Models[name].exists({ account: account._id }), 'Account records remain', 409);
-			Support.assert(!await Models.Ticket.exists(AdminAccounts.tickets(account)) && !await Models.IntegrationToken.exists({ grant: { $in: account.deletion.grants } }) && !await Models.MigrationBackup.exists(AdminAccounts.backups(account)), 'Account references remain', 409);
+			for (const name of AdminAccounts.owned) {
+				check = name;
+				Support.assert(!await Models[name].exists({ account: account._id }), 'Account records remain', 409);
+			}
+			check = 'Ticket';
+			Support.assert(!await Models.Ticket.exists(AdminAccounts.tickets(account)), 'Account references remain', 409);
+			check = 'IntegrationToken';
+			Support.assert(!await Models.IntegrationToken.exists({ grant: { $in: account.deletion.grants } }), 'Account references remain', 409);
+			check = 'MigrationBackup';
+			Support.assert(!await Models.MigrationBackup.exists(AdminAccounts.backups(account)), 'Account references remain', 409);
+			check = 'files';
 			await access(directory).then(() => { throw new Error('Account files remain'); }, error => { if (error.code !== 'ENOENT') throw error; });
+			check = 'AccountLease';
 			await Models.AccountLease.deleteMany({ account: account._id });
+			check = 'Account';
 			await Models.Account.deleteOne(lock);
+			outcome = 'deleted';
 			return { deleted: String(account._id) };
 		} catch (error) {
+			outcome = 'failed';
+			console.error(`Account purge failed during ${stage}: attempt=${attempt}${check ? ` check=${check}` : ''}`);
 			await Models.Account.updateOne(lock, { $set: { 'deletion.stage': 'failed', 'deletion.error': `Cleanup failed during ${stage}; correct the service configuration and retry.` }, $inc: { admin_revision: 1 } });
-			console.error(`Account purge failed during ${stage}: ${error.code || error.name}`);
 			throw error;
-		} finally { clearInterval(heartbeat); await Models.Account.updateOne(lock, { $unset: { 'deletion.lease': '', 'deletion.lease_until': '' } }); }
+		} finally {
+			clearInterval(heartbeat);
+			try { await Models.Account.updateOne(lock, { $unset: { 'deletion.lease': '', 'deletion.lease_until': '' } }); }
+			catch (error) { console.error(`Purge lease release failed attempt=${attempt}`); throw error; }
+			if (outcome !== 'failed') console.info(`Account purge ${outcome} attempt=${attempt}`);
+		}
 	}
 	static async sendDeletionConfirmations(clock = () => new Date()) {
 		const now = clock();

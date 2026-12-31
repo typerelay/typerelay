@@ -7,7 +7,12 @@ final class CursorView: NSTextView {
     var arrows=0
     var writes=0
     weak var alternate: NSTextView?
-    override func keyDown(with event:NSEvent) {if event.keyCode==123{arrows+=1};super.keyDown(with:event)}
+    override func keyDown(with event:NSEvent) {
+        if event.keyCode==123 {arrows+=1}
+        if mode=="tab" && event.keyCode==48 {window?.makeFirstResponder(alternate);return}
+        super.keyDown(with:event)
+        if mode=="interrupt" && event.keyCode==51 {window?.makeFirstResponder(alternate)}
+    }
     override func isAccessibilitySelectorAllowed(_ selector:Selector)->Bool {
         if mode=="fallback" && NSStringFromSelector(selector)=="setAccessibilitySelectedTextRange:" {return false}
         return super.isAccessibilitySelectorAllowed(selector)
@@ -56,7 +61,17 @@ let timer=Timer.scheduledTimer(withTimeInterval:0.03,repeats:true){_ in
     if let data=try? Data(contentsOf:root.appendingPathComponent("fixture-command.json")),let command=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],let next=command["revision"] as? Int,next != revision {
         revision=next;main.mode=command["mode"] as? String ?? "direct";main.string=command["initial"] as? String ?? "";main.setSelectedRange(NSRange(location:command["caret"] as? Int ?? 0,length:0));main.arrows=0;main.writes=0;other.string="KEEP";other.setSelectedRange(NSRange(location:4,length:0));window.makeFirstResponder(main);app.activate(ignoringOtherApps:true)
     }
-    let state:[String:Any]=["revision":revision,"pid":ProcessInfo.processInfo.processIdentifier,"text":main.string,"caret":main.selectedRange().location,"length":main.selectedRange().length,"arrows":main.arrows,"writes":main.writes,"otherText":other.string,"otherCaret":other.selectedRange().location]
+    var state:[String:Any]=["revision":revision,"pid":ProcessInfo.processInfo.processIdentifier,"text":main.string,"caret":main.selectedRange().location,"length":main.selectedRange().length,"arrows":main.arrows,"writes":main.writes,"otherText":other.string,"otherCaret":other.selectedRange().location]
+    if main.mode=="prompt-switch" && !window.isKeyWindow {window.makeFirstResponder(other)}
+    if ["corrections","interrupt","focus","prompt-switch","tab"].contains(main.mode) {
+        state["otherFocused"]=window.firstResponder===other
+        func point(_ view:NSTextView,_ offset:Int)->[CGFloat] {
+            let rect=view.firstRect(forCharacterRange:NSRange(location:offset,length:0),actualRange:nil)
+            return [rect.minX+1,NSScreen.screens[0].frame.maxY-rect.midY]
+        }
+        state["points"]=(0...min(12,main.string.utf16.count)).map{point(main,$0)}
+        state["otherPoint"]=point(other,other.string.utf16.count)
+    }
     if let data=try? JSONSerialization.data(withJSONObject:state){try? data.write(to:root.appendingPathComponent("fixture-state.json"),options:.atomic)}
 }
 app.run()

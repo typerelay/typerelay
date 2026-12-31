@@ -2,15 +2,20 @@ mod app;
 mod ai_dialog;
 mod template_dialog;
 mod terminal;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Parser;
 use ratatui::crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use std::{io::IsTerminal, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
-use typerelay_client::{editor::{EditorStore, Paths}, settings::SettingsStore};
+use typerelay_client::{editor::{EditorStore, Paths}, panel::EditTarget, settings::SettingsStore};
 
 #[derive(Parser)]
 #[command(name = "typerelay-tui", version = env!("TYPERELAY_VERSION"), about = "Edit TypeRelay snippet files")]
-struct Cli { #[arg(long)] dir: Option<PathBuf> }
+struct Cli {
+    #[arg(long)] dir: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "config_dir")] launcher_edit: Option<String>,
+    #[arg(long, hide = true, requires = "launcher_edit", conflicts_with = "dir")] config_dir: Option<PathBuf>,
+}
 
 impl Cli {
     fn run(self) -> Result<()> {
@@ -18,10 +23,14 @@ impl Cli {
         let running = Arc::new(AtomicBool::new(true));
         let signal = running.clone();
         ctrlc::set_handler(move || signal.store(false, Ordering::SeqCst))?;
-        let config = Paths::config_dir()?;
+        let mut target: Option<EditTarget> = self.launcher_edit.as_deref().map(|payload| {
+            let bytes = URL_SAFE_NO_PAD.decode(payload).context("Invalid launcher edit target")?;
+            serde_json::from_slice(&bytes).context("Invalid launcher edit target")
+        }).transpose()?;
+        let config = match self.config_dir { Some(path) => path, None => Paths::config_dir()? };
         let store = EditorStore::new(self.dir.unwrap_or(config.join("snippets")))?;
         let settings = SettingsStore::open(config.join("settings.yml"))?;
-        typerelay_client::sync::Sync::worker(config, store.directory.clone());
+        typerelay_client::sync::Sync::worker(config.clone(), store.directory.clone());
         let database = typerelay_client::database::Database::open(&store.directory)?;
         let mut generation = database.generation()?;
         let mut app = app::App::new(store, settings)?;
@@ -39,7 +48,8 @@ impl Cli {
         while !app.quit && running.load(Ordering::SeqCst) && terminal::TerminalSession::connected() {
             if app.ai_tick() { dirty = true; }
             if let Ok(next) = database.generation() && next != generation { generation = next; app.refresh(); dirty = true; }
-            let next_status = Paths::config_dir().ok().and_then(|root| std::fs::read(root.join("sync/status")).ok()).unwrap_or_default();
+            if target.as_ref().is_some_and(|hit| app.open_launcher_hit(hit)) { target = None; dirty = true; }
+            let next_status = std::fs::read(config.join("sync/status")).unwrap_or_default();
             if next_status != sync_status { sync_status = next_status; dirty = true; }
             if dirty && last_draw.elapsed() >= interval {
                 terminal.draw(|frame| app.draw(frame))?;

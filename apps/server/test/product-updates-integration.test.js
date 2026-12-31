@@ -117,7 +117,9 @@ test('real authenticated routes enforce CSRF, persist monotonic seen state and r
 	assert.deepEqual(await (await Fixture.request('/ajax/product-updates/status')).json(), { new_count: 9, has_modal: true });
 	const modalHtml = await (await Fixture.request('/ajax/product-updates/modal')).text();
 	const modal = new JSDOM(modalHtml);
-	assert.equal(modal.window.document.querySelectorAll('.product-update-modal-item').length, 5);
+	assert.match(modal.window.document.querySelector('.product-updates-count').textContent, /^5\b/);
+	assert.deepEqual([...modal.window.document.querySelectorAll('.product-update-card')].map(card => card.href), [Fixture.updates[8].link, Fixture.updates[6].link]);
+	assert.match(modal.window.document.querySelector('.product-updates-summary').textContent, /\+3 more updates/);
 	assert.equal(modal.window.document.querySelector('#productUpdatesModal').dataset.throughUpdateId, String(Fixture.updates[8]._id));
 	modal.window.close();
 	const itemsHtml = await (await Fixture.request('/ajax/product-updates/items?cursor=' + encodeURIComponent(cursor))).text();

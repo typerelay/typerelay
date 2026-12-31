@@ -390,7 +390,7 @@ test('concurrent sign-in requests share one authorization tab and state', async 
 	const first = fixture.send('connect');
 	const second = fixture.send('connect', { origin: 'https://app.typerelay.com' });
 	await reached.promise;
-	const competing = await fixture.send('connect', { origin: 'https://app-eu.typerelay.com' });
+	const competing = await fixture.send('connect', { origin: 'https://app.typerelay.eu' });
 	assert.match(competing.error, /sign-in is already starting/);
 	release.resolve();
 	for (const response of await Promise.all([first, second])) assert.deepEqual(response, { ok: true, value: { pending: true } });
