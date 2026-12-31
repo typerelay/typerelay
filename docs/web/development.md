@@ -61,8 +61,6 @@ The web app reuses Mailtwine's news badge, archive and Bootstrap modal in hosted
 
 Ghost posts from `https://typerelay.com` need the `product` tag to enter `/news`. Add the internal `#modal` tag to trigger the automatic popup. Sync runs on scheduler startup and every 15 minutes; failures preserve the cached feed. Existing users receive a one-time seen baseline when enabled, so historical posts stay in the archive without opening old popups. Read state is shared per user across accounts and browser sessions.
 
-When one post is new, **What's new** shows its full preview. When several are new, the popup shows the total and the two newest posts as cards. Select a card to read the article. If more posts are available, a row below the cards shows the remaining count and a preview of their titles and images. Select that row or **View all updates** to open the [product archive](https://typerelay.com/blog/tag/product/) in a new tab.
-
 Focused unit/browser tests: `node --test test/product-updates-service.test.js test/product-updates-browser.test.js test/scheduler.test.js` from `apps/server`. Database coverage is in `test/product-updates-integration.test.js`, using a disposable `typerelay_product_updates_test` database. Use `dbh-run test` for Docker-dependent tests on NadaMini. Production key provisioning and deployment are separate.
 
 ### Existing suites

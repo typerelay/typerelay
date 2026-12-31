@@ -44,3 +44,9 @@ Our article on [shared snippet libraries](https://typerelay.com/blog/shared-snip
 ## Bring existing content with you
 
 Use [import and export](./imports) to choose a supported transfer format and review imported abbreviations. Use [Trash](./trash) for recoverable removal. When you add another device, follow [sync and offline use](./sync) so you understand which content stays local and which libraries travel with your account.
+
+## What's new in TypeRelay
+
+When the web app announces several updates at once, **What's new** shows the total and the two newest posts as cards. Select a card to read the article. A row below the cards previews any remaining updates. Select that row or **View all updates** to open the [product archive](https://typerelay.com/blog/tag/product/) in a new tab.
+
+For a single update, select **Read more** below the preview. To revisit an update later, open **What's new** in the web app.
