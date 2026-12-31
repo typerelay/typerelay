@@ -149,9 +149,16 @@ test('two updates link to their articles and the footer opens the product archiv
 		assert.equal(modal.querySelector('.product-updates-summary'), null);
 		const popup = { location: {} };
 		window.open = () => popup;
+		const instance = window.bootstrap.Modal.getInstance(modal);
+		const hide = instance.hide;
+		// Bootstrap ignores the first hide during the opening animation.
+		instance.hide = () => { instance.hide = hide; };
 		const button = modal.querySelector('[data-product-updates-read-more]');
 		assert.equal(button.textContent, 'View all updates');
 		button.click();
+		await Fixture.flush();
+		assert.equal(button.disabled, true);
+		modal.dispatchEvent(new window.Event('shown.bs.modal'));
 		await Fixture.flush();
 		assert.equal(popup.location.href, 'https://typerelay.com/blog/tag/product/');
 		assert.equal(calls.filter(([path]) => path.endsWith('/seen')).length, 1);
