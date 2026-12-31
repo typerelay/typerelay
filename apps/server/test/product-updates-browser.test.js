@@ -7,7 +7,7 @@ import pug from 'pug';
 class Fixture {
 	static post(id = 'one') { return { _id: id, title: 'Update ' + id, excerpt: 'Safe excerpt', published_at: new Date('2026-09-16'), link: 'https://typerelay.com/blog/' + id + '/', feature_image: '' }; }
 	static archive(updates = [Fixture.post()], cursor = '') { return pug.renderFile('./views/ajax/section/news.pug', { product_updates: { updates, latest_update_id: updates[0]?._id || '', next_cursor: cursor } }); }
-	static modal() { return pug.renderFile('./views/ajax/product_updates_modal.pug', { product_updates: { updates: [Fixture.post()], through_update_id: 'one' } }); }
+	static modal(updates = [Fixture.post()], total_count = updates.length) { return pug.renderFile('./views/ajax/product_updates_modal.pug', { product_updates: { updates, total_count, through_update_id: 'one' } }); }
 	static async create(request, path = '/?account=account', archive = '') {
 		const dom = new JSDOM(`<script id="managani-widget"></script><a class="brand-link" href="/">Home</a><a href="/news" data-product-updates-nav>News</a><span id="product-updates-badge" class="d-none"></span><div id="workspace-content"><input id="draft" value="unsaved"><input type="checkbox" checked></div><div id="conflicts"></div><div id="product-updates-modal-root"></div><div id="product-updates-drawer"><div id="news-view">${archive}</div></div>`, { url: 'https://app.typerelay.com' + path, runScripts: 'outside-only', pretendToBeVisual: true });
 		const { window } = dom;
@@ -126,11 +126,67 @@ test('late status and modal responses cannot restore a dismissed update', async 
 test('empty archive and escaped Ghost content render with Mailtwine modal controls', async () => {
 	assert.match(Fixture.archive([]), /No product updates yet/);
 	const post = { ...Fixture.post(), title: '<img src=x onerror=alert(1)>', excerpt: '<script>alert(1)</script>' };
-	const html = pug.renderFile('./views/ajax/product_updates_modal.pug', { product_updates: { updates: [post], through_update_id: 'one' } });
+	const html = Fixture.modal([post]);
+	assert.doesNotMatch(html, /product-updates-count|product-update-card|product-updates-summary/);
 	assert.ok(html.includes('&lt;script&gt;')); assert.ok(!html.includes('<script>'));
 	assert.match(html, /modal-dialog-centered modal-dialog-scrollable modal-lg/);
 	assert.match(html, /Got it/); assert.match(html, /Read more/); assert.match(html, /data-bs-keyboard="false"/);
 	assert.match(await readFile('./public/app.css', 'utf8'), /--bs-offcanvas-width:\s*40vw/);
+});
+
+test('two updates link to their articles and the footer opens the product archive', async () => {
+	const posts = [Fixture.post(), Fixture.post('two')];
+	const fixture = await Fixture.create(async path => {
+		if (path.endsWith('/status')) return { new_count: 2, has_modal: true };
+		if (path.endsWith('/modal')) return Fixture.modal(posts);
+		if (path.endsWith('/seen')) return { new_count: 0 };
+		assert.fail(path);
+	});
+	try {
+		const { news, window, calls } = fixture;
+		const modal = news.root.firstElementChild;
+		assert.deepEqual([...modal.querySelectorAll('.product-update-card')].map(card => card.href), posts.map(post => post.link));
+		assert.equal(modal.querySelector('.product-updates-summary'), null);
+		const popup = { location: {} };
+		window.open = () => popup;
+		const button = modal.querySelector('[data-product-updates-read-more]');
+		assert.equal(button.textContent, 'View all updates');
+		button.click();
+		await Fixture.flush();
+		assert.equal(popup.location.href, 'https://typerelay.com/blog/tag/product/');
+		assert.equal(calls.filter(([path]) => path.endsWith('/seen')).length, 1);
+		assert.equal(news.root.children.length, 0);
+	} finally { fixture.window.close(); }
+});
+
+test('extra updates show a bounded preview and card or summary clicks acknowledge once', async () => {
+	const posts = Array.from({ length: 10 }, (_, index) => ({ ...Fixture.post(index), feature_image: index === 2 ? '' : 'https://example.test/' + index + '.jpg' }));
+	for (const selector of ['.product-update-card', '.product-updates-summary']) {
+		const fixture = await Fixture.create(async path => {
+			if (path.endsWith('/status')) return { new_count: 13, has_modal: true };
+			if (path.endsWith('/modal')) return Fixture.modal(posts, 13);
+			if (path.endsWith('/seen')) return { new_count: 0 };
+			assert.fail(path);
+		});
+		try {
+			const { news, window, calls } = fixture;
+			const modal = news.root.firstElementChild;
+			assert.match(modal.querySelector('.product-updates-count').textContent, /^13\b/);
+			const summary = modal.querySelector('.product-updates-summary');
+			assert.match(summary.textContent, /\+11 more updates/);
+			assert.match(summary.textContent, /Update 2, Update 3/);
+			assert.deepEqual([...summary.querySelectorAll('img')].map(image => image.src), posts.slice(3, 6).map(post => post.feature_image));
+			assert.equal(summary.href, 'https://typerelay.com/blog/tag/product/');
+			const link = modal.querySelector(selector);
+			assert.equal(link.target, '_blank');
+			const click = () => link.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+			assert.equal(click(), true);
+			assert.equal(click(), false);
+			await Fixture.flush();
+			assert.deepEqual(calls.filter(([path]) => path.endsWith('/seen')).map(call => call[2].update_id), ['one']);
+			assert.equal(news.root.children.length, 0);
+		} finally { fixture.window.close(); }
+	}
 });
 
 test('concurrent acknowledgements cannot restore an older badge count', async () => {
