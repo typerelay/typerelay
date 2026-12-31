@@ -1,11 +1,46 @@
-#productUpdatesModal.modal.fade(tabindex="-1" aria-labelledby="productUpdatesModalLabel" aria-hidden="true" data-bs-backdrop="static" data-bs-keyboard="false" data-through-update-id=product_updates.through_update_id data-read-more-link=product_updates.updates[0].link)
+- const { updates } = product_updates
+- const count = product_updates.total_count ?? updates.length
+- const isMulti = count > 1
+- const productUrl = 'https://typerelay.com/blog/tag/product/'
+#productUpdatesModal.modal.fade(tabindex="-1" aria-labelledby="productUpdatesModalLabel" aria-hidden="true" data-bs-backdrop="static" data-bs-keyboard="false" data-through-update-id=product_updates.through_update_id data-read-more-link=isMulti ? productUrl : updates[0].link)
 	.modal-dialog.modal-dialog-centered.modal-dialog-scrollable.modal-lg
 		.modal-content
 			.modal-header
-				h2#productUpdatesModalLabel.modal-title What's new
+				h2#productUpdatesModalLabel.modal-title.d-flex.align-items-center
+					span What's new
+					if isMulti
+						span.product-updates-count.badge.rounded-pill.bg-primary.ms-3
+							span= count
+							span.visually-hidden= ' new product updates'
 				button.btn-close.cursor-pointer(type="button" aria-label="Close" data-product-updates-dismiss)
 			.modal-body
-				each update in product_updates.updates
+				if isMulti
+					.row.g-3
+						each update in updates.slice(0, 2)
+							.col-md-6
+								a.card.product-update-card.h-100.shadow-sm.overflow-hidden.text-reset.text-decoration-none(href=update.link target="_blank" rel="noopener noreferrer" data-product-updates-link)
+									.ratio.ratio-16x9.bg-primary.bg-opacity-10
+										if update.feature_image
+											img.product-update-card-image(src=update.feature_image alt="")
+									.card-body.d-flex.flex-column
+										h3.h6.mb-2= update.title
+										p.product-update-card-excerpt.small.text-body-secondary.mb-3= update.excerpt
+										time.small.text-body-secondary.mt-auto(datetime=new Date(update.published_at).toISOString())= new Date(update.published_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+						if count > 2
+							- const remaining = updates.slice(2)
+							- const thumbnails = remaining.filter(update => update.feature_image).slice(0, 3)
+							.col-12
+								a.product-updates-summary.d-flex.align-items-center.gap-2.rounded.p-3.text-reset.text-decoration-none(href=productUrl target="_blank" rel="noopener noreferrer" data-product-updates-link)
+									if thumbnails.length
+										.product-updates-summary-thumbnails.d-flex.flex-shrink-0
+											each update in thumbnails
+												img.rounded(src=update.feature_image alt="")
+									.flex-grow-1.overflow-hidden
+										.fw-bold.small= `+${count - 2} more ${count === 3 ? 'update' : 'updates'}`
+										.product-updates-summary-title.small.text-body-secondary.text-truncate= remaining.map(update => update.title).join(', ')
+									span.text-primary.fw-bold.small.text-nowrap View all
+				else
+					- const [update] = updates
 					article.product-update-modal-item.mb-5
 						if update.feature_image
 							img.rounded.w-100.mb-3.product-update-modal-image(src=update.feature_image alt=update.title)
@@ -15,6 +50,6 @@
 				button.btn.btn-sm.btn-secondary(type="button" data-product-updates-dismiss)
 					.spinner-border.spinner-border-sm.me-2.d-none(data-product-updates-spinner)
 					span Got it
-				button.btn.btn-sm.btn-primary(type="button" data-product-updates-read-more)
+				button.btn.btn-sm.btn-primary(class=isMulti && 'product-updates-view-all' type="button" data-product-updates-read-more)
 					.spinner-border.spinner-border-sm.me-2.d-none(data-product-updates-spinner)
-					span Read more
+					span= isMulti ? 'View all updates' : 'Read more'

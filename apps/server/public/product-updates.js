@@ -61,6 +61,10 @@ export class ProductNews {
 				const modal = this.app.fragment(html);
 				this.root.replaceChildren(modal);
 				modal.querySelectorAll('[data-product-updates-dismiss], [data-product-updates-read-more]').forEach(button => button.addEventListener('click', () => { void this.dismiss(button, button.hasAttribute('data-product-updates-read-more')); }));
+				modal.querySelectorAll('[data-product-updates-link]').forEach(link => link.addEventListener('click', event => {
+					if (this.dismissing || !modal.classList.contains('show')) { event.preventDefault(); return; }
+					void this.dismiss(null, false);
+				}));
 				modal.addEventListener('hidden.bs.modal', () => { bootstrap.Modal.getInstance(modal)?.dispose(); modal.remove(); }, { once: true });
 				this.queued = true;
 				this.showQueued();
@@ -79,7 +83,7 @@ export class ProductNews {
 	async dismiss(button, openLink) {
 		if (this.dismissing) return;
 		const modal = this.root.firstElementChild;
-		if (!modal) return;
+		if (!modal?.classList.contains('show')) return;
 		this.dismissing = true;
 		this.busy(button, true);
 		modal.querySelectorAll('button').forEach(action => { action.disabled = true; });
@@ -87,7 +91,13 @@ export class ProductNews {
 		if (popup) popup.opener = null;
 		try {
 			await this.seen(modal.dataset.throughUpdateId);
-			bootstrap.Modal.getOrCreateInstance(modal).hide();
+			const instance = bootstrap.Modal.getOrCreateInstance(modal);
+			instance.hide();
+			// Bootstrap ignores hide() while its opening transition is running.
+			if (modal.classList.contains('show')) {
+				await new Promise(resolve => modal.addEventListener('shown.bs.modal', resolve, { once: true }));
+				instance.hide();
+			}
 			if (popup) popup.location.href = modal.dataset.readMoreLink;
 		} catch (error) { popup?.close(); await this.app.toast(error.message, 'error'); }
 		finally { this.dismissing = false; this.busy(button, false); modal.querySelectorAll('button').forEach(action => { action.disabled = false; }); }
